@@ -1,0 +1,46 @@
+// Read-only by construction: this plugin shares Magic Context's live database, so a write would be
+// a data-loss bug, not a style issue. The scan covers every module the worker loads — only the test
+// fixture may write, and it is not imported by the worker.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const read = (name) => readFileSync(join(here, name), 'utf8')
+
+const sources = ['read.mjs', 'text.mjs', 'snapshot.mjs', 'settings.mjs', 'protocol.ts']
+
+test('no module writes to the database', () => {
+  for (const name of sources) {
+    const source = read(name)
+    for (const verb of ['insert ', 'update ', 'delete ', 'drop ', 'alter ', 'create ']) {
+      assert.equal(
+        source.toLowerCase().includes(verb),
+        false,
+        `${name} must not contain SQL that writes ("${verb.trim()}")`
+      )
+    }
+  }
+})
+
+test('the only statements executed outside a prepared query are the read-only pragmas', () => {
+  const execs = [...read('read.mjs').matchAll(/db\.exec\(([^)]*)\)/g)].map((m) => m[1])
+  assert.deepEqual(execs, ["'pragma busy_timeout = 3000'", "'pragma query_only = 1'"])
+})
+
+test('the connection asks for read-only before anything is queried', () => {
+  const source = read('read.mjs')
+  assert.match(source, /new DatabaseSync\(path, \{ readOnly: true \}\)/)
+  const readOnlyAt = source.indexOf('{ readOnly: true }')
+  const queryOnlyAt = source.indexOf("pragma query_only")
+  const firstSelectAt = source.indexOf('select ')
+  assert.ok(readOnlyAt < queryOnlyAt && queryOnlyAt < firstSelectAt, 'order: readOnly → query_only → queries')
+})
+
+test('the worker never opens the database itself: it goes through the read module', () => {
+  const worker = readFileSync(join(here, '..', 'worker', 'main.mjs'), 'utf8')
+  assert.equal(worker.includes('DatabaseSync'), false)
+  assert.match(worker, /from '\.\.\/src\/read\.mjs'/)
+})

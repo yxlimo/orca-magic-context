@@ -1,0 +1,204 @@
+// The worker end to end: it reads the database, keeps the status bar item current, pushes to open
+// panels, stops polling when nothing is watching, and follows the database being renamed away and
+// put back. Node's mock timers stand in for the clock, so no test waits.
+import assert from 'node:assert/strict'
+import { renameSync } from 'node:fs'
+import { test } from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
+
+import activate, { deactivate } from '../worker/main.mjs'
+import { fixtureDb, tempDir } from './test-fixture.mjs'
+
+/** The smallest host the worker uses: settings, one status bar item, and panel handlers. */
+function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}) {
+  // One array serves both sides: the worker calls `update`, the test reads what it recorded.
+  const statusBarCalls = []
+  statusBarCalls.update = async (item) => {
+    statusBarCalls.push(item)
+  }
+  const pushed = []
+  const handlers = new Map()
+  return {
+    statusBar: statusBarEnabled ? statusBarCalls : undefined,
+    statusBarCalls,
+    pushed,
+    handlers,
+    settings: { get: async () => ({ dbPath: '', pollSeconds: 2, statusBar: true, ...settings }) },
+    agents: { list: async () => ({ agents: agents ?? [] }) },
+    panels: {
+      handle: (name, handler) => handlers.set(name, handler),
+      post: (name, snapshot) => pushed.push({ name, snapshot })
+    },
+    log: () => {}
+  }
+}
+
+const panelContext = { panel: 'p1', signal: new AbortController().signal }
+
+/** Lets queued promise jobs run: the timers are mocked, `setImmediate` is not. */
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+test('activation publishes the status line and answers a panel', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath } })
+  try {
+    await activate(orca)
+    assert.equal(orca.statusBar.length, 1)
+    assert.equal(orca.statusBar[0].id, 'context')
+    assert.equal(orca.statusBar[0].visible, true)
+    assert.match(orca.statusBar[0].text, /^mc: 90\.1K \(\d+%\) · idle$/)
+    assert.equal(orca.statusBar[0].tone, 'neutral')
+
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session.shortId, '01a25f8c')
+    assert.equal(snapshot.counts.compartments, 2)
+    assert.equal(snapshot.counts.memories, 2)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a poll refreshes the status bar and pushes to the open panel', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath, pollSeconds: 2 } })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    const afterSnapshot = orca.statusBar.length
+
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.equal(orca.statusBar.length, afterSnapshot + 1, 'the poll updates the status bar item')
+    assert.equal(orca.pushed.length, 1, 'the poll pushes to the subscribed panel')
+    assert.equal(orca.pushed[0].name, 'mc.snapshot')
+    assert.equal(orca.pushed[0].snapshot.ok, true)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('turning the status bar item off hides it and stops polling with no panel open', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath, statusBar: false, pollSeconds: 2 } })
+  try {
+    await activate(orca)
+    assert.deepEqual(orca.statusBar.at(-1), { id: 'context', visible: false })
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    t.mock.timers.tick(10_000)
+    await settle()
+    assert.equal(orca.statusBar.length, 1, 'nothing polls while the item is off')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a renamed database degrades on the next read and recovers when it comes back', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath, pollSeconds: 2 } })
+  const away = `${dir}/away.db`
+  try {
+    await activate(orca)
+    assert.match(orca.statusBar.at(-1).text, /^mc: 90\.1K/)
+
+    renameSync(dbPath, away)
+    const failed = await orca.handlers.get('mc.refresh')(undefined, panelContext)
+    assert.equal(failed.ok, false)
+    assert.match(failed.statusLine, /^mc: -- \(--\) · no database$/)
+    assert.equal(orca.statusBar.at(-1).text, 'mc: -- (--) · no database')
+
+    renameSync(away, dbPath)
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.match(orca.statusBar.at(-1).text, /^mc: 90\.1K/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('deactivate stops the timer, so nothing reads after the worker is gone', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath, pollSeconds: 2 } })
+  try {
+    await activate(orca)
+    const before = orca.statusBar.length
+    await deactivate()
+    t.mock.timers.tick(10_000)
+    await settle()
+    assert.equal(orca.statusBar.length, before)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a host without a status bar still answers panels', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath }, statusBarEnabled: false })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(snapshot.ok, true)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('the focused agent decides which session shows, whatever its harness', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  // An opencode session older than the pi one: only the agent can pick it.
+  const db = new DatabaseSync(dbPath)
+  db.prepare(
+    'insert into session_meta (session_id, harness, last_response_time, last_input_tokens, last_context_percentage, is_subagent) values (?,?,?,?,?,?)'
+  ).run('oc-focused', 'opencode', 1_600_000_000_000, 4_200, 12, 0)
+  db.close()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: [{ sessionId: 'oc-focused', agent: 'opencode', state: 'working', stateStartedAt: 1 }]
+  })
+  try {
+    await activate(orca)
+    assert.equal(orca.statusBar.at(-1).text, 'mc: 4.2K (12%) · idle')
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(snapshot.session.harness, 'opencode')
+    assert.equal(snapshot.session.source, 'agent')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('with no agent to ask, the newest session is shown and labelled as such', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath } })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(snapshot.session.source, 'recent')
+    assert.equal(snapshot.session.harness, 'pi')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})

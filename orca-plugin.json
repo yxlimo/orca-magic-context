@@ -1,0 +1,68 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "magic-context",
+  "name": "Magic Context",
+  "version": "0.1.0",
+  "description": "A right-sidebar panel and a status bar item for this machine's Magic Context database: the same context usage, historian state and counts Magic Context itself shows. Read-only.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "magic-context",
+        "title": "Magic Context",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "context",
+        "text": "mc: -- (--)",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Magic Context: reading context.db"
+      }
+    ],
+    "settings": [
+      {
+        "key": "statusBar",
+        "title": "Status bar item",
+        "description": "Show context usage in the status bar. Turning it off stops the worker's polling while the panel is closed.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "pollSeconds",
+        "title": "Refresh interval",
+        "description": "How often the panel and the status bar are refreshed, in seconds.",
+        "type": "integer",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 60
+      },
+      {
+        "key": "dbPath",
+        "title": "Database path",
+        "description": "Leave empty for ~/.local/share/cortexkit/magic-context/context.db.",
+        "type": "string",
+        "placeholder": "~/.local/share/cortexkit/magic-context/context.db"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}
