@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const read = (name) => readFileSync(join(here, name), 'utf8')
 
-const sources = ['read.mjs', 'text.mjs', 'snapshot.mjs', 'settings.mjs', 'protocol.ts']
+// `mc/` is the copied Magic Context read layer; the rest is this plugin's Orca-side code.
+const sources = ['mc/read.mjs', 'mc/text.mjs', 'mc/snapshot.mjs', 'settings.mjs', 'protocol.ts']
 
 test('no module writes to the database', () => {
   for (const name of sources) {
@@ -26,12 +27,12 @@ test('no module writes to the database', () => {
 })
 
 test('the only statements executed outside a prepared query are the read-only pragmas', () => {
-  const execs = [...read('read.mjs').matchAll(/db\.exec\(([^)]*)\)/g)].map((m) => m[1])
+  const execs = [...read('mc/read.mjs').matchAll(/db\.exec\(([^)]*)\)/g)].map((m) => m[1])
   assert.deepEqual(execs, ["'pragma busy_timeout = 3000'", "'pragma query_only = 1'"])
 })
 
 test('the connection asks for read-only before anything is queried', () => {
-  const source = read('read.mjs')
+  const source = read('mc/read.mjs')
   assert.match(source, /new DatabaseSync\(path, \{ readOnly: true \}\)/)
   const readOnlyAt = source.indexOf('{ readOnly: true }')
   const queryOnlyAt = source.indexOf("pragma query_only")
@@ -42,5 +43,6 @@ test('the connection asks for read-only before anything is queried', () => {
 test('the worker never opens the database itself: it goes through the read module', () => {
   const worker = readFileSync(join(here, '..', 'worker', 'main.mjs'), 'utf8')
   assert.equal(worker.includes('DatabaseSync'), false)
-  assert.match(worker, /from '\.\.\/src\/read\.mjs'/)
+  // The copied Magic Context layer is the only thing that touches the database.
+  assert.match(worker, /from '\.\.\/src\/mc\/read\.mjs'/)
 })

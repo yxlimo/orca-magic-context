@@ -21,7 +21,7 @@ import {
   ui,
   type PanelContext
 } from 'orca'
-import type { Section, Snapshot, Tone } from './protocol'
+import type { Section, Snapshot, Tone } from '../protocol'
 
 /** The last snapshot the worker sent, or null before the first answer. */
 const snapshot = atom<Snapshot | null>('snapshot')
@@ -135,21 +135,8 @@ export default function Panel() {
     )
   }
 
-  // Reads that failed inside a readable database. Shown before the numbers, because a `—` below is
-  // one of these.
-  const errors =
-    data.errors.length === 0 ? null : (
-      <Card title={`${data.errors.length} read${data.errors.length === 1 ? '' : 's'} failed`}>
-        <Stack gap="xs">
-          {data.errors.map((error) => (
-            <Text key={error.field} tone="danger" size="xs">
-              {error.field}: {error.message}
-            </Text>
-          ))}
-        </Stack>
-      </Card>
-    )
-
+  // A read that failed inside a readable database shows as `—` in its row and nothing else: the
+  // worker logs which field failed, so one bad field never costs the panel its other sections.
   if (data.session === null) {
     return (
       <Stack gap="md">
@@ -159,7 +146,6 @@ export default function Panel() {
           title="No session yet"
           description="Magic Context has not recorded a session on this machine. Start an agent and it appears here."
         />
-        {errors}
         <Text muted size="xs" truncate>
           {data.dbPath}
         </Text>
@@ -172,7 +158,11 @@ export default function Panel() {
     <Stack gap="md">
       {header}
       {ui.has('Progress') ? (
-        <Progress label="Context used" labelHidden value={Math.max(0, Math.min(100, session.contextPercent))} />
+        <Progress
+          label="Context used"
+          labelHidden
+          value={Math.max(0, Math.min(100, Math.round(session.contextPercent * 10) / 10))}
+        />
       ) : null}
       <Text muted size="xs">
         session {session.shortId} ({session.harness}) · {session.lastResponseAge} ·{' '}
@@ -187,7 +177,6 @@ export default function Panel() {
         {session.projectPath === null ? <Badge tone="warning">no project binding</Badge> : null}
       </Row>
 
-      {errors}
       {session.historianLastError === null ? null : (
         <Text tone="danger" size="xs">
           Historian: {session.historianLastError}

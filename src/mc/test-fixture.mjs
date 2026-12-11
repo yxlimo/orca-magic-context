@@ -20,7 +20,8 @@ export const ALL_TABLES = [
   'historian_runs',
   'tool_definition_measurements',
   'dream_runs',
-  'session_facts'
+  'session_facts',
+  'project_state'
 ]
 
 /** A temporary directory a test can build a database in and remove afterwards. */
@@ -61,6 +62,7 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
       historian_last_failure_at integer,
       historian_last_error text,
       last_transform_error text,
+      cached_m0_project_user_profile_version integer,
       is_subagent integer
     );
     create table session_projects (session_id text, harness text, project_path text, updated_at integer);
@@ -73,6 +75,7 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ${has('tool_definition_measurements') ? 'create table tool_definition_measurements (provider_id text, model_id text, agent_name text, tool_id text, token_count integer, recorded_at integer);' : ''}
     ${has('dream_runs') ? 'create table dream_runs (id integer primary key, project_path text, started_at integer, finished_at integer, tasks_succeeded integer, tasks_failed integer, smart_notes_surfaced integer, smart_notes_pending integer);' : ''}
     ${has('session_facts') ? 'create table session_facts (id integer primary key, session_id text, category text, content text);' : ''}
+    ${has('project_state') ? 'create table project_state (project_path text primary key, project_user_profile_version integer);' : ''}
   `)
   if (!seed) {
     db.close()
@@ -92,8 +95,9 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
       system_prompt_tokens, conversation_tokens, tool_call_tokens, memory_block_count,
       new_work_tokens, total_input_tokens, protected_tokens_effective, prior_boundary_ordinal,
       times_execute_threshold_reached, cache_ttl, compartment_in_progress, historian_failure_count,
-      historian_last_failure_at, historian_last_error, last_transform_error, is_subagent
-    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      historian_last_failure_at, historian_last_error, last_transform_error,
+      cached_m0_project_user_profile_version, is_subagent
+    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       [
         SESSION,
@@ -119,11 +123,16 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
         0,
         null,
         null,
+        19,
         0
       ]
     ]
   )
   insert('insert into session_projects values (?,?,?,?)', [[SESSION, 'pi', project, 1_700_000_000_000]])
+  if (has('project_state')) {
+    // Global, as Magic Context stores it: the cached m0 version matches, so nothing is stale.
+    insert('insert into project_state values (?,?)', [['__global__', 19]])
+  }
 
   if (has('compartments')) {
     insert('insert into compartments values (?,?,?,?,?)', [

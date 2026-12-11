@@ -16,6 +16,7 @@ mc: 120.5K (16%) · idle
 | Context | 占用 %、输入 token、新工作 / 总输入、受保护 token、boundary、触发阈值次数 |
 | Compartments | 数量、最新一段的序号/标题/时间 |
 | Memories | 本工程 active 记忆、记忆块里的条数、会话事实、会话笔记、智能笔记 |
+| User Profile | 用户档案版本、缓存 m0 用的是哪一版（不一致就是过期） |
 | Conversation | 对话 token、tool call token |
 | Tool Defs | 工具 schema 的实测 token、工具数、测的是哪个模型 |
 | Tags | 总数、active / dropped / compacted |
@@ -23,7 +24,8 @@ mc: 120.5K (16%) · idle
 | Historian | 成功/失败次数、最近一次的状态与失败原因 |
 | Dreamer | 最近一次运行、任务成功/失败、智能笔记产出/待处理 |
 
-读不到的项显示 `—`，并在面板顶部列出「N reads failed」和原始 SQL 错误——不会用 0 冒充。
+读不到的项显示 `—`（比如 MC 还没记过 context 窗口大小），不会用 0 冒充；是哪一项读不到，去
+`orca plugin logs local.magic-context` 看 `mc: read failed — <字段>: <原因>`。个别字段读不到不影响其他板块。
 
 面板读的是 MC 自己的数据库，只读：不写、不 checkpoint、不 vacuum，不联网，也不显示记忆和笔记的正文。
 

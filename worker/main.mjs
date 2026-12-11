@@ -11,9 +11,9 @@
 // because a panel that fails to load shows one sentence and nothing else.
 
 import { focusedAgent } from '../src/host.mjs'
-import { readStatus, resolveDbPath } from '../src/read.mjs'
+import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
-import { buildSnapshot } from '../src/snapshot.mjs'
+import { buildSnapshot } from '../src/mc/snapshot.mjs'
 
 /** The status bar item this worker updates; it matches `contributes.statusBarItems[0].id`. */
 const STATUS_BAR_ID = 'context'

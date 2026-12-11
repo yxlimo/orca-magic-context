@@ -117,6 +117,7 @@ test('every section Magic Context`s sidebar shows is present, in its order', () 
       'Context',
       'Compartments',
       'Memories',
+      'User Profile',
       'Conversation',
       'Tool Defs',
       'Tags',
@@ -207,8 +208,8 @@ test('ages are coarse and honest about unknown timestamps', () => {
 })
 
 test('the panel only reads fields the snapshot declares', () => {
-  const panel = readFileSync(join(HERE, 'panel.tsx'), 'utf8')
-  const protocol = readFileSync(join(HERE, 'protocol.ts'), 'utf8')
+  const panel = readFileSync(join(HERE, '..', 'panel', 'panel.tsx'), 'utf8')
+  const protocol = readFileSync(join(HERE, '..', 'protocol.ts'), 'utf8')
   const snapshot = buildSnapshot(fixtureStatus(), NOW)
 
   // `session.x` / `data.x` / `section.x` reads in the panel must exist in the snapshot it renders.

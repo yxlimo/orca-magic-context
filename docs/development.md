@@ -5,15 +5,22 @@
 ## 结构
 
 ```
-worker/main.mjs     唯一接触数据库的地方：轮询 → snapshot → 推面板 + 更新状态栏
-src/host.mjs        问 orca「聚焦的 agent 是哪个」（agents.list → sessionId，harness 无关）
-src/read.mjs        只读连接 + 照抄 MC 的查询（一次读开一次关）
-src/snapshot.mjs    读取结果 → 面板要的标签（不含原始行，只出计数与元数据）
-src/text.mjs        状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
-src/panel.tsx       面板 UI（orca components）
-src/protocol.ts     面板 ↔ worker 的消息类型
-src/*.test.mjs      node:test；src/test-fixture.mjs 造一个同形状的临时库
+worker/main.mjs      唯一接触数据库的地方：轮询 → snapshot → 推面板 + 更新状态栏
+src/mc/              ── 数据层：照抄 Magic Context 的读库代码，与 orca 无关 ──
+  read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）
+  text.mjs           状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
+  snapshot.mjs       读取结果 → 面板要的标签（不含原始行，只出计数与元数据）
+  test-fixture.mjs   造一个同形状的临时库
+src/panel/           ── 渲染层：orca 侧 ──
+  panel.tsx          面板 UI（orca components）
+  render.mjs         真渲染器：esbuild 转译 panel.tsx，用 orca 模块替身执行，输出文本
+src/host.mjs         问 orca「聚焦的 agent 是哪个」（agents.list → sessionId，harness 无关）
+src/protocol.ts      面板 ↔ worker 的消息类型
+scripts/render-panel.mjs  拿真实库把面板画一遍（验收用）
 ```
+
+两层之间只有一个接口：`buildSnapshot()` 的输出（`src/protocol.ts` 的 `Snapshot`）。数据层不认识 orca，
+渲染层不认识 SQLite —— 所以数据层可以逐字段对着 MC 源码核对，渲染层可以脱离窗口真跑。
 
 ## 数据从哪来
 
@@ -35,8 +42,14 @@ m[0] 的 docs/profile 归属 token（要 MC 的分词器）。这些进程外拿
 ## 读不到就报错，不许当 0
 
 每个可选读取都过 `attempt(errors, field, fallback, read)`：表/列不存在（老版本 MC 的库）、工程绑定缺失、
-还没有测量值，都会记进 `errors[]`，值留 `null`，面板渲染成 `—` 并在顶部列出「N reads failed」及每条的
-SQL 错误原文。0 只表示数据库里真的是 0。
+还没有测量值，都会记进 `errors[]`，值留 `null`，面板渲染成 `—`。0 只表示数据库里真的是 0。
+
+**个别字段读不到不影响面板显示**：那一行是 `—`，其他板块照常画。错误本身进日志（`orca plugin logs` 里的
+`mc: read failed — <字段>: <SQL 错误>`，去重，只报一次），不进面板 —— 面板是给你看数的，不是看报错的。
+只有**整库读不了**（文件不存在、损坏）才占用面板：那确实没有数可看。
+
+老 schema 是常态（MC 一直在加列），所以会话行按 `pragma table_info(session_meta)` 取实际存在的列，
+少一列只让那一项变 `null` 并记一条 `sessionColumns` 错误，不会让整个读取失败。
 
 ## 会话选择
 
@@ -82,12 +95,19 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/*.test.mjs      # 43 例
+pnpm install                    # 只为下面两件：esbuild（转译 panel.tsx）与测试
+pnpm test                       # node:test，53 例
+node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
-orca plugin inspect .           # 它会拿到哪些权限、内容 hash
+orca plugin inspect .           # 会拿到哪些权限、内容 hash（本目录装过 node_modules 时会报 symlink 不允许：见下）
 orca plugin dev watch .         # 本机调试：加载 + 流式日志 + 面板
 orca plugin shot <key>          # 截图
 ```
+
+`node scripts/render-panel.mjs` 是改面板后的必看项：它用 esbuild 转译 `src/panel/panel.tsx`，用一个
+`orca` 模块替身（`atom`/`read`/`set`/`plugin`/`ui` + 面板用到的组件）执行真正的面板代码，把组件树按终端
+排版打成文本。数据来自真实的 `context.db`（或 `--fixture`）。`src/panel/render.test.mjs` 跑同一套管道，
+所以面板坏了测试会红，而不是等窗口里看不见。
 
 ## 验收记录
 
@@ -95,17 +115,64 @@ orca plugin shot <key>          # 截图
 | --- | --- | --- |
 | 1 | `orca plugin validate .` exit 0 | ✅ |
 | 2 | `orca plugin dev watch .` 面板出现、控制台无 error | ⛔ 本机跑不了，见下 |
-| 3 | 面板板块与直接查库一致 | ✅ 真实库：`mc: 174.5K (23%) · idle`；3 compartments、519 memories、session facts 0、595 tags（dropped 383 / 206.2K tokens）、93 pending drops、historian 3 ok、tool defs 5.7K、dreamer 5h 前 |
+| 3 | 面板用真实库真渲染（本会话 01a25f8c，工作目录 `/home/shay/extensions`） | ✅ `node scripts/render-panel.mjs`：16 ms、11 板块、0 失败读、2604 字节 JSON，输出见下 |
 | 4 | 库临时改名 → 降级不崩、改回自动恢复 | ✅ `src/worker.test.mjs` |
 | 5 | 单次轮询 < 50 ms | ✅ 真实库全板块读 ≈20 ms |
-| 8 | 缺表/缺列 → 面板列出失败字段并显示 `—` | ✅ `src/read.test.mjs`（缺 tags/pendingOps/tool defs、缺工程绑定）+ `src/snapshot.test.mjs` |
 | 6 | 只读（源码无写 SQL、库 mtime 不变） | ✅ `src/source.test.mjs` |
+| 8 | 缺表/缺列 → 该行 `—`、其他板块照常画、错误只进日志 | ✅ `src/mc/read.test.mjs`（少一列不拖垮整次读）+ `src/panel/render.test.mjs`（缺表时 11 板块仍渲染，面板里不出现 SQL 错误） |
 | 7 | 关掉 setting 后状态栏消失且停止轮询 | ✅ `src/worker.test.mjs` |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
 `/home/shay/opt/resources/plugins/declarative/orca-test-register.mjs`，orca 自带的示例插件同样报错。
 属环境缺口，需要在有插件服务的 orca 桌面版上跑。
+
+第 3 条的实际输出（`node scripts/render-panel.mjs`，本会话，2026-12-10 21:0x）：
+
+```
+database: /home/shay/.local/share/cortexkit/magic-context/context.db
+session:  01a25f8c (pi) source=recent
+read:     16 ms, 11 sections, 0 failed reads
+json:     2604 bytes
+
+# Magic Context  21% [badge:neutral]  [icon:refresh] Read context.db again
+[progress] Context used 21.4%
+session 01a25f8c (pi) · just now · newest session
+idle [badge:neutral]
+SYSTEM
+Harness  pi
+Model  agentfacade/coder-main
+Context limit  —  unknown
+Cache TTL  5m
+System prompt  9.5K
+CONTEXT
+Used  21.4%   Input  160.8K   New work  527.2K   Total input  603K
+Protected  37.5K   Boundary  ordinal 779   Threshold hits  0
+COMPARTMENTS
+Count  12   Latest  #11 Rebuilt orca-magic-context status panel…   Latest age  24m ago
+MEMORIES
+Active (project)  532   In memory block  22   Session facts  0
+Session notes  0   Smart notes  1
+USER PROFILE
+Version  19   Cached m0  19   Tokens  —  measured inside Magic Context, not stored
+CONVERSATION
+Conversation  30K   Tool calls  104.3K
+TOOL DEFS
+Schema cost  5.7K  18 tools, coder-b (measured for a different model)   Measured  22d ago
+TAGS
+Total  1042   Active  459   Dropped  583   Compacted  0
+REDUCTIONS
+Pending  39  drop 39   Dropped tokens  275K
+HISTORIAN
+Runs  5 ok, 0 failed  0 noop   Last run  success · 24m ago
+DREAMER
+Last run  8h ago   Tasks  1 ok, 0 failed   Smart notes  0 surfaced, 0 pending
+Read-only · /home/shay/.local/share/cortexkit/magic-context/context.db
+```
+
+真的跑出来的样子见上（上面为节省行数把同一板块的几行并成了一行，脚本原始输出是一行一项）。
+`Total = Active + Dropped` 这类自洽关系可以直接核对。
+
 
 ## 坑（文档里没有，踩过）
 
@@ -115,3 +182,11 @@ orca plugin shot <key>          # 截图
 - `session_meta` 有 100+ 列且含大 BLOB：禁 `select *`。
 - MC 的状态栏百分比在它自己进程里还来自实时 context usage，进程外只有 `last_context_percentage`；
   `contextLimit` 只读 `detected_context_limit`，MC 没记过就显示为空（不猜窗口大小）。
+- `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
+  按工程路径去查会查不到、误报版本 0。
+- `node_modules` 在插件目录里只对**开发目录**无害：orca 发现开发目录时按
+  `DEV_FOLDER_SKIPPED_DIRECTORIES` 跳过它，`orca plugin validate .` 也过；但 `orca plugin inspect .`
+  按安装产物哈希整棵树，遇到 pnpm 的 symlink 就报 `symlink not allowed in plugin content`。
+  从 git 装（不含 `node_modules`，已在 `.gitignore`）不受影响；本地要看 inspect 就先移走 `node_modules`。
+- 面板回答里不能有 `undefined`：orca 用 `z.json()` 校验，`note: undefined` 会让整个回答变成
+  `answered with a non-JSON value`。`buildSnapshot` 结尾统一过 `withoutUndefined()`。

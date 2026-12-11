@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
 import activate, { deactivate } from '../worker/main.mjs'
-import { fixtureDb, tempDir } from './test-fixture.mjs'
+import { fixtureDb, tempDir } from './mc/test-fixture.mjs'
 
 /** The smallest host the worker uses: settings, one status bar item, and panel handlers. */
 function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}) {
@@ -223,7 +223,7 @@ test('the worker says what it decided, where the plugin host is, and who it read
     assert.match(logs, /capabilities=\["settings:own","agent:read"\]/)
     assert.match(logs, /settings \{"statusBar":true,"pollSeconds":2,"dbPath":/)
     assert.match(logs, /context\.db readable \(/)
-    assert.match(logs, /read startup — session=01a25f8c source=recent agent=- errors=0 sections=10/)
+    assert.match(logs, /read startup — session=01a25f8c source=recent agent=- errors=0 sections=11/)
     assert.match(logs, /status bar item shown — "mc: 90\.1K/)
   } finally {
     await deactivate()

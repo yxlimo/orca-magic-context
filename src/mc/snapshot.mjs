@@ -116,6 +116,21 @@ function buildSections(session, now) {
       { label: 'Smart notes', value: num(counts.smartNotes) }
     ]),
 
+    section('User Profile', [
+      { label: 'Version', value: num(counts.profileVersion) },
+      {
+        label: 'Cached m0',
+        value: num(session.cachedProfileVersion),
+        note:
+          counts.profileVersion === null || session.cachedProfileVersion === null
+            ? undefined
+            : session.cachedProfileVersion === counts.profileVersion
+              ? undefined
+              : 'stale: profile changed since m0 was built'
+      },
+      { label: 'Tokens', value: '—', note: 'measured inside Magic Context, not stored' }
+    ]),
+
     section('Conversation', [
       { label: 'Conversation', value: tokens(session.conversationTokens) },
       { label: 'Tool calls', value: tokens(session.toolCallTokens) }
@@ -125,7 +140,15 @@ function buildSections(session, now) {
       {
         label: 'Schema cost',
         value: toolDefs === null ? '—' : tokens(toolDefs.tokens),
-        note: toolDefs === null ? 'not measured yet' : `${toolDefs.tools} tools, ${toolDefs.model}`
+        // A measurement taken for another model is not this session's schema cost: say so, because
+        // the number is otherwise indistinguishable from a current one.
+        note:
+          toolDefs === null
+            ? 'not measured yet'
+            : `${toolDefs.tools} tools, ${toolDefs.model}` +
+              (session.modelKey !== null && !session.modelKey.endsWith(toolDefs.model)
+                ? ' (measured for a different model)'
+                : '')
       },
       { label: 'Measured', value: toolDefs === null ? '—' : ageLabel(toolDefs.recordedAt, now) }
     ]),
@@ -162,8 +185,7 @@ function buildSections(session, now) {
             ? '—'
             : `${historian.lastRun.status} · ${ageLabel(historian.lastRun.at, now)}`,
         note: historian?.lastRun?.failureReason ?? undefined
-      },
-      { label: 'Failures recorded', value: num(session.historianFailureCount) }
+      }
     ]),
 
     section('Dreamer', [

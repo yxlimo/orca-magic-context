@@ -15,6 +15,13 @@ import { join } from 'node:path'
 /** Where Magic Context keeps its database, relative to the home directory. */
 export const DB_RELATIVE_PATH = '.local/share/cortexkit/magic-context/context.db'
 
+/**
+ * The user profile is global, not per project: Magic Context stores it in `project_state` under this
+ * path (`GLOBAL_USER_PROFILE_PROJECT_PATH` in its storage-project-state.ts), so a per-project lookup
+ * finds no row and wrongly reports version 0.
+ */
+const GLOBAL_PROFILE_PROJECT_PATH = '__global__'
+
 /** The database path a plugin setting can override. */
 export function resolveDbPath(setting, home = homedir()) {
   const value = typeof setting === 'string' ? setting.trim() : ''
@@ -57,6 +64,7 @@ const SESSION_COLUMNS = [
   'historian_failure_count',
   'historian_last_failure_at',
   'historian_last_error',
+  'cached_m0_project_user_profile_version',
   'last_transform_error'
 ].join(', ')
 
@@ -65,8 +73,21 @@ const SESSION_COLUMNS = [
  * skips historian child sessions, which live in the same table but are not a conversation.
  */
 function readSessionRow(db, sessionId, errors) {
+  // A column Magic Context added after this database was created must not fail the whole read: an
+  // older schema is the normal case, and one missing column used to take the entire panel down.
+  const present = new Set(db.prepare('pragma table_info(session_meta)').all().map((column) => column.name))
+  const wanted = SESSION_COLUMNS.split(', ')
+  const columns = wanted.filter((column) => present.has(column))
+  const missing = wanted.filter((column) => !present.has(column))
+  if (missing.length > 0) {
+    errors.push({
+      field: 'sessionColumns',
+      message: `this database has no ${missing.join(', ')} (older Magic Context schema)`
+    })
+  }
+  const select = columns.join(', ')
   if (typeof sessionId === 'string' && sessionId.length > 0) {
-    const own = db.prepare(`select ${SESSION_COLUMNS} from session_meta where session_id = ?`).get(sessionId)
+    const own = db.prepare(`select ${select} from session_meta where session_id = ?`).get(sessionId)
     if (own) {
       return { ...own, source: 'agent' }
     }
@@ -75,7 +96,7 @@ function readSessionRow(db, sessionId, errors) {
   const forHarness = (harness) =>
     db
       .prepare(
-        `select ${SESSION_COLUMNS} from session_meta where coalesce(is_subagent, 0) = 0` +
+        `select ${select} from session_meta where coalesce(is_subagent, 0) = 0` +
           `${harness === null ? '' : ' and harness = ?'}` +
           ' order by last_response_time desc limit 1'
       )
@@ -144,6 +165,15 @@ function readCounts(db, sessionId, projectPath, errors) {
   counts.sessionFacts = attempt(errors, 'sessionFacts', null, () => {
     const row = db.prepare('select count(*) as count from session_facts where session_id = ?').get(sessionId)
     return row?.count ?? 0
+  })
+  // The user-profile block is measured in Magic Context's own process, so its token count is not
+  // stored anywhere. Its *version* is: the project's current one, and the one the cached m0 was
+  // built from, so a stale profile block is visible from the database alone.
+  counts.profileVersion = attempt(errors, 'profileVersion', null, () => {
+    const row = db
+      .prepare('select project_user_profile_version from project_state where project_path = ?')
+      .get(GLOBAL_PROFILE_PROJECT_PATH)
+    return row?.project_user_profile_version ?? null
   })
 
   // Tags are every message part Magic Context numbered: `dropped` ones are what reductions took out
@@ -315,6 +345,8 @@ export function readStatus(path, options = {}) {
         historianFailureCount: session.historian_failure_count ?? 0,
         historianLastFailureAt: session.historian_last_failure_at ?? 0,
         historianLastError: session.historian_last_error || null,
+        /** The m0 build's user-profile version: older than the project's means the block is stale. */
+        cachedProfileVersion: session.cached_m0_project_user_profile_version ?? null,
         lastTransformError: session.last_transform_error || null,
         projectPath,
         counts: readCounts(db, sessionId, projectPath, errors)

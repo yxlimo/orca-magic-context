@@ -98,6 +98,31 @@ test('a missing table is reported per field and reads as null, never as zero', (
   assert.match(tags.message, /no such table: tags/)
 })
 
+test('a column this database does not have yet does not take the whole read down', () => {
+  // Magic Context adds columns over time; a database created before one of them existed is the
+  // normal case, not an error. Selecting a missing column used to fail the entire session read.
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    db.exec('alter table session_meta drop column cached_m0_project_user_profile_version')
+    db.close()
+    const status = readStatus(dbPath)
+    assert.equal(status.ok, true, `the read failed: ${status.error}`)
+    assert.equal(status.session.sessionId, SESSION)
+    // What is there still answers in full.
+    assert.equal(status.session.inputTokens, 90_100)
+    assert.equal(status.session.counts.compartments, 2)
+    // What is not there is null, and the missing column is named once.
+    assert.equal(status.session.cachedProfileVersion, null)
+    const columns = status.errors.find((error) => error.field === 'sessionColumns')
+    assert.ok(columns, `no sessionColumns error in ${status.errors.map((e) => e.field).join(', ')}`)
+    assert.match(columns.message, /cached_m0_project_user_profile_version/)
+  } finally {
+    cleanup()
+  }
+})
+
 test('a session with no project row says so instead of reading zero memories', () => {
   const { dbPath, cleanup } = tempDir()
   try {
