@@ -1,6 +1,14 @@
 // The plugin's own worker. It is the only part that touches Magic Context's database: it polls,
 // turns each read into a snapshot, pushes that to every open panel and keeps the status bar item
 // current. It stops polling entirely when the status bar item is off and no panel is open.
+//
+// This process runs on whichever machine runs Orca's plugin host — the Orca *server*, not the client
+// window that draws the panel. So `dbPath`, the agent list it asks about and the database it reads
+// are all that host's. With a remote environment (`orca --environment`), the panel is remote and
+// this worker is not: nothing here should assume it shares a filesystem with the panel.
+//
+// Everything it decides is logged through `orca.log` (readable with `orca plugin logs <key>`),
+// because a panel that fails to load shows one sentence and nothing else.
 
 import { focusedAgent } from '../src/host.mjs'
 import { readStatus, resolveDbPath } from '../src/read.mjs'
@@ -23,14 +31,26 @@ export default async function activate(orca) {
   let timer = null
   let statusBarVisible = null
   let settings = { ...SETTING_DEFAULTS }
-  let lastErrorLine = null
+  let settingsLine = null
+  /** `undefined` until the first read, so the startup read reports whether the database is there. */
+  let lastErrorLine = undefined
   let disposed = false
+  /** Read failures already logged, so a poll every 5 s does not repeat the same line. */
+  const loggedFailures = new Set()
 
   const log = (message) => {
     try {
       orca.log?.(message)
     } catch {
       // A missing logger never changes what the panel shows.
+    }
+  }
+
+  const jsonBytes = (value) => {
+    try {
+      return Buffer.byteLength(JSON.stringify(value) ?? '')
+    } catch {
+      return -1
     }
   }
 
@@ -42,15 +62,37 @@ export default async function activate(orca) {
    * The session comes from the agent Orca has focused when it can name one, so a panel opened on an
    * opencode or omp agent shows that agent's own row rather than the newest pi session.
    */
-  async function read() {
+  async function read(why) {
+    const dbPath = resolveDbPath(settings.dbPath)
     const agent = await focusedAgent(orca)
-    snapshot = buildSnapshot(
-      readStatus(resolveDbPath(settings.dbPath), { sessionId: agent?.sessionId })
-    )
+    snapshot = buildSnapshot(readStatus(dbPath, { sessionId: agent?.sessionId }))
+
     const line = snapshot.ok ? null : snapshot.error
     if (line !== lastErrorLine) {
-      log(line === null ? 'context.db readable' : `context.db unavailable: ${line}`)
+      log(
+        line === null
+          ? `mc: context.db readable (${dbPath})`
+          : `mc: context.db unavailable (${dbPath}): ${line}`
+      )
       lastErrorLine = line
+    }
+
+    // A field that could not be read is why the panel shows a dash: say which one, once.
+    for (const error of snapshot.errors) {
+      const key = `${error.field}: ${error.message}`
+      if (!loggedFailures.has(key)) {
+        loggedFailures.add(key)
+        log(`mc: read failed — ${key}`)
+      }
+    }
+
+    if (snapshot.ok) {
+      log(
+        `mc: read ${why} — session=${snapshot.session?.shortId ?? 'none'}` +
+          ` source=${snapshot.session?.source ?? '-'} agent=${agent?.sessionId?.slice(0, 8) ?? '-'}` +
+          ` errors=${snapshot.errors.length} sections=${snapshot.sections.length}` +
+          ` bytes=${jsonBytes(snapshot)}`
+      )
     }
     return snapshot
   }
@@ -63,6 +105,7 @@ export default async function activate(orca) {
       if (statusBarVisible !== false) {
         await orca.statusBar.update({ id: STATUS_BAR_ID, visible: false })
         statusBarVisible = false
+        log('mc: status bar item hidden')
       }
       return
     }
@@ -73,7 +116,20 @@ export default async function activate(orca) {
       tooltip: snapshot.tooltip,
       visible: true
     })
-    statusBarVisible = true
+    if (statusBarVisible !== true) {
+      statusBarVisible = true
+      log(`mc: status bar item shown — "${snapshot.statusLine}"`)
+    }
+  }
+
+  /** Settings are re-read on every poll; only a change is worth a line. */
+  async function refreshSettings() {
+    settings = await readSettings(orca)
+    const line = JSON.stringify(settings)
+    if (line !== settingsLine) {
+      settingsLine = line
+      log(`mc: settings ${line}`)
+    }
   }
 
   /** Polls only while something is watching: the status bar item, or an open panel. */
@@ -97,14 +153,14 @@ export default async function activate(orca) {
       return
     }
     try {
-      settings = await readSettings(orca)
-      await read()
+      await refreshSettings()
+      await read('poll')
       await publishStatusBar()
       if (panels.size > 0) {
         orca.panels.post('mc.snapshot', snapshot)
       }
     } catch (error) {
-      log(`poll failed: ${error instanceof Error ? error.message : String(error)}`)
+      log(`mc: poll failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
     } finally {
       schedule()
     }
@@ -117,8 +173,10 @@ export default async function activate(orca) {
       return
     }
     panels.add(panel)
+    log(`mc: panel ${panel} attached (${panels.size} open)`)
     context.signal?.addEventListener('abort', () => {
       panels.delete(panel)
+      log(`mc: panel ${panel} closed (${panels.size} open)`)
       schedule()
     })
   }
@@ -126,12 +184,14 @@ export default async function activate(orca) {
   /** Answers a panel with a snapshot, reading again when the last one is older than STALE_MS. */
   async function snapshotFor(context) {
     subscribe(context)
-    settings = await readSettings(orca)
-    if (snapshot === null || Date.now() - snapshot.generatedAt > STALE_MS) {
-      await read()
+    await refreshSettings()
+    const fresh = snapshot === null || Date.now() - snapshot.generatedAt > STALE_MS
+    if (fresh) {
+      await read('mc.snapshot')
     }
     await publishStatusBar()
     schedule()
+    log(`mc: mc.snapshot answered (${fresh ? 'fresh read' : 'cached'}) panel=${context?.panel ?? '-'}`)
     return snapshot
   }
 
@@ -139,13 +199,14 @@ export default async function activate(orca) {
 
   orca.panels.handle('mc.refresh', async (_input, context) => {
     subscribe(context)
-    settings = await readSettings(orca)
-    await read()
+    await refreshSettings()
+    await read('mc.refresh')
     await publishStatusBar()
     if (panels.size > 0) {
       orca.panels.post('mc.snapshot', snapshot)
     }
     schedule()
+    log(`mc: mc.refresh answered panel=${context?.panel ?? '-'}`)
     return snapshot
   })
 
@@ -159,8 +220,15 @@ export default async function activate(orca) {
     }
   }
 
-  settings = await readSettings(orca)
-  await read()
+  // Where this worker lives is the first thing to know when a panel shows nothing: the plugin host
+  // machine, which is not necessarily the machine showing the panel.
+  log(
+    `mc: worker started on ${process.platform} (node ${process.versions.node}, pid ${process.pid}),` +
+      ` capabilities=${JSON.stringify(orca.grantedCapabilities ?? [])}`
+  )
+
+  await refreshSettings()
+  await read('startup')
   await publishStatusBar()
   schedule()
 }

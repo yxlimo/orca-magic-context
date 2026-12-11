@@ -36,6 +36,28 @@ function section(title, rows) {
   return { title, rows }
 }
 
+/**
+ * JSON has no `undefined`. Orca parses every panel answer with its own JSON schema, so a row that
+ * carries `note: undefined` makes the whole snapshot "answered with a non-JSON value" — the panel
+ * then shows nothing at all. Dropping the key is the only safe shape: a key that is absent reads
+ * the same as one set to undefined for every consumer, and survives the wire.
+ */
+function withoutUndefined(value) {
+  if (Array.isArray(value)) {
+    return value.map(withoutUndefined)
+  }
+  if (value === null || typeof value !== 'object') {
+    return value
+  }
+  const out = {}
+  for (const [key, inner] of Object.entries(value)) {
+    if (inner !== undefined) {
+      out[key] = withoutUndefined(inner)
+    }
+  }
+  return out
+}
+
 /** Every section the panel draws, in the order Magic Context's sidebar draws them. */
 function buildSections(session, now) {
   const counts = session.counts
@@ -183,9 +205,9 @@ export function buildSnapshot(status, now = Date.now()) {
     sections: []
   }
   if (!session) {
-    return base
+    return withoutUndefined(base)
   }
-  return {
+  return withoutUndefined({
     ...base,
     session: {
       shortId: session.sessionId.slice(0, 8),
@@ -202,5 +224,5 @@ export function buildSnapshot(status, now = Date.now()) {
       lastTransformError: session.lastTransformError
     },
     sections: buildSections(session, now)
-  }
+  })
 }

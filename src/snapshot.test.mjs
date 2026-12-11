@@ -236,3 +236,36 @@ test('the panel only reads fields the snapshot declares', () => {
   assert.match(protocol, /label: string\n  value: string/)
   assert.match(protocol, /note\?: string/)
 })
+
+test('the snapshot is JSON: no undefined anywhere, and it survives a round trip', () => {
+  // Orca parses every panel answer with its own JSON schema (z.json()). A single `note: undefined`
+  // in a row made the whole answer "answered with a non-JSON value" and the panel showed nothing.
+  const shapes = [
+    fixtureStatus(),
+    fixtureStatus({ errors: [{ field: 'tags', message: 'no such table: tags' }] }),
+    { ok: true, dbPath: '/tmp/x', session: null, errors: [] },
+    { ok: false, dbPath: '/tmp/x', error: 'unable to open', errors: [] }
+  ]
+  for (const status of shapes) {
+    const snapshot = buildSnapshot(status, NOW)
+    const paths = []
+    const walk = (value, path) => {
+      if (Array.isArray(value)) {
+        value.forEach((entry, index) => walk(entry, `${path}[${index}]`))
+        return
+      }
+      if (value === null || typeof value !== 'object') {
+        if (value === undefined) {
+          paths.push(path)
+        }
+        return
+      }
+      for (const [key, inner] of Object.entries(value)) {
+        walk(inner, path === '' ? key : `${path}.${key}`)
+      }
+    }
+    walk(snapshot, '')
+    assert.deepEqual(paths, [], `undefined values at ${paths.join(', ')}`)
+    assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot, 'the snapshot must survive JSON')
+  }
+})

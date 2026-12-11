@@ -87,6 +87,20 @@ orca plugin update yxlimo/orca-magic-context
 - 数据库不在默认位置时，在插件设置里填 `dbPath`。
 - 想看它读到什么：`orca plugin inspect .`、`orca plugin logs local.magic-context`。
 
+### 面板和 worker 不在同一台机器上时
+
+worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也就是 orca server 那台；面板只是那个 host 给你的
+窗口画的界面。远程连接（`orca --environment` / 配对码）时，面板在你面前的电脑上，worker 仍在远端，
+所以：
+
+- `dbPath`、`agent:read` 问到的 agent、状态栏的数字，全都是**远端那台**的；
+- 远端那台必须真的跑过 MC，否则状态栏就是 `mc: -- (--) · no session`；
+- 数据库在远端另一处时，要给**远端**的插件设置填 `dbPath`，不是本地的；
+- 出问题时日志也在远端：在那台机器上跑 `orca plugin logs local.magic-context`。
+  worker 会把每次读的结论打进去：`worker started on …`（平台、node、pid、已授予能力）、
+  `settings {...}`、`read startup — session=… source=… errors=… sections=… bytes=…`、
+  读不到的字段 `read failed — <字段>: <SQL 错误>`、面板接入/断开、`mc.snapshot answered (fresh read|cached)`。
+
 ## 设置
 
 | key | 默认 | 说明 |

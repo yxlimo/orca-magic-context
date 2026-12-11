@@ -63,6 +63,22 @@ SQL 错误原文。0 只表示数据库里真的是 0。
 
 只在有东西看的时候跑：状态栏项开着，或有面板打开。没有面板且状态栏关掉时 worker 完全停止读库。
 
+## 宿主进程在哪、日志在哪
+
+`worker/main.mjs` 跑在 **orca 的插件宿主（server 那台机器）**，面板只是它画的界面；远程环境
+（`--environment` / 配对码）时两者不在同一台机器上。因此 `dbPath`、`agents.list()`、数据库都是宿主那台的，
+日志也在宿主上（`orca plugin logs local.magic-context`）。
+
+worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / node / pid / `grantedCapabilities`）、
+设置变化、每次读的结论（`read startup|poll|mc.snapshot|mc.refresh — session=… source=… errors=… sections=… bytes=…`）、
+每个读失败的字段（**去重**，只报一次）、状态栏显示/隐藏、面板接入与断开、`mc.snapshot answered (fresh read|cached)`、
+轮询异常（带 stack）。
+
+**面板的回答必须是 JSON。** orca 用 `z.json()` 校验 `panels.handle` 的返回值
+（`src/main/plugins/panels/plugin-panel-bridge.ts`），而 JSON 里没有 `undefined`：只要有一行
+`note: undefined`，整个回答就变成 `answered with a non-JSON value`，面板一个字也显示不出来。
+所以 `buildSnapshot` 结尾统一走 `withoutUndefined()`，`src/snapshot.test.mjs` 用 JSON 往返把它钉住。
+
 ## 开发
 
 ```bash

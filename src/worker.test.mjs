@@ -18,18 +18,21 @@ function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}
   }
   const pushed = []
   const handlers = new Map()
+  const logs = []
   return {
     statusBar: statusBarEnabled ? statusBarCalls : undefined,
     statusBarCalls,
     pushed,
     handlers,
+    logs,
+    grantedCapabilities: ['settings:own', 'agent:read'],
     settings: { get: async () => ({ dbPath: '', pollSeconds: 2, statusBar: true, ...settings }) },
     agents: { list: async () => ({ agents: agents ?? [] }) },
     panels: {
       handle: (name, handler) => handlers.set(name, handler),
       post: (name, snapshot) => pushed.push({ name, snapshot })
     },
-    log: () => {}
+    log: (message) => logs.push(message)
   }
 }
 
@@ -201,6 +204,67 @@ test('with no agent to ask, the newest session is shown and labelled as such', a
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.session.source, 'recent')
     assert.equal(snapshot.session.harness, 'pi')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('the worker says what it decided, where the plugin host is, and who it read', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath } })
+  try {
+    await activate(orca)
+    const logs = orca.logs.join('\n')
+    // Which machine runs this worker matters: the panel may be on another one.
+    assert.match(logs, /worker started on \w+/)
+    assert.match(logs, /capabilities=\["settings:own","agent:read"\]/)
+    assert.match(logs, /settings \{"statusBar":true,"pollSeconds":2,"dbPath":/)
+    assert.match(logs, /context\.db readable \(/)
+    assert.match(logs, /read startup — session=01a25f8c source=recent agent=- errors=0 sections=10/)
+    assert.match(logs, /status bar item shown — "mc: 90\.1K/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('what the worker answers is JSON, so the panel gets it instead of an error', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath } })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    // Orca parses panel answers with z.json(); one undefined key fails the whole answer.
+    assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot)
+    assert.match(orca.logs.join('\n'), /mc\.snapshot answered \(cached\) panel=p1/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a field that cannot be read is logged once, not on every poll', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  // No tags table: the panel shows a dash and the log has to say why.
+  fixtureDb(dbPath, {
+    tables: ['compartments', 'memories', 'notes', 'pending_ops', 'historian_runs', 'dream_runs', 'session_facts']
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath } })
+  try {
+    await activate(orca)
+    t.mock.timers.tick(2000)
+    await settle()
+    t.mock.timers.tick(2000)
+    await settle()
+    const lines = orca.logs.filter((line) => line.includes('read failed — tags:'))
+    assert.equal(lines.length, 1, `expected one tags line, got ${lines.length}`)
+    assert.match(lines[0], /no such table: tags/)
   } finally {
     await deactivate()
     cleanup()
