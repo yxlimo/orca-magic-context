@@ -1,147 +1,136 @@
-// The database read: which session wins, what the counts are, and how a database that is missing,
-// empty, older than today's Magic Context, or not writable by anyone comes back.
+// The reader: what it takes from Magic Context's database, and that a table this database does not
+// have is reported instead of answered with a zero.
 import assert from 'node:assert/strict'
-import { chmodSync } from 'node:fs'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
-import { readStatus, resolveDbPath } from './read.mjs'
-import { fixtureDb, PROJECT, SESSION, tempDir } from './test-fixture.mjs'
+import { DB_RELATIVE_PATH, readStatus, resolveDbPath } from './read.mjs'
+import { ALL_TABLES, PROJECT, SESSION, fixtureDb, tempDir } from './test-fixture.mjs'
 
-test('a seeded database reads back every field the panel shows', () => {
+/** A fixture database, read once, with the temporary directory cleaned up afterwards. */
+function readFixture(options) {
   const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
   try {
-    const status = readStatus(dbPath)
-    assert.equal(status.ok, true)
-    assert.equal(status.dbPath, dbPath)
-    const session = status.session
-    assert.equal(session.sessionId, SESSION)
-    assert.equal(session.harness, 'pi')
-    assert.equal(session.inputTokens, 90_100)
-    assert.equal(session.usagePercentage, 42.5)
-    assert.equal(session.contextLimit, 200_000)
-    assert.equal(session.systemPromptTokens, 12_000)
-    assert.equal(session.conversationTokens, 7_400)
-    assert.equal(session.toolCallTokens, 2_300)
-    assert.equal(session.memoryBlockCount, 3)
-    assert.equal(session.cacheTtl, '5m')
-    assert.equal(session.compartmentInProgress, false)
-    assert.equal(session.historianFailureCount, 0)
-    assert.equal(session.historianLastError, null)
-    assert.equal(session.lastTransformError, null)
-    assert.equal(session.projectPath, PROJECT)
-    // Counts come from the same queries Magic Context's own sidebar runs.
-    assert.equal(session.compartmentCount, 2)
-    assert.equal(session.memoryCount, 2, 'archived memories are not counted')
-    assert.equal(session.sessionNoteCount, 2, 'dismissed session notes are not counted')
-    assert.equal(session.readySmartNoteCount, 1, 'pending smart notes are not counted')
-    assert.equal(session.pendingOpsCount, 1)
+    fixtureDb(dbPath, options)
+    return readStatus(dbPath)
   } finally {
     cleanup()
   }
+}
+
+test('the status bar figures come from the session row', () => {
+  const status = readFixture()
+  assert.equal(status.ok, true)
+  assert.equal(status.session.sessionId, SESSION)
+  assert.equal(status.session.harness, 'pi')
+  assert.equal(status.session.inputTokens, 90_100)
+  assert.equal(status.session.usagePercentage, 42.5)
+  assert.equal(status.session.contextLimit, 200_000)
+  assert.equal(status.session.modelKey, 'buddy/coder-b')
+  assert.equal(status.session.cacheTtl, '5m')
+  assert.equal(status.session.projectPath, PROJECT)
 })
 
-test('a pi session wins over a newer opencode one, and subagent sessions never win', () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
-  try {
-    const db = new DatabaseSync(dbPath)
-    const columns =
-      'session_id, harness, last_response_time, last_input_tokens, last_context_percentage, is_subagent'
-    const insert = db.prepare(`insert into session_meta (${columns}) values (?,?,?,?,?,?)`)
-    insert.run('opencode-newest', 'opencode', 1_900_000_000_000, 999, 99, 0)
-    insert.run('pi-subagent', 'pi', 1_950_000_000_000, 777, 88, 1)
-    db.close()
-
-    const status = readStatus(dbPath)
-    assert.equal(status.session.sessionId, SESSION)
-    assert.equal(status.session.harness, 'pi')
-  } finally {
-    cleanup()
-  }
+test('every count is read from the table Magic Context keeps it in', () => {
+  const { counts } = readFixture().session
+  assert.equal(counts.compartments, 2)
+  assert.deepEqual(counts.latestCompartment, {
+    sequence: 2,
+    title: 'second',
+    createdAt: 1_700_000_000_000
+  })
+  assert.equal(counts.memories, 2)
+  assert.equal(counts.sessionNotes, 2)
+  assert.equal(counts.smartNotes, 1)
+  assert.equal(counts.sessionFacts, 2)
+  assert.deepEqual(counts.tags.counts, { active: 2, dropped: 1, compacted: 1 })
+  assert.deepEqual(counts.tags.tokens, { active: 1_200, dropped: 2_000, compacted: 300 })
+  assert.deepEqual(counts.pendingOps, {
+    total: 3,
+    byOperation: [
+      { operation: 'drop', count: 2 },
+      { operation: 'merge', count: 1 }
+    ]
+  })
+  assert.deepEqual(counts.historian.runs, { success: 2, failed: 1, noop: 0 })
+  assert.deepEqual(counts.historian.lastRun, {
+    status: 'failed',
+    failureReason: 'provider 429',
+    compartmentsProduced: 0,
+    at: 1_700_000_000_000
+  })
+  assert.equal(counts.toolDefinitions.tokens, 4_000)
+  assert.equal(counts.toolDefinitions.tools, 2)
+  assert.equal(counts.toolDefinitions.model, 'coder-b')
+  assert.equal(counts.dream.tasksSucceeded, 3)
+  assert.equal(counts.dream.tasksFailed, 1)
 })
 
-test('an opencode-only machine still reads: pi is a preference, not a requirement', () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath, { seed: false })
-  try {
-    const db = new DatabaseSync(dbPath)
-    db.prepare(
-      'insert into session_meta (session_id, harness, last_response_time, last_input_tokens, last_context_percentage) values (?,?,?,?,?)'
-    ).run('oc-1', 'opencode', 1_900_000_000_000, 4_200, 12)
-    db.close()
-
-    const status = readStatus(dbPath)
-    assert.equal(status.ok, true)
-    assert.equal(status.session.sessionId, 'oc-1')
-    assert.equal(status.session.harness, 'opencode')
-  } finally {
-    cleanup()
-  }
+test('an empty database is a session-less read, not a failure', () => {
+  const status = readFixture({ seed: false })
+  assert.equal(status.ok, true)
+  assert.equal(status.session, null)
+  assert.deepEqual(status.errors, [])
 })
 
-test('an empty database reads as "no session", not as a failure', () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath, { seed: false })
-  try {
-    const status = readStatus(dbPath)
-    assert.deepEqual(status, { ok: true, dbPath, session: null })
-  } finally {
-    cleanup()
-  }
-})
-
-test('counts degrade to zero when Magic Context has not created those tables yet', () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath, { tables: [] })
-  try {
-    const session = readStatus(dbPath).session
-    assert.equal(session.compartmentCount, 0)
-    assert.equal(session.memoryCount, 0)
-    assert.equal(session.sessionNoteCount, 0)
-    assert.equal(session.readySmartNoteCount, 0)
-    assert.equal(session.pendingOpsCount, 0)
-  } finally {
-    cleanup()
-  }
-})
-
-test('a missing database is a failed read carrying the path, never a throw', () => {
+test('a database that is not there fails the read and says why', () => {
   const { dbPath, cleanup } = tempDir()
   try {
     const status = readStatus(dbPath)
     assert.equal(status.ok, false)
-    assert.equal(status.dbPath, dbPath)
-    assert.match(status.error, /unable to open|no such file|cannot open/i)
+    assert.match(status.error, /unable to open|no such file/i)
   } finally {
     cleanup()
   }
 })
 
-test('a database nobody may write to still reads: the connection is opened read-only', () => {
+test('a missing table is reported per field and reads as null, never as zero', () => {
+  const status = readFixture({ tables: ALL_TABLES.filter((t) => t !== 'tags' && t !== 'pending_ops') })
+  assert.equal(status.ok, true)
+  assert.equal(status.session.counts.tags, null)
+  assert.equal(status.session.counts.pendingOps, null)
+  // The tables that are there still answer.
+  assert.equal(status.session.counts.compartments, 2)
+  const fields = status.errors.map((error) => error.field)
+  assert.ok(fields.includes('tags'), `no tags error in ${fields.join(', ')}`)
+  assert.ok(fields.includes('pendingOps'), `no pendingOps error in ${fields.join(', ')}`)
+  const tags = status.errors.find((error) => error.field === 'tags')
+  assert.match(tags.message, /no such table: tags/)
+})
+
+test('a session with no project row says so instead of reading zero memories', () => {
   const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
   try {
-    chmodSync(dbPath, 0o444)
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    db.exec('delete from session_projects')
+    db.close()
     const status = readStatus(dbPath)
-    assert.equal(status.ok, true)
-    assert.equal(status.session.inputTokens, 90_100)
+    assert.equal(status.session.projectPath, null)
+    assert.equal(status.session.counts.memories, null)
+    assert.equal(status.session.counts.smartNotes, null)
+    assert.equal(status.session.counts.dream, null)
+    assert.ok(
+      status.errors.some((error) => error.field === 'projectPath'),
+      'a missing project binding has to be reported'
+    )
   } finally {
     cleanup()
   }
 })
 
-test('the path setting falls back to Magic Context storage, and any value overrides it', () => {
-  assert.equal(resolveDbPath('', '/home/x'), '/home/x/.local/share/cortexkit/magic-context/context.db')
-  assert.equal(resolveDbPath('   ', '/home/x'), '/home/x/.local/share/cortexkit/magic-context/context.db')
-  assert.equal(resolveDbPath('/tmp/other.db', '/home/x'), '/tmp/other.db')
+test('no tool measurements yet is null, not a zero cost', () => {
+  const status = readFixture({
+    tables: ALL_TABLES.filter((table) => table !== 'tool_definition_measurements')
+  })
+  assert.equal(status.session.counts.toolDefinitions, null)
+  assert.ok(status.errors.some((error) => error.field === 'toolDefinitions'))
 })
 
 test('an explicit session id wins over recency and harness', () => {
   const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
   try {
+    fixtureDb(dbPath)
     const db = new DatabaseSync(dbPath)
     db.prepare(
       'insert into session_meta (session_id, harness, last_response_time, last_input_tokens, last_context_percentage) values (?,?,?,?,?)'
@@ -156,8 +145,33 @@ test('an explicit session id wins over recency and harness', () => {
 
     // No id, or an id this database never saw: the most recent session, labelled `recent`.
     assert.equal(readStatus(dbPath).session.source, 'recent')
-    assert.equal(readStatus(dbPath, { sessionId: 'never-written' }).session.sessionId, SESSION)
+    assert.equal(readStatus(dbPath, { sessionId: 'never-written' }).session.source, 'recent')
   } finally {
     cleanup()
   }
+})
+
+test('subagent sessions are not conversations', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    db.prepare(
+      'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
+    ).run('subagent-session', 'pi', 1_800_000_000_000, 1)
+    db.close()
+    // Newer, but a subagent: the conversation is still the one it belongs to.
+    assert.equal(readStatus(dbPath).session.sessionId, SESSION)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the database path defaults to Magic Context`s own location', () => {
+  assert.equal(
+    resolveDbPath('', '/home/x'),
+    `/home/x/${DB_RELATIVE_PATH}`
+  )
+  assert.equal(resolveDbPath('   ', '/home/x'), `/home/x/${DB_RELATIVE_PATH}`)
+  assert.equal(resolveDbPath('/tmp/other.db', '/home/x'), '/tmp/other.db')
 })

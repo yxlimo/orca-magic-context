@@ -1,12 +1,12 @@
 // The only place this plugin touches Magic Context's database. Read-only, one connection per read.
 //
-// Every query here is copied from Magic Context's own code so the panel cannot drift from what
-// `/ctx-status` and the Pi status line show:
-//   - the session row and the historian state: packages/pi-plugin/src/status-line.ts
-//   - the counts: packages/plugin/src/plugin/rpc-handlers.ts (buildSidebarSnapshot)
-// Magic Context has no out-of-process API (see docs/status-source.md), so reading its database is
-// the interface. Nothing here writes, and every query names its columns — session_meta alone has
-// 100+ columns and cached BLOBs.
+// Every query is copied from Magic Context's own code so the panel cannot drift from what its own
+// sidebar shows (`packages/plugin/src/plugin/rpc-handlers.ts: buildSidebarSnapshot`) — Magic Context
+// has no out-of-process API (docs/status-source.md), so reading its database is the interface.
+//
+// Nothing here writes, every query names its columns (session_meta alone has 100+ columns and cached
+// BLOBs), and every optional read records why it failed instead of reporting a zero: a zero the
+// database really holds and a table this database does not have must not look the same in the panel.
 
 import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
@@ -33,46 +33,49 @@ function openReadOnly(path) {
   return db
 }
 
+/** The session row's own columns, in the order Magic Context's status surfaces read them. */
+const SESSION_COLUMNS = [
+  'session_id',
+  'harness',
+  'last_response_time',
+  'last_input_tokens',
+  'last_context_percentage',
+  'detected_context_limit',
+  'detected_context_limit_provenance',
+  'last_observed_model_key',
+  'system_prompt_tokens',
+  'conversation_tokens',
+  'tool_call_tokens',
+  'memory_block_count',
+  'new_work_tokens',
+  'total_input_tokens',
+  'protected_tokens_effective',
+  'prior_boundary_ordinal',
+  'times_execute_threshold_reached',
+  'cache_ttl',
+  'compartment_in_progress',
+  'historian_failure_count',
+  'historian_last_failure_at',
+  'historian_last_error',
+  'last_transform_error'
+].join(', ')
+
 /**
- * The session row, from Magic Context's own status-line query plus the fields the panel shows.
- *
- * `sessionId` is the agent Orca has focused. That is the only key that can say which row is the
- * panel's own, because the table holds every harness (pi, opencode, omp) and the harness name alone
- * cannot tell two pi sessions apart. When the host cannot name an agent, or the agent is not in this
- * database yet, the fall back is the most recent non-subagent conversation — `pi` first, since that is
- * the harness Orca itself launches, then anything.
+ * The session row: the one Orca names when it can, else the newest conversation. `is_subagent = 0`
+ * skips historian child sessions, which live in the same table but are not a conversation.
  */
-function readSessionRow(db, sessionId) {
-  const columns = [
-    'session_id',
-    'harness',
-    'last_response_time',
-    'last_input_tokens',
-    'last_context_percentage',
-    'detected_context_limit',
-    'system_prompt_tokens',
-    'conversation_tokens',
-    'tool_call_tokens',
-    'memory_block_count',
-    'cache_ttl',
-    'compartment_in_progress',
-    'historian_failure_count',
-    'historian_last_failure_at',
-    'historian_last_error',
-    'last_transform_error'
-  ].join(', ')
+function readSessionRow(db, sessionId, errors) {
   if (typeof sessionId === 'string' && sessionId.length > 0) {
-    const own = db
-      .prepare(`select ${columns} from session_meta where session_id = ?`)
-      .get(sessionId)
+    const own = db.prepare(`select ${SESSION_COLUMNS} from session_meta where session_id = ?`).get(sessionId)
     if (own) {
       return { ...own, source: 'agent' }
     }
+    // Orca named a session this database has never written: not an error, the agent is just new.
   }
   const forHarness = (harness) =>
     db
       .prepare(
-        `select ${columns} from session_meta where coalesce(is_subagent, 0) = 0` +
+        `select ${SESSION_COLUMNS} from session_meta where coalesce(is_subagent, 0) = 0` +
           `${harness === null ? '' : ' and harness = ?'}` +
           ' order by last_response_time desc limit 1'
       )
@@ -81,13 +84,178 @@ function readSessionRow(db, sessionId) {
   return recent ? { ...recent, source: 'recent' } : null
 }
 
-/** A count from a table this plugin does not require: an older database may not have it yet. */
-function countOf(db, sql, ...params) {
+/**
+ * One optional read. A missing table or column is recorded against its field and the value stays
+ * `null`, which the panel renders as `—` next to the reason, never as `0`.
+ */
+function attempt(errors, field, fallback, read) {
   try {
-    return db.prepare(sql).get(...params)?.count ?? 0
-  } catch {
-    return 0
+    return read() ?? fallback
+  } catch (error) {
+    errors.push({ field, message: error instanceof Error ? error.message : String(error) })
+    return fallback
   }
+}
+
+function readCounts(db, sessionId, projectPath, errors) {
+  const counts = {}
+
+  counts.compartments = attempt(errors, 'compartments', null, () => {
+    const row = db.prepare('select count(*) as count from compartments where session_id = ?').get(sessionId)
+    return row?.count ?? 0
+  })
+  counts.latestCompartment = attempt(errors, 'latestCompartment', null, () => {
+    const row = db
+      .prepare(
+        'select sequence, title, created_at from compartments where session_id = ? order by sequence desc limit 1'
+      )
+      .get(sessionId)
+    if (!row) {
+      return null
+    }
+    return { sequence: row.sequence ?? 0, title: row.title ?? '', createdAt: row.created_at ?? 0 }
+  })
+  counts.memories = projectPath
+    ? attempt(errors, 'memories', null, () => {
+        const row = db
+          .prepare("select count(*) as count from memories where project_path = ? and status = 'active'")
+          .get(projectPath)
+        return row?.count ?? 0
+      })
+    : null
+  counts.sessionNotes = attempt(errors, 'sessionNotes', null, () => {
+    const row = db
+      .prepare(
+        "select count(*) as count from notes where session_id = ? and type = 'session' and status = 'active'"
+      )
+      .get(sessionId)
+    return row?.count ?? 0
+  })
+  counts.smartNotes = projectPath
+    ? attempt(errors, 'smartNotes', null, () => {
+        const row = db
+          .prepare(
+            "select count(*) as count from notes where project_path = ? and type = 'smart' and status = 'ready'"
+          )
+          .get(projectPath)
+        return row?.count ?? 0
+      })
+    : null
+  counts.sessionFacts = attempt(errors, 'sessionFacts', null, () => {
+    const row = db.prepare('select count(*) as count from session_facts where session_id = ?').get(sessionId)
+    return row?.count ?? 0
+  })
+
+  // Tags are every message part Magic Context numbered: `dropped` ones are what reductions took out
+  // of the request, so their token sum is the reduction total its sidebar reports.
+  counts.tags = attempt(errors, 'tags', null, () => {
+    const rows = db
+      .prepare(
+        'select status, count(*) as count, coalesce(sum(token_count), 0) as tokens from tags where session_id = ? group by status'
+      )
+      .all(sessionId)
+    const byStatus = { active: 0, dropped: 0, compacted: 0 }
+    const tokensByStatus = { active: 0, dropped: 0, compacted: 0 }
+    for (const row of rows) {
+      const status = String(row.status ?? '')
+      if (status in byStatus) {
+        byStatus[status] = row.count ?? 0
+        tokensByStatus[status] = row.tokens ?? 0
+      }
+    }
+    return {
+      counts: byStatus,
+      tokens: tokensByStatus,
+      total: byStatus.active + byStatus.dropped + byStatus.compacted
+    }
+  })
+
+  counts.pendingOps = attempt(errors, 'pendingOps', null, () => {
+    const rows = db
+      .prepare('select operation, count(*) as count from pending_ops where session_id = ? group by operation')
+      .all(sessionId)
+    return {
+      total: rows.reduce((sum, row) => sum + (row.count ?? 0), 0),
+      byOperation: rows.map((row) => ({ operation: String(row.operation ?? ''), count: row.count ?? 0 }))
+    }
+  })
+
+  counts.historian = attempt(errors, 'historian', null, () => {
+    const rows = db
+      .prepare('select status, count(*) as count from historian_runs where session_id = ? group by status')
+      .all(sessionId)
+    const byStatus = { success: 0, failed: 0, noop: 0 }
+    for (const row of rows) {
+      const status = String(row.status ?? '')
+      if (status in byStatus) {
+        byStatus[status] = row.count ?? 0
+      }
+    }
+    const last = db
+      .prepare(
+        'select status, failure_reason, compartments_produced, created_at from historian_runs where session_id = ? order by created_at desc limit 1'
+      )
+      .get(sessionId)
+    return {
+      runs: byStatus,
+      lastRun: last
+        ? {
+            status: String(last.status ?? ''),
+            failureReason: last.failure_reason || null,
+            compartmentsProduced: last.compartments_produced ?? 0,
+            at: last.created_at ?? 0
+          }
+        : null
+    }
+  })
+
+  // Tool schema cost is measured globally by Magic Context's own hook, keyed by provider/model/agent;
+  // the newest measurement group is the one the next request will pay.
+  counts.toolDefinitions = attempt(errors, 'toolDefinitions', null, () => {
+    const newest = db
+      .prepare(
+        'select provider_id, model_id, agent_name, max(recorded_at) as at from tool_definition_measurements group by provider_id, model_id, agent_name order by at desc limit 1'
+      )
+      .get()
+    if (!newest) {
+      return null
+    }
+    const sum = db
+      .prepare(
+        'select count(*) as tools, coalesce(sum(token_count), 0) as tokens from tool_definition_measurements where provider_id = ? and model_id = ? and agent_name = ?'
+      )
+      .get(newest.provider_id, newest.model_id, newest.agent_name)
+    return {
+      provider: String(newest.provider_id ?? ''),
+      model: String(newest.model_id ?? ''),
+      agent: String(newest.agent_name ?? ''),
+      tools: sum?.tools ?? 0,
+      tokens: sum?.tokens ?? 0,
+      recordedAt: newest.at ?? 0
+    }
+  })
+
+  counts.dream = projectPath
+    ? attempt(errors, 'dream', null, () => {
+        const row = db
+          .prepare(
+            'select started_at, finished_at, tasks_succeeded, tasks_failed, smart_notes_surfaced, smart_notes_pending from dream_runs where project_path = ? order by finished_at desc limit 1'
+          )
+          .get(projectPath)
+        return row
+          ? {
+              startedAt: row.started_at ?? 0,
+              finishedAt: row.finished_at ?? 0,
+              tasksSucceeded: row.tasks_succeeded ?? 0,
+              tasksFailed: row.tasks_failed ?? 0,
+              smartNotesSurfaced: row.smart_notes_surfaced ?? 0,
+              smartNotesPending: row.smart_notes_pending ?? 0
+            }
+          : null
+      })
+    : null
+
+  return counts
 }
 
 /**
@@ -97,33 +265,51 @@ function countOf(db, sql, ...params) {
  */
 export function readStatus(path, options = {}) {
   let db = null
+  const errors = []
   try {
     db = openReadOnly(path)
-    const session = readSessionRow(db, options.sessionId)
+    const session = readSessionRow(db, options.sessionId, errors)
     if (!session) {
-      return { ok: true, dbPath: path, session: null }
+      return { ok: true, dbPath: path, session: null, errors }
     }
 
     const sessionId = session.session_id
-    const projectPath =
+    const project = attempt(errors, 'projectPath', null, () =>
       db.prepare('select project_path from session_projects where session_id = ?').get(sessionId)
-        ?.project_path ?? null
+    )
+    const projectPath = project?.project_path ?? null
+    if (projectPath === null) {
+      // Memory and smart-note counts are per project: without the binding they read 0 for a reason
+      // the panel has to state, or it looks like this project has no memories at all.
+      errors.push({
+        field: 'projectPath',
+        message: 'no session_projects row for this session, so project-scoped counts are unavailable'
+      })
+    }
 
     return {
       ok: true,
       dbPath: path,
+      errors,
       session: {
         sessionId,
-        harness: session.harness ?? '',
         source: session.source,
+        harness: session.harness ?? '',
         lastResponseTime: session.last_response_time ?? 0,
         inputTokens: session.last_input_tokens ?? 0,
         usagePercentage: session.last_context_percentage ?? 0,
         contextLimit: session.detected_context_limit ?? 0,
+        contextLimitProvenance: session.detected_context_limit_provenance || null,
+        modelKey: session.last_observed_model_key || null,
         systemPromptTokens: session.system_prompt_tokens ?? 0,
         conversationTokens: session.conversation_tokens ?? 0,
         toolCallTokens: session.tool_call_tokens ?? 0,
         memoryBlockCount: session.memory_block_count ?? 0,
+        newWorkTokens: session.new_work_tokens ?? 0,
+        totalInputTokens: session.total_input_tokens ?? 0,
+        protectedTokens: session.protected_tokens_effective ?? 0,
+        boundaryOrdinal: session.prior_boundary_ordinal ?? null,
+        executeThresholdHits: session.times_execute_threshold_reached ?? 0,
         cacheTtl: session.cache_ttl || '5m',
         compartmentInProgress: Boolean(session.compartment_in_progress),
         historianFailureCount: session.historian_failure_count ?? 0,
@@ -131,39 +317,16 @@ export function readStatus(path, options = {}) {
         historianLastError: session.historian_last_error || null,
         lastTransformError: session.last_transform_error || null,
         projectPath,
-        compartmentCount: countOf(
-          db,
-          'select count(*) as count from compartments where session_id = ?',
-          sessionId
-        ),
-        memoryCount: projectPath
-          ? countOf(
-              db,
-              "select count(*) as count from memories where project_path = ? and status = 'active'",
-              projectPath
-            )
-          : 0,
-        sessionNoteCount: countOf(
-          db,
-          "select count(*) as count from notes where session_id = ? and type = 'session' and status = 'active'",
-          sessionId
-        ),
-        readySmartNoteCount: projectPath
-          ? countOf(
-              db,
-              "select count(*) as count from notes where project_path = ? and type = 'smart' and status = 'ready'",
-              projectPath
-            )
-          : 0,
-        pendingOpsCount: countOf(
-          db,
-          'select count(*) as count from pending_ops where session_id = ?',
-          sessionId
-        )
+        counts: readCounts(db, sessionId, projectPath, errors)
       }
     }
   } catch (error) {
-    return { ok: false, dbPath: path, error: error instanceof Error ? error.message : String(error) }
+    return {
+      ok: false,
+      dbPath: path,
+      errors,
+      error: error instanceof Error ? error.message : String(error)
+    }
   } finally {
     try {
       db?.close()

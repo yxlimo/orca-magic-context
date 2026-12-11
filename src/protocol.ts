@@ -4,12 +4,27 @@
 
 export type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
+/** One label/value line, as Magic Context's own sidebar draws them. */
+export type Row = {
+  label: string
+  value: string
+  /** A second, dimmer line: where the number came from, or why it is missing. */
+  note?: string
+}
+
+export type Section = {
+  title: string
+  rows: Row[]
+}
+
 export type Snapshot = {
   /** False when the database could not be read; the panel then shows `error`. */
   ok: boolean
   generatedAt: number
   dbPath: string
   error: string | null
+  /** Reads that failed inside an otherwise readable database: a table missing, a column gone. */
+  errors: { field: string; message: string }[]
   /** The status bar text, `mc: 90.1K (12%) · idle`, the same string the status bar item gets. */
   statusLine: string
   tone: Tone
@@ -23,27 +38,13 @@ export type Snapshot = {
     lastResponseAge: string
     contextPercent: number
     contextLabel: string
-    inputTokens: string
-    /** Empty when the database never recorded a limit. */
-    contextLimit: string
-    systemPromptTokens: string
-    conversationTokens: string
-    toolCallTokens: string
-    memoryBlockCount: number
-    cacheTtl: string
     /** `idle`, `historian`, or `⚠ historian failed`. */
     historian: string
     historianFailures: number
     historianLastError: string | null
     lastTransformError: string | null
   } | null
-  counts: {
-    compartments: number
-    memories: number
-    sessionNotes: number
-    smartNotes: number
-    pendingOps: number
-  } | null
+  sections: Section[]
 }
 
 export type SnapshotRequest = Record<string, never>

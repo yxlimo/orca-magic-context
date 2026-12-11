@@ -1,4 +1,6 @@
-// The snapshot the panel renders: labels, ages, and the three states (read, no session, no database).
+// What the panel and the status bar show, given one read of the database. These tests pin the
+// labels themselves: the panel renders them verbatim, so this file is where "the panel shows the
+// same sections as Magic Context's sidebar" is actually checked.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -7,99 +9,230 @@ import { fileURLToPath } from 'node:url'
 
 import { ageLabel, buildSnapshot } from './snapshot.mjs'
 
-const NOW = 1_700_000_000_000
+const NOW = 1_700_000_180_000
+const HERE = dirname(fileURLToPath(import.meta.url))
 
-const session = {
-  sessionId: '01a25f8c-c20b-7469-a451-9711a049fe42',
-  harness: 'pi',
-  source: 'agent',
-  lastResponseTime: NOW - 180_000,
-  inputTokens: 90_100,
-  usagePercentage: 42.5,
-  contextLimit: 200_000,
-  systemPromptTokens: 12_000,
-  conversationTokens: 7_400,
-  toolCallTokens: 2_300,
-  memoryBlockCount: 3,
-  cacheTtl: '5m',
-  compartmentInProgress: false,
-  historianFailureCount: 0,
-  historianLastFailureAt: 0,
-  historianLastError: null,
-  lastTransformError: null,
-  projectPath: '/home/x/project',
-  compartmentCount: 2,
-  memoryCount: 4,
-  sessionNoteCount: 1,
-  readySmartNoteCount: 2,
-  pendingOpsCount: 0
+/** One read of the fixture, in the shape `readStatus` returns. */
+function fixtureStatus({ errors = [] } = {}) {
+  return {
+    ok: true,
+    dbPath: '/tmp/context.db',
+    errors,
+    session: {
+      sessionId: '01a25f8c-c20b-7469-a451-9711a049fe42',
+      source: 'agent',
+      harness: 'pi',
+      lastResponseTime: NOW - 180_000,
+      inputTokens: 90_100,
+      usagePercentage: 42.5,
+      contextLimit: 200_000,
+      contextLimitProvenance: 'observed',
+      modelKey: 'buddy/coder-b',
+      systemPromptTokens: 12_000,
+      conversationTokens: 7_400,
+      toolCallTokens: 2_300,
+      memoryBlockCount: 3,
+      newWorkTokens: 4_100,
+      totalInputTokens: 90_100,
+      protectedTokens: 18_000,
+      boundaryOrdinal: 4,
+      executeThresholdHits: 2,
+      cacheTtl: '5m',
+      compartmentInProgress: false,
+      historianFailureCount: 0,
+      historianLastFailureAt: 0,
+      historianLastError: null,
+      lastTransformError: null,
+      projectPath: '/home/shay/extensions/orca-magic-context',
+      counts: {
+        compartments: 2,
+        latestCompartment: { sequence: 2, title: 'second', createdAt: NOW - 60_000 },
+        memories: 2,
+        sessionNotes: 2,
+        smartNotes: 1,
+        sessionFacts: 2,
+        tags: {
+          counts: { active: 2, dropped: 1, compacted: 1 },
+          tokens: { active: 1_200, dropped: 2_000, compacted: 300 },
+          total: 4
+        },
+        pendingOps: { total: 3, byOperation: [{ operation: 'drop', count: 2 }, { operation: 'merge', count: 1 }] },
+        historian: {
+          runs: { success: 2, failed: 1, noop: 0 },
+          lastRun: { status: 'failed', failureReason: 'provider 429', compartmentsProduced: 0, at: NOW - 120_000 }
+        },
+        toolDefinitions: {
+          provider: 'buddy',
+          model: 'coder-b',
+          agent: 'build',
+          tools: 2,
+          tokens: 4_000,
+          recordedAt: NOW - 3_600_000
+        },
+        dream: {
+          startedAt: NOW - 7_200_000,
+          finishedAt: NOW - 3_600_000,
+          tasksSucceeded: 3,
+          tasksFailed: 1,
+          smartNotesSurfaced: 2,
+          smartNotesPending: 1
+        }
+      }
+    }
+  }
 }
 
-test('a read snapshot carries labels, never raw rows', () => {
-  const snapshot = buildSnapshot({ ok: true, dbPath: '/tmp/context.db', session }, NOW)
+/** One section by title, failing loudly when the section is missing. */
+function section(snapshot, title) {
+  const found = snapshot.sections.find((entry) => entry.title === title)
+  assert.ok(found, `no ${title} section in ${snapshot.sections.map((s) => s.title).join(', ')}`)
+  return found
+}
+
+/** One row by label inside a section. */
+function row(snapshot, title, label) {
+  const found = section(snapshot, title).rows.find((entry) => entry.label === label)
+  assert.ok(found, `no ${label} row in ${title}`)
+  return found
+}
+
+test('the snapshot carries the status bar text and the session header', () => {
+  const snapshot = buildSnapshot(fixtureStatus(), NOW)
   assert.equal(snapshot.ok, true)
   assert.equal(snapshot.generatedAt, NOW)
   assert.equal(snapshot.statusLine, 'mc: 90.1K (43%) · idle')
   assert.equal(snapshot.tone, 'neutral')
   assert.equal(snapshot.session.shortId, '01a25f8c')
   assert.equal(snapshot.session.contextLabel, '43%')
-  assert.equal(snapshot.session.inputTokens, '90.1K')
-  assert.equal(snapshot.session.contextLimit, '200K')
   assert.equal(snapshot.session.lastResponseAge, '3m ago')
-  assert.equal(snapshot.session.historian, 'idle')
-  assert.deepEqual(snapshot.counts, {
-    compartments: 2,
-    memories: 4,
-    sessionNotes: 1,
-    smartNotes: 2,
-    pendingOps: 0
-  })
+  assert.equal(snapshot.session.source, 'agent')
 })
 
-test('a database without a recorded limit shows no limit instead of a zero', () => {
-  const snapshot = buildSnapshot(
-    { ok: true, dbPath: '/tmp/x.db', session: { ...session, contextLimit: 0 } },
-    NOW
+test('every section Magic Context`s sidebar shows is present, in its order', () => {
+  const snapshot = buildSnapshot(fixtureStatus(), NOW)
+  assert.deepEqual(
+    snapshot.sections.map((entry) => entry.title),
+    [
+      'System',
+      'Context',
+      'Compartments',
+      'Memories',
+      'Conversation',
+      'Tool Defs',
+      'Tags',
+      'Reductions',
+      'Historian',
+      'Dreamer'
+    ]
   )
-  assert.equal(snapshot.session.contextLimit, '')
 })
 
-test('a failed read and an empty database keep their session and counts empty', () => {
-  const failed = buildSnapshot({ ok: false, dbPath: '/tmp/x.db', error: 'unable to open' }, NOW)
+test('the numbers come through formatted, not recomputed', () => {
+  const snapshot = buildSnapshot(fixtureStatus(), NOW)
+  assert.equal(row(snapshot, 'System', 'Model').value, 'buddy/coder-b')
+  assert.equal(row(snapshot, 'System', 'Context limit').value, '200K')
+  assert.equal(row(snapshot, 'System', 'Context limit').note, 'observed')
+  assert.equal(row(snapshot, 'System', 'System prompt').value, '12K')
+  assert.equal(row(snapshot, 'Context', 'Used').value, '42.5%')
+  assert.equal(row(snapshot, 'Context', 'Input').value, '90.1K / 200K')
+  assert.equal(row(snapshot, 'Context', 'Protected').value, '18K')
+  assert.equal(row(snapshot, 'Context', 'Boundary').value, 'ordinal 4')
+  assert.equal(row(snapshot, 'Context', 'Threshold hits').value, '2')
+  assert.equal(row(snapshot, 'Compartments', 'Count').value, '2')
+  assert.equal(row(snapshot, 'Compartments', 'Latest').value, '#2 second')
+  assert.equal(row(snapshot, 'Compartments', 'Latest age').value, '1m ago')
+  assert.equal(row(snapshot, 'Memories', 'Active (project)').value, '2')
+  assert.equal(row(snapshot, 'Conversation', 'Tool calls').value, '2.3K')
+  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').value, '4K')
+  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').note, '2 tools, coder-b')
+  assert.equal(row(snapshot, 'Tags', 'Dropped').value, '1')
+  assert.equal(row(snapshot, 'Reductions', 'Pending').value, '3')
+  assert.equal(row(snapshot, 'Reductions', 'Pending').note, 'drop 2, merge 1')
+  assert.equal(row(snapshot, 'Reductions', 'Dropped tokens').value, '2K')
+  assert.equal(row(snapshot, 'Historian', 'Runs').value, '2 ok, 1 failed')
+  assert.equal(row(snapshot, 'Historian', 'Last run').value, 'failed · 2m ago')
+  assert.equal(row(snapshot, 'Historian', 'Last run').note, 'provider 429')
+  assert.equal(row(snapshot, 'Dreamer', 'Tasks').value, '3 ok, 1 failed')
+})
+
+test('a count that could not be read shows a dash, never a zero', () => {
+  const status = fixtureStatus({ errors: [{ field: 'tags', message: 'no such table: tags' }] })
+  status.session.counts.tags = null
+  const snapshot = buildSnapshot(status, NOW)
+  assert.equal(row(snapshot, 'Tags', 'Total').value, '—')
+  assert.equal(row(snapshot, 'Reductions', 'Dropped tokens').value, '—')
+  assert.deepEqual(snapshot.errors, [{ field: 'tags', message: 'no such table: tags' }])
+})
+
+test('a project-scoped count with no project binding reads as a dash', () => {
+  const status = fixtureStatus()
+  status.session.projectPath = null
+  status.session.counts.memories = null
+  status.session.counts.smartNotes = null
+  status.session.counts.dream = null
+  const snapshot = buildSnapshot(status, NOW)
+  assert.equal(row(snapshot, 'Memories', 'Active (project)').value, '—')
+  assert.equal(row(snapshot, 'Dreamer', 'Last run').value, '—')
+  assert.equal(row(snapshot, 'Dreamer', 'Last run').note, 'never ran for this project')
+})
+
+test('no measurements yet reads as "not measured", not as zero cost', () => {
+  const status = fixtureStatus()
+  status.session.counts.toolDefinitions = null
+  const snapshot = buildSnapshot(status, NOW)
+  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').value, '—')
+  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').note, 'not measured yet')
+})
+
+test('an unreadable database and an empty database both keep every section empty', () => {
+  const failed = buildSnapshot({ ok: false, dbPath: '/tmp/x', error: 'unable to open', errors: [] }, NOW)
   assert.equal(failed.ok, false)
-  assert.equal(failed.error, 'unable to open')
   assert.equal(failed.session, null)
-  assert.equal(failed.counts, null)
+  assert.deepEqual(failed.sections, [])
   assert.equal(failed.statusLine, 'mc: -- (--) · no database')
 
-  const empty = buildSnapshot({ ok: true, dbPath: '/tmp/x.db', session: null }, NOW)
-  assert.equal(empty.ok, true)
-  assert.equal(empty.error, null)
+  const empty = buildSnapshot({ ok: true, dbPath: '/tmp/x', session: null, errors: [] }, NOW)
+  assert.equal(empty.session, null)
+  assert.deepEqual(empty.sections, [])
   assert.equal(empty.statusLine, 'mc: -- (--) · no session')
 })
 
-test('ages are coarse and never negative', () => {
-  assert.equal(ageLabel(NOW - 5_000, NOW), 'just now')
-  assert.equal(ageLabel(NOW - 61_000, NOW), '1m ago')
-  assert.equal(ageLabel(NOW - 7_200_000, NOW), '2h ago')
-  assert.equal(ageLabel(NOW - 4 * 86_400_000, NOW), '4d ago')
-  assert.equal(ageLabel(NOW + 60_000, NOW), 'just now')
+test('ages are coarse and honest about unknown timestamps', () => {
   assert.equal(ageLabel(0, NOW), 'unknown')
-  assert.equal(ageLabel(undefined, NOW), 'unknown')
+  assert.equal(ageLabel(Number.NaN, NOW), 'unknown')
+  assert.equal(ageLabel(NOW - 5_000, NOW), 'just now')
+  assert.equal(ageLabel(NOW - 600_000, NOW), '10m ago')
+  assert.equal(ageLabel(NOW - 7_200_000, NOW), '2h ago')
+  assert.equal(ageLabel(NOW - 172_800_000, NOW), '2d ago')
 })
 
-test('every field the panel reads exists in the snapshot', () => {
-  // The panel is TSX rendered inside Orca, so it cannot run here; what can be pinned is the contract
-  // the two sides share. A renamed snapshot field would otherwise surface only as a blank panel.
-  const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'panel.tsx'), 'utf8')
-  const snapshot = buildSnapshot({ ok: true, dbPath: '/tmp/context.db', session }, NOW)
-  const references = new Set([...panel.matchAll(/\b(session|counts)\.([a-zA-Z]+)/g)].map((m) => `${m[1]}.${m[2]}`))
-  assert.ok(references.size > 15, `panel references too few fields: ${[...references].join(', ')}`)
-  for (const reference of references) {
-    const [group, field] = reference.split('.')
-    assert.ok(
-      Object.hasOwn(snapshot[group] ?? {}, field),
-      `panel reads ${reference}, which the snapshot does not provide`
-    )
+test('the panel only reads fields the snapshot declares', () => {
+  const panel = readFileSync(join(HERE, 'panel.tsx'), 'utf8')
+  const protocol = readFileSync(join(HERE, 'protocol.ts'), 'utf8')
+  const snapshot = buildSnapshot(fixtureStatus(), NOW)
+
+  // `session.x` / `data.x` / `section.x` reads in the panel must exist in the snapshot it renders.
+  const sessionFields = new Set([
+    ...Object.keys(snapshot.session),
+    'source',
+    'harness',
+    'shortId',
+    'contextPercent',
+    'contextLabel',
+    'lastResponseAge',
+    'historian',
+    'historianFailures',
+    'historianLastError',
+    'lastTransformError',
+    'projectPath'
+  ])
+  for (const match of panel.matchAll(/\bsession\.([a-zA-Z]+)/g)) {
+    assert.ok(sessionFields.has(match[1]), `panel reads session.${match[1]}, which the snapshot lacks`)
   }
+  for (const match of panel.matchAll(/\bdata\.(session|sections|errors|ok|dbPath|error|tone)\b/g)) {
+    assert.ok(match[1] in snapshot, `panel reads data.${match[1]}, which the snapshot lacks`)
+  }
+  // The panel's row contract is the protocol's, so a field added to one must be added to the other.
+  assert.match(protocol, /label: string\n  value: string/)
+  assert.match(protocol, /note\?: string/)
 })

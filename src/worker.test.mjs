@@ -54,8 +54,12 @@ test('activation publishes the status line and answers a panel', async (t) => {
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.ok, true)
     assert.equal(snapshot.session.shortId, '01a25f8c')
-    assert.equal(snapshot.counts.compartments, 2)
-    assert.equal(snapshot.counts.memories, 2)
+    // The panel is fed the same sections its own tests pin.
+    const section = snapshot.sections.find((entry) => entry.title === 'Compartments')
+    assert.equal(section.rows.find((row) => row.label === 'Count').value, '2')
+    const memories = snapshot.sections.find((entry) => entry.title === 'Memories')
+    assert.equal(memories.rows.find((row) => row.label === 'Active (project)').value, '2')
+    assert.deepEqual(snapshot.errors, [])
   } finally {
     await deactivate()
     cleanup()

@@ -23,10 +23,20 @@ SQLite 库，并且**逐字段照抄 MC 自己的算法**：
 | 显示的东西 | MC 的出处 |
 | --- | --- |
 | 状态栏文案、historian 状态 | `packages/pi-plugin/src/status-line.ts` |
-| 各项计数、token 列 | `packages/plugin/src/plugin/rpc-handlers.ts`（`buildSidebarSnapshot`） |
+| 面板全部板块 | `packages/plugin/src/plugin/rpc-handlers.ts`（`buildSidebarSnapshot`）+ `packages/plugin/src/tui/slots/sidebar-content.tsx`（板块划分） |
+| 板块里的行 | `session_meta` 列、`compartments`、`memories`、`notes`、`session_facts`、`tags`、`pending_ops`、`historian_runs`、`tool_definition_measurements`、`dream_runs` |
 
-MC 侧栏里那些依赖**进程内实时状态**的数字（工具定义实测 token、token 桶校准、rust 模块的 compartment 数）
-在进程外无法等价重算，插件不显示它们，也不拿别的值凑。
+面板板块（与 MC 侧栏同名同序）：System / Context / Compartments / Memories / Conversation / Tool Defs /
+Tags / Reductions / Historian / Dreamer。
+
+MC 侧栏里那几项依赖**进程内实时状态**：有效 execute threshold（配置 + 按模型换算）、tail hygiene 的实时扫描、
+m[0] 的 docs/profile 归属 token（要 MC 的分词器）。这些进程外拿不到，插件不显示，也不拿别的值凑。
+
+## 读不到就报错，不许当 0
+
+每个可选读取都过 `attempt(errors, field, fallback, read)`：表/列不存在（老版本 MC 的库）、工程绑定缺失、
+还没有测量值，都会记进 `errors[]`，值留 `null`，面板渲染成 `—` 并在顶部列出「N reads failed」及每条的
+SQL 错误原文。0 只表示数据库里真的是 0。
 
 ## 会话选择
 
@@ -46,7 +56,8 @@ MC 侧栏里那些依赖**进程内实时状态**的数字（工具定义实测 
 - 只出计数与元数据：`memories.content`、`compartments.content`、`notes.content` 一行都不读；
 - `src/source.test.mjs` 扫描源码：模块里不许出现写 SQL 动词，`db.exec` 只允许两条 pragma。
 
-实测：真实库（200 MB+，WAL，MC 正在用）单次读 2.8–3.0 ms。
+实测：真实库（200 MB+，WAL，MC 正在用）单次读 **≈20 ms**（前一版只读会话行和 4 个计数是 2.8 ms；
+加上 tags / historian_runs / tool_definition_measurements / dream_runs 后是 20 ms，仍远低于 50 ms 预算）。
 
 ## 轮询
 
@@ -55,7 +66,7 @@ MC 侧栏里那些依赖**进程内实时状态**的数字（工具定义实测 
 ## 开发
 
 ```bash
-node --test src/*.test.mjs      # 38 例
+node --test src/*.test.mjs      # 43 例
 orca plugin validate .          # manifest 校验
 orca plugin inspect .           # 它会拿到哪些权限、内容 hash
 orca plugin dev watch .         # 本机调试：加载 + 流式日志 + 面板
@@ -68,9 +79,10 @@ orca plugin shot <key>          # 截图
 | --- | --- | --- |
 | 1 | `orca plugin validate .` exit 0 | ✅ |
 | 2 | `orca plugin dev watch .` 面板出现、控制台无 error | ⛔ 本机跑不了，见下 |
-| 3 | 面板数字与直接查库逐字段一致 | ✅ 真实库：`mc: 120.5K (16%) · idle`、3 compartments、515 memories、1 smart note |
+| 3 | 面板板块与直接查库一致 | ✅ 真实库：`mc: 174.5K (23%) · idle`；3 compartments、519 memories、session facts 0、595 tags（dropped 383 / 206.2K tokens）、93 pending drops、historian 3 ok、tool defs 5.7K、dreamer 5h 前 |
 | 4 | 库临时改名 → 降级不崩、改回自动恢复 | ✅ `src/worker.test.mjs` |
-| 5 | 单次轮询 < 50 ms | ✅ 真实库单次读 2.8–3.0 ms |
+| 5 | 单次轮询 < 50 ms | ✅ 真实库全板块读 ≈20 ms |
+| 8 | 缺表/缺列 → 面板列出失败字段并显示 `—` | ✅ `src/read.test.mjs`（缺 tags/pendingOps/tool defs、缺工程绑定）+ `src/snapshot.test.mjs` |
 | 6 | 只读（源码无写 SQL、库 mtime 不变） | ✅ `src/source.test.mjs` |
 | 7 | 关掉 setting 后状态栏消失且停止轮询 | ✅ `src/worker.test.mjs` |
 

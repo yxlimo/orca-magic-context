@@ -10,6 +10,19 @@ import { DatabaseSync } from 'node:sqlite'
 export const SESSION = '01a25f8c-c20b-7469-a451-9711a049fe42'
 export const PROJECT = '/home/shay/extensions/orca-magic-context'
 
+/** Every optional table the reader counts; a test can drop some to pin the degradation path. */
+export const ALL_TABLES = [
+  'compartments',
+  'memories',
+  'notes',
+  'pending_ops',
+  'tags',
+  'historian_runs',
+  'tool_definition_measurements',
+  'dream_runs',
+  'session_facts'
+]
+
 /** A temporary directory a test can build a database in and remove afterwards. */
 export function tempDir() {
   const dir = mkdtempSync(join(tmpdir(), 'orca-mc-'))
@@ -18,10 +31,11 @@ export function tempDir() {
 
 /**
  * Builds the database. `seed: false` leaves it empty so a test can pin the "no session" state, and
- * `tables: []` skips the optional count tables so a test can pin the degradation path.
+ * `tables: []` skips the optional tables so a test can pin the degradation path.
  */
-export function fixtureDb(path, { seed = true, tables = ['compartments', 'memories', 'notes', 'pending_ops'] } = {}) {
+export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PROJECT } = {}) {
   const db = new DatabaseSync(path)
+  const has = (name) => tables.includes(name)
   db.exec(`
     create table session_meta (
       session_id text primary key,
@@ -29,12 +43,19 @@ export function fixtureDb(path, { seed = true, tables = ['compartments', 'memori
       last_response_time integer,
       last_context_percentage real,
       last_input_tokens integer,
+      detected_context_limit integer,
+      detected_context_limit_provenance text,
+      last_observed_model_key text,
       system_prompt_tokens integer,
       conversation_tokens integer,
       tool_call_tokens integer,
       memory_block_count integer,
+      new_work_tokens integer,
+      total_input_tokens integer,
+      protected_tokens_effective integer,
+      prior_boundary_ordinal integer,
+      times_execute_threshold_reached integer,
       cache_ttl text,
-      detected_context_limit integer,
       compartment_in_progress integer,
       historian_failure_count integer,
       historian_last_failure_at integer,
@@ -43,10 +64,15 @@ export function fixtureDb(path, { seed = true, tables = ['compartments', 'memori
       is_subagent integer
     );
     create table session_projects (session_id text, harness text, project_path text, updated_at integer);
-    ${tables.includes('compartments') ? 'create table compartments (id integer primary key, session_id text, sequence integer, title text);' : ''}
-    ${tables.includes('memories') ? 'create table memories (id integer primary key, project_path text, category text, content text, status text);' : ''}
-    ${tables.includes('notes') ? 'create table notes (id integer primary key, type text, status text, content text, session_id text, project_path text);' : ''}
-    ${tables.includes('pending_ops') ? 'create table pending_ops (id integer primary key, session_id text, operation text);' : ''}
+    ${has('compartments') ? 'create table compartments (id integer primary key, session_id text, sequence integer, title text, created_at integer);' : ''}
+    ${has('memories') ? 'create table memories (id integer primary key, project_path text, category text, content text, status text);' : ''}
+    ${has('notes') ? 'create table notes (id integer primary key, type text, status text, content text, session_id text, project_path text);' : ''}
+    ${has('pending_ops') ? 'create table pending_ops (id integer primary key, session_id text, operation text);' : ''}
+    ${has('tags') ? 'create table tags (id integer primary key, session_id text, type text, status text, token_count integer);' : ''}
+    ${has('historian_runs') ? 'create table historian_runs (id integer primary key, session_id text, status text, failure_reason text, compartments_produced integer, created_at integer);' : ''}
+    ${has('tool_definition_measurements') ? 'create table tool_definition_measurements (provider_id text, model_id text, agent_name text, tool_id text, token_count integer, recorded_at integer);' : ''}
+    ${has('dream_runs') ? 'create table dream_runs (id integer primary key, project_path text, started_at integer, finished_at integer, tasks_succeeded integer, tasks_failed integer, smart_notes_surfaced integer, smart_notes_pending integer);' : ''}
+    ${has('session_facts') ? 'create table session_facts (id integer primary key, session_id text, category text, content text);' : ''}
   `)
   if (!seed) {
     db.close()
@@ -62,10 +88,12 @@ export function fixtureDb(path, { seed = true, tables = ['compartments', 'memori
   insert(
     `insert into session_meta (
       session_id, harness, last_response_time, last_context_percentage, last_input_tokens,
-      system_prompt_tokens, conversation_tokens, tool_call_tokens, memory_block_count, cache_ttl,
-      detected_context_limit, compartment_in_progress, historian_failure_count,
+      detected_context_limit, detected_context_limit_provenance, last_observed_model_key,
+      system_prompt_tokens, conversation_tokens, tool_call_tokens, memory_block_count,
+      new_work_tokens, total_input_tokens, protected_tokens_effective, prior_boundary_ordinal,
+      times_execute_threshold_reached, cache_ttl, compartment_in_progress, historian_failure_count,
       historian_last_failure_at, historian_last_error, last_transform_error, is_subagent
-    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       [
         SESSION,
@@ -73,12 +101,19 @@ export function fixtureDb(path, { seed = true, tables = ['compartments', 'memori
         1_700_000_000_000,
         42.5,
         90_100,
+        200_000,
+        'observed',
+        'buddy/coder-b',
         12_000,
         7_400,
         2_300,
         3,
+        4_100,
+        90_100,
+        18_000,
+        4,
+        2,
         '5m',
-        200_000,
         0,
         0,
         0,
@@ -88,32 +123,69 @@ export function fixtureDb(path, { seed = true, tables = ['compartments', 'memori
       ]
     ]
   )
-  insert('insert into session_projects values (?,?,?,?)', [[SESSION, 'pi', PROJECT, 1_700_000_000_000]])
+  insert('insert into session_projects values (?,?,?,?)', [[SESSION, 'pi', project, 1_700_000_000_000]])
 
-  if (tables.includes('compartments')) {
-    insert('insert into compartments values (?,?,?,?)', [
-      [1, SESSION, 1, 'first'],
-      [2, SESSION, 2, 'second']
+  if (has('compartments')) {
+    insert('insert into compartments values (?,?,?,?,?)', [
+      [1, SESSION, 1, 'first', 1_699_999_000_000],
+      [2, SESSION, 2, 'second', 1_700_000_000_000]
     ])
   }
-  if (tables.includes('memories')) {
+  if (has('memories')) {
     insert('insert into memories values (?,?,?,?,?)', [
-      [1, PROJECT, 'PROJECT_RULES', 'a', 'active'],
-      [2, PROJECT, 'CONSTRAINTS', 'b', 'active'],
-      [3, PROJECT, 'CONSTRAINTS', 'c', 'archived']
+      [1, project, 'PROJECT_RULES', 'a', 'active'],
+      [2, project, 'CONSTRAINTS', 'b', 'active'],
+      [3, project, 'CONSTRAINTS', 'c', 'archived']
     ])
   }
-  if (tables.includes('notes')) {
+  if (has('notes')) {
     insert('insert into notes values (?,?,?,?,?,?)', [
       [1, 'session', 'active', 'a', SESSION, null],
       [2, 'session', 'active', 'b', SESSION, null],
       [3, 'session', 'dismissed', 'c', SESSION, null],
-      [4, 'smart', 'ready', 'd', null, PROJECT],
-      [5, 'smart', 'pending', 'e', null, PROJECT]
+      [4, 'smart', 'ready', 'd', null, project],
+      [5, 'smart', 'pending', 'e', null, project]
     ])
   }
-  if (tables.includes('pending_ops')) {
-    insert('insert into pending_ops values (?,?,?)', [[1, SESSION, 'drop']])
+  if (has('pending_ops')) {
+    insert('insert into pending_ops values (?,?,?)', [
+      [1, SESSION, 'drop'],
+      [2, SESSION, 'drop'],
+      [3, SESSION, 'merge']
+    ])
+  }
+  if (has('tags')) {
+    insert('insert into tags values (?,?,?,?,?)', [
+      [1, SESSION, 'message', 'active', 500],
+      [2, SESSION, 'tool', 'active', 700],
+      [3, SESSION, 'tool', 'dropped', 2_000],
+      [4, SESSION, 'message', 'compacted', 300]
+    ])
+  }
+  if (has('historian_runs')) {
+    insert('insert into historian_runs values (?,?,?,?,?,?)', [
+      [1, SESSION, 'success', null, 2, 1_699_999_000_000],
+      [2, SESSION, 'failed', 'provider 429', 0, 1_700_000_000_000],
+      [3, SESSION, 'success', null, 1, 1_699_998_000_000]
+    ])
+  }
+  if (has('tool_definition_measurements')) {
+    insert('insert into tool_definition_measurements values (?,?,?,?,?,?)', [
+      ['buddy', 'coder-b', 'build', 'read', 1_200, 1_700_000_000_000],
+      ['buddy', 'coder-b', 'build', 'bash', 2_800, 1_700_000_000_000],
+      ['old', 'model', 'build', 'read', 9_999, 1_699_000_000_000]
+    ])
+  }
+  if (has('dream_runs')) {
+    insert('insert into dream_runs values (?,?,?,?,?,?,?,?)', [
+      [1, project, 1_699_000_000_000, 1_699_500_000_000, 3, 1, 2, 1]
+    ])
+  }
+  if (has('session_facts')) {
+    insert('insert into session_facts values (?,?,?,?)', [
+      [1, SESSION, 'CONSTRAINTS', 'fact a'],
+      [2, SESSION, 'PROJECT_RULES', 'fact b']
+    ])
   }
   db.close()
 }

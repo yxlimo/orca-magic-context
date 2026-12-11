@@ -9,7 +9,6 @@ import {
   EmptyState,
   Heading,
   IconButton,
-  on,
   plugin,
   Progress,
   read,
@@ -22,7 +21,7 @@ import {
   ui,
   type PanelContext
 } from 'orca'
-import type { Snapshot, Tone } from './protocol'
+import type { Section, Snapshot, Tone } from './protocol'
 
 /** The last snapshot the worker sent, or null before the first answer. */
 const snapshot = atom<Snapshot | null>('snapshot')
@@ -44,32 +43,37 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('mc.snapshot', (next) => set(snapshot, next)))
 }
 
-/** One figure with its caption, the panel's unit of layout. */
-function Metric({ label, value, tone }: { label: string; value: string; tone?: Tone }) {
+/** Label/value lines such as the token breakdown of one section. */
+function Rows({ rows }: { rows: Section['rows'] }) {
   return (
-    <Stack gap="none">
-      <Text muted size="xs">
-        {label}
-      </Text>
-      <Text weight="medium" tone={tone}>
-        {value}
-      </Text>
+    <Stack gap="xs">
+      {rows.map((row) => (
+        <Row key={row.label} justify="between" align="start">
+          <Text muted size="xs">
+            {row.label}
+          </Text>
+          <Stack gap="none" align="end">
+            <Text size="xs">{row.value}</Text>
+            {row.note === undefined ? null : (
+              <Text muted size="xs">
+                {row.note}
+              </Text>
+            )}
+          </Stack>
+        </Row>
+      ))}
     </Stack>
   )
 }
 
-/** Label/value rows such as the token breakdown. */
-function Rows({ rows }: { rows: { label: string; value: string }[] }) {
+/** One section of the snapshot, titled the way Magic Context titles it. */
+function Block({ section }: { section: Section }) {
   return (
     <Stack gap="xs">
-      {rows.map((row) => (
-        <Row key={row.label} justify="between">
-          <Text muted size="xs">
-            {row.label}
-          </Text>
-          <Text size="xs">{row.value}</Text>
-        </Row>
-      ))}
+      <Text muted size="xs" weight="medium">
+        {section.title.toUpperCase()}
+      </Text>
+      <Rows rows={section.rows} />
     </Stack>
   )
 }
@@ -127,15 +131,26 @@ export default function Panel() {
         <Text muted size="xs" truncate>
           {data.dbPath}
         </Text>
-        <Text muted size="xs">
-          The panel reads the file read-only and tries again on every refresh. Magic Context writing
-          to it, or a moved database, is the usual cause.
-        </Text>
       </Stack>
     )
   }
 
-  if (data.session === null || data.counts === null) {
+  // Reads that failed inside a readable database. Shown before the numbers, because a `—` below is
+  // one of these.
+  const errors =
+    data.errors.length === 0 ? null : (
+      <Card title={`${data.errors.length} read${data.errors.length === 1 ? '' : 's'} failed`}>
+        <Stack gap="xs">
+          {data.errors.map((error) => (
+            <Text key={error.field} tone="danger" size="xs">
+              {error.field}: {error.message}
+            </Text>
+          ))}
+        </Stack>
+      </Card>
+    )
+
+  if (data.session === null) {
     return (
       <Stack gap="md">
         {header}
@@ -144,6 +159,7 @@ export default function Panel() {
           title="No session yet"
           description="Magic Context has not recorded a session on this machine. Start an agent and it appears here."
         />
+        {errors}
         <Text muted size="xs" truncate>
           {data.dbPath}
         </Text>
@@ -152,55 +168,26 @@ export default function Panel() {
   }
 
   const session = data.session
-  const counts = data.counts
   return (
     <Stack gap="md">
       {header}
       {ui.has('Progress') ? (
-        <Progress
-          label="Context used"
-          labelHidden
-          value={Math.max(0, Math.min(100, session.contextPercent))}
-        />
+        <Progress label="Context used" labelHidden value={Math.max(0, Math.min(100, session.contextPercent))} />
       ) : null}
       <Text muted size="xs">
-        {session.inputTokens}
-        {session.contextLimit === '' ? '' : ` of ${session.contextLimit}`} input tokens ·{' '}
-        {session.lastResponseAge} · session {session.shortId} ({session.harness})
+        session {session.shortId} ({session.harness}) · {session.lastResponseAge} ·{' '}
+        {session.source === 'agent' ? 'focused agent' : 'newest session'}
       </Text>
 
       <Row gap="xs" wrap>
-        <Badge tone={session.historian.startsWith('⚠') ? 'warning' : 'neutral'}>
-          {session.historian}
-        </Badge>
+        <Badge tone={session.historian.startsWith('⚠') ? 'warning' : 'neutral'}>{session.historian}</Badge>
         {session.historianFailures > 0 ? (
           <Badge tone="warning">{session.historianFailures} historian failures</Badge>
         ) : null}
-        {counts.pendingOps > 0 ? <Badge tone="accent">{counts.pendingOps} pending</Badge> : null}
-        <Badge tone={session.source === 'agent' ? 'success' : 'neutral'}>
-          {session.source === 'agent' ? 'focused agent' : 'newest session'}
-        </Badge>
-        <Badge tone="neutral">cache TTL {session.cacheTtl}</Badge>
+        {session.projectPath === null ? <Badge tone="warning">no project binding</Badge> : null}
       </Row>
 
-      <Row gap="lg" wrap>
-        <Metric label="Compartments" value={String(counts.compartments)} />
-        <Metric label="Memories" value={String(counts.memories)} />
-        <Metric label="Session notes" value={String(counts.sessionNotes)} />
-        <Metric label="Smart notes" value={String(counts.smartNotes)} />
-      </Row>
-
-      <Separator />
-
-      <Rows
-        rows={[
-          { label: 'System prompt', value: session.systemPromptTokens },
-          { label: 'Conversation', value: session.conversationTokens },
-          { label: 'Tool calls', value: session.toolCallTokens },
-          { label: 'Memory block', value: `${session.memoryBlockCount} memories` }
-        ]}
-      />
-
+      {errors}
       {session.historianLastError === null ? null : (
         <Text tone="danger" size="xs">
           Historian: {session.historianLastError}
@@ -212,6 +199,14 @@ export default function Panel() {
         </Text>
       )}
 
+      {data.sections.map((section, index) => (
+        <Stack key={section.title} gap="md">
+          {index === 0 ? null : <Separator />}
+          <Block section={section} />
+        </Stack>
+      ))}
+
+      <Separator />
       <Row justify="between" align="center">
         <Text muted size="xs" truncate>
           Read-only · {data.dbPath}
