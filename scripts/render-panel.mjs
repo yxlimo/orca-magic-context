@@ -26,6 +26,8 @@ let sessionId = flag('session')
 if (useFixture) {
   const { fixtureDb, tempDir, SESSION } = await import('../src/mc/test-fixture.mjs')
   const fixture = tempDir()
+  // Leaving these behind fills /tmp with a database every smoke run.
+  process.on('exit', () => fixture.cleanup())
   fixtureDb(fixture.dbPath)
   dbPath = fixture.dbPath
   sessionId = sessionId ?? SESSION.agentSessionId ?? SESSION.piSessionId ?? null
