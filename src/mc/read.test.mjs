@@ -176,6 +176,55 @@ test('an explicit session id wins over recency and harness', () => {
   }
 })
 
+test('the footprint separates "this session is empty" from "this database is empty"', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    // Another conversation Magic Context has written plenty for, newer than the fixture's own.
+    db.prepare(
+      'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
+    ).run('other-session', 'opencode2', 1_800_000_000_000, 0)
+    db.prepare('insert into compartments (session_id, sequence, title, created_at) values (?,?,?,?)').run(
+      'other-session',
+      1,
+      'theirs',
+      1_800_000_000_000
+    )
+    db.close()
+
+    const status = readStatus(dbPath, { sessionId: 'other-session' })
+    assert.equal(status.ok, true)
+    const { footprint } = status
+    // The database as a whole is not empty...
+    assert.equal(footprint.sessions, 2)
+    assert.equal(footprint.compartments, 3)
+    assert.equal(footprint.memories, 3)
+    // ...and the session on screen is not the one it is empty for.
+    assert.equal(footprint.session.compartments, 1)
+    assert.equal(footprint.session.projects, 0)
+    assert.equal(footprint.newest[0].sessionId, 'other-session')
+
+    // A session Magic Context wrote a row for but nothing else: zero for it, not a zero database.
+    const db2 = new DatabaseSync(dbPath)
+    db2
+      .prepare('insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)')
+      .run('fresh-session', 'pi', 1_900_000_000_000, 0)
+    db2.close()
+    const empty = readStatus(dbPath, { sessionId: 'fresh-session' })
+    assert.equal(empty.session.sessionId, 'fresh-session')
+    assert.equal(empty.footprint.session.compartments, 0)
+    assert.equal(empty.footprint.session.tags, 0)
+    assert.equal(empty.footprint.compartments, 3)
+
+    // An id the database has no row for falls back to the newest session rather than showing nothing:
+    // the panel must show something real, not an empty shell.
+    assert.equal(readStatus(dbPath, { sessionId: 'never-written' }).session.sessionId, 'fresh-session')
+  } finally {
+    cleanup()
+  }
+})
+
 test('subagent sessions are not conversations', () => {
   const { dbPath, cleanup } = tempDir()
   try {

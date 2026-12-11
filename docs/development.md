@@ -51,6 +51,28 @@ m[0] 的 docs/profile 归属 token（要 MC 的分词器）。这些进程外拿
 老 schema 是常态（MC 一直在加列），所以会话行按 `pragma table_info(session_meta)` 取实际存在的列，
 少一列只让那一项变 `null` 并记一条 `sessionColumns` 错误，不会让整个读取失败。
 
+### 一排 0 到底是谁的问题
+
+面板上一堆 0 只有两种原因：MC 还没写过这个会话，或者插件读的库根本不是 MC 在写的那个（旧副本、
+换了 HOME、`dbPath` 写错）。两者的会话行一模一样，看面板分不出来。
+
+所以每次读都算一份「库的体量」并在日志里落一行（值变了才重打）：
+
+```
+mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 projects=1256 historianRuns=…
+  | newest: 01a25f8c(pi, 15c) 01a255fc(pi, 820c) 01a1b086(pi, 127c)
+  | this session: compartments=15 tags=1295 projects=1
+```
+
+`newest` 是 MC 最近写过的三个会话，括号里是它们各自的分段数。判读：
+
+- **整体都是 0** → 这个库是空的：MC 没写过，或者 `dbPath` 指错了（换机器最常见）；
+- **整体有数、`this session` 是 0** → 库里数据在，是这个会话（或聚焦的会话选错了）没东西；
+- 后一种情况日志会补一句 `mc: this session is empty in a database that is not …`，前者补
+  `mc: this database is empty for every session …`。
+
+`node scripts/render-panel.mjs` 会打同一行，不用等日志。
+
 ## 会话选择
 
 `session_meta` 是 pi / opencode2 / omp 共用的表，historian 子会话也写在这里，所以 harness 名字不足以说明

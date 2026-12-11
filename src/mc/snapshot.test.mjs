@@ -128,6 +128,25 @@ test('every section Magic Context`s sidebar shows is present, in its order', () 
   )
 })
 
+test('a profile version of zero reads as "no m0 built yet", not version zero', () => {
+  // Magic Context stores 0 until it builds the cached m0. Printing that 0 invites a hunt for a bug
+  // that is not there, so the row goes to a dash and says why.
+  const status = fixtureStatus()
+  status.session.cachedProfileVersion = 0
+  status.session.counts.profileVersion = 0
+  const snapshot = buildSnapshot(status, NOW)
+  const cached = row(snapshot, 'User Profile', 'Cached m0')
+  assert.equal(cached.value, '—')
+})
+
+test('a profile block built from an older profile version says it is stale', () => {
+  const status = fixtureStatus()
+  status.session.cachedProfileVersion = 17
+  status.session.counts.profileVersion = 19
+  const snapshot = buildSnapshot(status, NOW)
+  assert.match(row(snapshot, 'User Profile', 'Cached m0').note, /stale/)
+})
+
 test('the numbers come through formatted, not recomputed', () => {
   const snapshot = buildSnapshot(fixtureStatus(), NOW)
   assert.equal(row(snapshot, 'System', 'Model').value, 'buddy/coder-b')

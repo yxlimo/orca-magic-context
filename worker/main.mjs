@@ -55,6 +55,68 @@ export default async function activate(orca) {
   }
 
   /**
+   * What the database holds in total, and whether the session on screen holds anything.
+   *
+   * Every zero on the panel is either "Magic Context has not written this yet" or "this is not the
+   * database Magic Context is writing to", and the panel cannot tell those apart — the totals can.
+   * Logged once per database, and again whenever the answer changes (Magic Context filling in).
+   */
+  let footprintLine = null
+  function logFootprint(status) {
+    const footprint = status?.footprint
+    if (!footprint) {
+      return
+    }
+    const newest = (footprint.newest ?? [])
+      .map((row) => `${row.sessionId.slice(0, 8)}(${row.harness}, ${row.compartments}c)`)
+      .join(' ')
+    const line =
+      `sessions=${num(footprint.sessions)} memories=${num(footprint.memories)}` +
+      ` compartments=${num(footprint.compartments)} notes=${num(footprint.notes)}` +
+      ` projects=${num(footprint.projects)} historianRuns=${num(footprint.historianRuns)}` +
+      ` | newest: ${newest || '-'} | this session: compartments=${num(footprint.session?.compartments)}` +
+      ` tags=${num(footprint.session?.tags)} projects=${num(footprint.session?.projects)}`
+    if (line === footprintLine) {
+      return
+    }
+    footprintLine = line
+    log(`mc: db footprint — ${line}`)
+
+    // The panel reads as zeros here; say which of the two causes the totals point at.
+    if (status.ok && footprint.session?.compartments === 0 && footprint.session?.tags === 0) {
+      const elsewhere = (footprint.newest ?? []).filter(
+        (row) => row.sessionId !== status.session.sessionId && row.compartments > 0
+      )
+      if ((footprint.compartments ?? 0) > 0 || elsewhere.length > 0) {
+        log(
+          'mc: this session is empty in a database that is not — Magic Context has compartments for' +
+            ' other sessions, so check that the focused session is the one being shown'
+        )
+      } else if ((footprint.memories ?? 0) === 0 && (footprint.compartments ?? 0) === 0) {
+        log(
+          'mc: this database is empty for every session — either Magic Context has not written yet,' +
+            ' or dbPath points at a database it is not writing to'
+        )
+      }
+    }
+  }
+
+  const num = (value) => (value === null || value === undefined ? '?' : String(value))
+
+  /** `context.panel` is `{ id, surface, contributionId }`; logging the object prints [object Object]. */
+  const panelLabel = (context) => {
+    const panel = context?.panel
+    if (panel === null || panel === undefined) {
+      return '-'
+    }
+    if (typeof panel === 'string') {
+      return panel
+    }
+    return typeof panel.id === 'string' ? `${panel.id}${panel.surface ? `/${panel.surface}` : ''}` : '-'
+  }
+
+
+  /**
    * One read, never throwing: a missing or unreadable database becomes a snapshot with `ok: false`.
    * The connection is opened and closed per read, so a database Magic Context renames or replaces
    * shows up as a failed read on the next poll instead of a handle onto the old file.
@@ -65,7 +127,8 @@ export default async function activate(orca) {
   async function read(why) {
     const dbPath = resolveDbPath(settings.dbPath)
     const agent = await focusedAgent(orca)
-    snapshot = buildSnapshot(readStatus(dbPath, { sessionId: agent?.sessionId }))
+    const status = readStatus(dbPath, { sessionId: agent?.sessionId })
+    snapshot = buildSnapshot(status)
 
     const line = snapshot.ok ? null : snapshot.error
     if (line !== lastErrorLine) {
@@ -85,6 +148,8 @@ export default async function activate(orca) {
         log(`mc: read failed — ${key}`)
       }
     }
+
+    logFootprint(status)
 
     if (snapshot.ok) {
       log(
@@ -191,7 +256,7 @@ export default async function activate(orca) {
     }
     await publishStatusBar()
     schedule()
-    log(`mc: mc.snapshot answered (${fresh ? 'fresh read' : 'cached'}) panel=${context?.panel ?? '-'}`)
+    log(`mc: mc.snapshot answered (${fresh ? 'fresh read' : 'cached'}) panel=${panelLabel(context)}`)
     return snapshot
   }
 
@@ -206,7 +271,7 @@ export default async function activate(orca) {
       orca.panels.post('mc.snapshot', snapshot)
     }
     schedule()
-    log(`mc: mc.refresh answered panel=${context?.panel ?? '-'}`)
+    log(`mc: mc.refresh answered panel=${panelLabel(context)}`)
     return snapshot
   })
 

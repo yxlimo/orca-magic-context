@@ -109,6 +109,67 @@ function readSessionRow(db, sessionId, errors) {
  * One optional read. A missing table or column is recorded against its field and the value stays
  * `null`, which the panel renders as `—` next to the reason, never as `0`.
  */
+/**
+ * How much is in this database at all, and does the session we are showing have anything in it?
+ *
+ * A panel full of zeros has two very different causes — Magic Context has not written anything yet,
+ * or the plugin is looking at a database Magic Context is not writing to (a stale copy, a different
+ * home directory) — and the session's own row cannot tell them apart. These totals can, so they go
+ * to the log once per start rather than onto the panel.
+ */
+function readFootprint(db, sessionId, errors) {
+  const count = (field, sql, ...params) =>
+    attempt(errors, field, null, () => db.prepare(sql).get(...params)?.count ?? 0)
+
+  const footprint = {
+    sessions: count('footprintSessions', 'select count(*) as count from session_meta'),
+    memories: count('footprintMemories', 'select count(*) as count from memories'),
+    compartments: count('footprintCompartments', 'select count(*) as count from compartments'),
+    notes: count('footprintNotes', 'select count(*) as count from notes'),
+    projects: count('footprintProjects', 'select count(*) as count from session_projects'),
+    historianRuns: count('footprintHistorianRuns', 'select count(*) as count from historian_runs')
+  }
+
+  // The sessions Magic Context wrote most recently, with what each one has: if the panel picked a
+  // session that is empty while another one is not, that is visible here in one line.
+  footprint.newest = attempt(errors, 'footprintNewest', null, () =>
+    db
+      .prepare(
+        `select m.session_id as sessionId, m.harness as harness,
+                m.last_response_time as lastResponseTime,
+                (select count(*) from compartments c where c.session_id = m.session_id) as compartments
+           from session_meta m
+          where coalesce(m.is_subagent, 0) = 0
+          order by m.last_response_time desc
+          limit 3`
+      )
+      .all()
+      .map((row) => ({
+        sessionId: String(row.sessionId ?? ''),
+        harness: String(row.harness ?? ''),
+        lastResponseTime: Number(row.lastResponseTime ?? 0),
+        compartments: Number(row.compartments ?? 0)
+      }))
+  )
+
+  footprint.session = attempt(errors, 'footprintSession', null, () => {
+    const row = db
+      .prepare(
+        `select (select count(*) from compartments c where c.session_id = ?) as compartments,
+                (select count(*) from tags t where t.session_id = ?) as tags,
+                (select count(*) from session_projects p where p.session_id = ?) as projects`
+      )
+      .get(sessionId, sessionId, sessionId)
+    return {
+      compartments: Number(row?.compartments ?? 0),
+      tags: Number(row?.tags ?? 0),
+      projects: Number(row?.projects ?? 0)
+    }
+  })
+
+  return footprint
+}
+
 function attempt(errors, field, fallback, read) {
   try {
     return read() ?? fallback
@@ -321,6 +382,8 @@ export function readStatus(path, options = {}) {
       ok: true,
       dbPath: path,
       errors,
+      /** The database as a whole, for the log: it is what tells "empty" from "wrong database". */
+      footprint: readFootprint(db, sessionId, errors),
       session: {
         sessionId,
         source: session.source,

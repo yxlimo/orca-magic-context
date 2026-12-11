@@ -120,7 +120,9 @@ function buildSections(session, now) {
       { label: 'Version', value: num(counts.profileVersion) },
       {
         label: 'Cached m0',
-        value: num(session.cachedProfileVersion),
+        // 0 is Magic Context's "no m0 built yet", not version zero: a version number that never
+        // existed reads as a real value and sends you looking for a bug that is not there.
+        value: session.cachedProfileVersion ? String(session.cachedProfileVersion) : '—',
         note:
           counts.profileVersion === null || session.cachedProfileVersion === null
             ? undefined

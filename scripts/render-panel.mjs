@@ -53,6 +53,19 @@ const text = await renderPanel({ initial: { snapshot } })
 console.log(`database: ${dbPath}`)
 console.log(`session:  ${snapshot.session.shortId} (${snapshot.session.harness}) source=${snapshot.session.source}`)
 console.log(`read:     ${elapsed.toFixed(1)} ms, ${snapshot.sections.length} sections, ${snapshot.errors.length} failed reads`)
+if (status.ok) {
+  const { footprint } = status
+  const newest = (footprint.newest ?? [])
+    .map((row) => `${row.sessionId.slice(0, 8)}(${row.harness}, ${row.compartments}c)`)
+    .join(' ')
+  console.log(
+    `db:       sessions=${footprint.sessions} memories=${footprint.memories}` +
+      ` compartments=${footprint.compartments} notes=${footprint.notes} projects=${footprint.projects}` +
+      ` | newest: ${newest || '-'}` +
+      ` | this session: compartments=${footprint.session?.compartments} tags=${footprint.session?.tags}` +
+      ` projects=${footprint.session?.projects}`
+  )
+}
 for (const error of snapshot.errors) {
   console.log(`failed:   ${error.field}: ${error.message}`)
 }
