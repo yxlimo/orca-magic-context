@@ -8,19 +8,24 @@
 worker/main.mjs      唯一接触数据库的地方：轮询 → snapshot → 推面板 + 更新状态栏
 src/mc/              ── 数据层：照抄 Magic Context 的读库代码，与 orca 无关 ──
   read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）
+  source.mjs         读取结果 → MC 视图要的输入（StatusViewSource）：窗口、阈值、cache、dreamer…
+  view.mjs           MC 的视图模型（照抄 status-view.ts）：标题、标题行、token 条、各板块的行
+  m0.mjs             cached_m0/m1 里各块的分块 token 归属
+  config.mjs         读 MC 自己的 magic-context.jsonc（阈值、history budget、cache TTL）
   text.mjs           状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
-  snapshot.mjs       读取结果 → 面板要的标签（不含原始行，只出计数与元数据）
+  snapshot.mjs       把上面两层接起来，出面板要的 JSON
   test-fixture.mjs   造一个同形状的临时库
 src/panel/           ── 渲染层：orca 侧 ──
-  panel.tsx          面板 UI（orca components）
+  panel.tsx          面板 UI（orca components），只画 view，不认识 SQLite
   render.mjs         真渲染器：esbuild 转译 panel.tsx，用 orca 模块替身执行，输出文本
 src/host.mjs         问 orca「聚焦的 agent 是哪个」（agents.list → sessionId，harness 无关）
-src/protocol.ts      面板 ↔ worker 的消息类型
+src/protocol.ts      面板 ↔ worker 的消息类型（含 MC 视图的 View 形状）
 scripts/render-panel.mjs  拿真实库把面板画一遍（验收用）
 ```
 
-两层之间只有一个接口：`buildSnapshot()` 的输出（`src/protocol.ts` 的 `Snapshot`）。数据层不认识 orca，
-渲染层不认识 SQLite —— 所以数据层可以逐字段对着 MC 源码核对，渲染层可以脱离窗口真跑。
+数据层与渲染层之间的唯一接口是 `src/protocol.ts` 的 `Snapshot`，其中 `view` 就是 MC 自己的状态视图
+（`title / headline / windowLine / bar / breakdown / sections / warnings`）。所以「面板和 MC 对不上」这类
+问题只需对着 `view.mjs` 和 `status-view.ts` 比，渲染层不掺和。
 
 ## 数据从哪来
 
@@ -30,14 +35,27 @@ SQLite 库，并且**逐字段照抄 MC 自己的算法**：
 | 显示的东西 | MC 的出处 |
 | --- | --- |
 | 状态栏文案、historian 状态 | `packages/pi-plugin/src/status-line.ts` |
-| 面板全部板块 | `packages/plugin/src/plugin/rpc-handlers.ts`（`buildSidebarSnapshot`）+ `packages/plugin/src/tui/slots/sidebar-content.tsx`（板块划分） |
-| 板块里的行 | `session_meta` 列、`compartments`、`memories`、`notes`、`session_facts`、`tags`、`pending_ops`、`historian_runs`、`tool_definition_measurements`、`dream_runs` |
+| 视图的板块、行、顺序、格式 | `packages/plugin/src/shared/status-view.ts`（两个宿主共用的一份视图模型） |
+| 视图的输入字段 | `packages/pi-plugin/src/dialogs/status-dialog.ts` + `packages/plugin/src/plugin/rpc-handlers.ts` |
+| token 归属（各块多少 token） | `packages/plugin/src/hooks/magic-context/m0-token-breakdown.ts` + `decay-render.ts` |
+| 窗口几何（usable / reserve） | `packages/plugin/src/shared/window-geometry.ts` + `model-context-limits-<harness>.json` |
+| 配置里的阈值 / budget / cache TTL | `~/.config/cortexkit/magic-context.jsonc` |
+| 数据行 | `session_meta`、`compartments`、`memories`、`notes`、`tags`、`pending_ops`、`historian_runs`、`tool_definition_measurements`、`dream_runs` |
 
-面板板块（与 MC 侧栏同名同序）：System / Context / Compartments / Memories / Conversation / Tool Defs /
-Tags / Reductions / Historian / Dreamer。
+分母（`Denominator` 和标题行右边那半）按 MC 的顺序取：模型目录算出的 usable 窗口 →
+`session_meta.last_usage_context_limit`（provider 上次报的窗口）→ `detected_context_limit`；三个都没有就是
+`—`，不印「0 tokens」。
 
-MC 侧栏里那几项依赖**进程内实时状态**：有效 execute threshold（配置 + 按模型换算）、tail hygiene 的实时扫描、
-m[0] 的 docs/profile 归属 token（要 MC 的分词器）。这些进程外拿不到，插件不显示，也不拿别的值凑。
+token 归属靠 `cached_m0_bytes` / `cached_m1_bytes` 里的分块文本。MC 用真实分词器（`ai-tokenizer`，31 MB），
+装载不了时它自己退到 `Math.ceil(长度 / 3.5)`，插件用同一个除法 —— 所以没分词器的地方，数字和 MC 有分词器时
+会有几个百分点的差，行和占比是对的。`factTokens` 是 0（facts 已并进 session-history，MC 里同样是 0）。
+
+**只有进程内状态才有的，插件一律留空（`—`）**：
+
+- `Protected tags`：哪些 tag 在保护窗口里，由运行中的 transform 走一遍会话分支决定（`protection-window.ts`），
+  库里没有这一列。
+- `Hygiene`：tail hygiene 的基线是内存里的扫描结果。
+- `Config` 的配置代次：`live.current().generation`，不写盘；没有就整节不显示（MC 也一样）。
 
 ## 读不到就报错，不许当 0
 
@@ -137,63 +155,75 @@ orca plugin shot <key>          # 截图
 | --- | --- | --- |
 | 1 | `orca plugin validate .` exit 0 | ✅ |
 | 2 | `orca plugin dev watch .` 面板出现、控制台无 error | ⛔ 本机跑不了，见下 |
-| 3 | 面板用真实库真渲染（本会话 01a25f8c，工作目录 `/home/shay/extensions`） | ✅ `node scripts/render-panel.mjs`：16 ms、11 板块、0 失败读、2604 字节 JSON，输出见下 |
-| 4 | 库临时改名 → 降级不崩、改回自动恢复 | ✅ `src/worker.test.mjs` |
-| 5 | 单次轮询 < 50 ms | ✅ 真实库全板块读 ≈20 ms |
-| 6 | 只读（源码无写 SQL、库 mtime 不变） | ✅ `src/source.test.mjs` |
-| 8 | 缺表/缺列 → 该行 `—`、其他板块照常画、错误只进日志 | ✅ `src/mc/read.test.mjs`（少一列不拖垮整次读）+ `src/panel/render.test.mjs`（缺表时 11 板块仍渲染，面板里不出现 SQL 错误） |
-| 7 | 关掉 setting 后状态栏消失且停止轮询 | ✅ `src/worker.test.mjs` |
+| 3 | 面板用真实库真渲染（本会话 01a25f8c，工作目录 `/home/shay/extensions`） | ✅ `node scripts/render-panel.mjs`：18 ms、7 板块、0 失败读、3347 字节 JSON，输出见下 |
+| 4 | 板块的标题、行、顺序与 MC 的 `status-view.ts` 一致 | ✅ `src/mc/snapshot.test.mjs`（标题数组、逐行文本）、`src/panel/render.test.mjs`（真渲染的文本；顺序按 index 递增断言） |
+| 5 | 分母与占用和 MC 一致（provider 上报窗口 750K，占用 26.4%） | ✅ 真实库实测 `204K / 750K tokens`，`26.4% / 30%` |
+| 6 | 库临时改名 → 降级不崩、改回自动恢复 | ✅ `src/worker.test.mjs` |
+| 7 | 单次轮询 < 50 ms | ✅ 真实库全视图读 ≈18 ms（3272 段、3148 条记忆的 200 MB 库） |
+| 8 | 只读（源码无写 SQL、库 mtime 不变） | ✅ `src/source.test.mjs` |
+| 9 | 缺表/缺列 → 该行 `—`、其他板块照常画、错误只进日志 | ✅ `src/mc/read.test.mjs`、`src/mc/snapshot.test.mjs`（缺 tags 表时三行都是 `—` 且 Memory 仍画）、`src/panel/render.test.mjs` |
+| 10 | 关掉 setting 后状态栏消失且停止轮询 | ✅ `src/worker.test.mjs` |
+| 11 | 变异验证（改坏的实现必须让用例变红） | ✅ 窗口 reserve、tag 计数替 0、dreamer 失败筛选、m[1] 增量 compartment 四处各变红一次 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
 `/home/shay/opt/resources/plugins/declarative/orca-test-register.mjs`，orca 自带的示例插件同样报错。
 属环境缺口，需要在有插件服务的 orca 桌面版上跑。
 
-第 3 条的实际输出（`node scripts/render-panel.mjs`，本会话，2026-12-10 21:0x）：
+第 3 条的实际输出（`node scripts/render-panel.mjs`，本会话，2026-12-11）：
 
 ```
 database: /home/shay/.local/share/cortexkit/magic-context/context.db
 session:  01a25f8c (pi) source=recent
-read:     16 ms, 11 sections, 0 failed reads
-json:     2604 bytes
+read:     18.0 ms, 7 sections, 0 failed reads
+json:     3347 bytes
 
-# Magic Context  21% [badge:neutral]  [icon:refresh] Read context.db again
-[progress] Context used 21.4%
-session 01a25f8c (pi) · just now · newest session
-idle [badge:neutral]
-SYSTEM
-Harness  pi
-Model  agentfacade/coder-main
-Context limit  —  unknown
-Cache TTL  5m
-System prompt  9.5K
-CONTEXT
-Used  21.4%   Input  160.8K   New work  527.2K   Total input  603K
-Protected  37.5K   Boundary  ordinal 779   Threshold hits  0
-COMPARTMENTS
-Count  12   Latest  #11 Rebuilt orca-magic-context status panel…   Latest age  24m ago
-MEMORIES
-Active (project)  532   In memory block  22   Session facts  0
-Session notes  0   Smart notes  1
-USER PROFILE
-Version  19   Cached m0  19   Tokens  —  measured inside Magic Context, not stored
-CONVERSATION
-Conversation  30K   Tool calls  104.3K
-TOOL DEFS
-Schema cost  5.7K  18 tools, coder-b (measured for a different model)   Measured  22d ago
-TAGS
-Total  1042   Active  459   Dropped  583   Compacted  0
-REDUCTIONS
-Pending  39  drop 39   Dropped tokens  275K
-HISTORIAN
-Runs  5 ok, 0 failed  0 noop   Last run  success · 24m ago
-DREAMER
-Last run  8h ago   Tasks  1 ok, 0 failed   Smart notes  0 surfaced, 0 pending
-Read-only · /home/shay/.local/share/cortexkit/magic-context/context.db
+# ⚡ Magic Context Status  v0.49.132  [icon:refresh] Read context.db again
+27.2% / 30%  204K / 750K tokens
+[progress] Context used 27%
+System 4.6% · Compartments (20) 4.3% · Memories (22) 1.2% · User Profile 1.0% · Conversation 14.1% · Tool Calls 71.9% · Tool Defs 2.8%
+System  9K (4.6%)
+Compartments (20)  9K (4.3%)
+Memories (22)  3K (1.2%)
+User Profile  2K (1.0%)
+Conversation  29K (14.1%)
+Tool Calls  145K (71.9%)
+Tool Defs  5K (2.8%)
+Tags
+Active  384 (~366 KB)
+Dropped  1300
+Total  1684
+Reductions
+Execute threshold  30%
+Last reduce anchor  137K tok
+Pending Queue
+Drops  43
+Marker  healthy
+Context Details
+Protected tags  —
+Subagent  no
+Denominator  750000 tokens
+Window source  unknown
+Cache TTL
+Configured  5m (built-in default, frozen for this session)
+Last response  just now
+Remaining  5m 0s
+Auto-execute  at ≥30%
+History Compression
+History block  ~9K tok
+Budget  ~34K tok (26% used)
+Dreamer  last 11m ago
+Dreamer failing  verify
+Dreamer failing  map-memories
+Memory
+Active  553
+Injected  22
+A background maintenance task keeps failing on its schedule. Check the Magic Context log.
+session 01a25f8c (pi) · newest session · read-only  [button:refresh] Refresh
 ```
 
-真的跑出来的样子见上（上面为节省行数把同一板块的几行并成了一行，脚本原始输出是一行一项）。
-`Total = Active + Dropped` 这类自洽关系可以直接核对。
+上面为节省行数把板块标题和行并在一起，脚本原始输出每个板块之间有分隔线、每行一项。
+`Active + Dropped = Total` 这类自洽关系可以直接核对（384 + 1300 = 1684）。
 
 
 ## 坑（文档里没有，踩过）
@@ -203,7 +233,13 @@ Read-only · /home/shay/.local/share/cortexkit/magic-context/context.db
 - 面板图标只能取 `PLUGIN_PANEL_ICONS` 里的名字，没有 `brain`（`gauge` / `database` / `layers` 可用）。
 - `session_meta` 有 100+ 列且含大 BLOB：禁 `select *`。
 - MC 的状态栏百分比在它自己进程里还来自实时 context usage，进程外只有 `last_context_percentage`；
-  `contextLimit` 只读 `detected_context_limit`，MC 没记过就显示为空（不猜窗口大小）。
+- 分母不是 `detected_context_limit`（本机这个会话里它是 0，provenance 还是 `unknown`）。真正的窗口在
+  `last_usage_context_limit`（provider 上次响应报的，这里 750000），和 `last_context_percentage` 用的正是它；
+  只看 `detected_context_limit` 会印出「198K / 0 tokens」。
+- MC 把「上次折叠之后新增的 compartment」放在 `cached_m1_bytes` 的 `<new-compartments>` 块里；只数
+  `cached_m0_bytes` 会漏掉这一段，会话刚压缩完时 token 条偏小。
+- `estimateTokens` 计数含块自己的标签（`<session-history>…</session-history>`），所以 1400 字的块是 1410 左右
+  而不是 1400，写用例时别按净字数断言。
 - `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
   按工程路径去查会查不到、误报版本 0。
 - `node_modules` 在插件目录里只对**开发目录**无害：orca 发现开发目录时按

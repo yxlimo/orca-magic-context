@@ -24,6 +24,20 @@ export const ALL_TABLES = [
   'project_state'
 ]
 
+/**
+ * The cached m[0] text Magic Context writes: one tagged block per context category. The token
+ * attribution is counted from these blocks, so their sizes are what a test pins.
+ */
+export function m0Text({ docs = 350, profile = 70, memories = 280, history = 1_400 } = {}) {
+  const pad = (size) => 'x'.repeat(Math.round(size * 3.5))
+  return [
+    `<project-docs>${pad(docs)}</project-docs>`,
+    `<user-profile>${pad(profile)}</user-profile>`,
+    `<project-memory>${pad(memories)}</project-memory>`,
+    `<session-history>${pad(history)}</session-history>`
+  ].join('\n')
+}
+
 /** A temporary directory a test can build a database in and remove afterwards. */
 export function tempDir() {
   const dir = mkdtempSync(join(tmpdir(), 'orca-mc-'))
@@ -45,6 +59,7 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
       last_context_percentage real,
       last_input_tokens integer,
       detected_context_limit integer,
+      last_usage_context_limit integer,
       detected_context_limit_provenance text,
       last_observed_model_key text,
       system_prompt_tokens integer,
@@ -63,17 +78,21 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
       historian_last_error text,
       last_transform_error text,
       cached_m0_project_user_profile_version integer,
-      is_subagent integer
+      is_subagent integer,
+      last_nudge_tokens integer,
+      pending_compaction_marker_state text,
+      cached_m0_bytes blob,
+      cached_m1_bytes blob
     );
     create table session_projects (session_id text, harness text, project_path text, updated_at integer);
     ${has('compartments') ? 'create table compartments (id integer primary key, session_id text, sequence integer, title text, created_at integer);' : ''}
     ${has('memories') ? 'create table memories (id integer primary key, project_path text, category text, content text, status text);' : ''}
     ${has('notes') ? 'create table notes (id integer primary key, type text, status text, content text, session_id text, project_path text);' : ''}
     ${has('pending_ops') ? 'create table pending_ops (id integer primary key, session_id text, operation text);' : ''}
-    ${has('tags') ? 'create table tags (id integer primary key, session_id text, type text, status text, token_count integer);' : ''}
+    ${has('tags') ? 'create table tags (id integer primary key, session_id text, type text, status text, token_count integer, byte_size integer);' : ''}
     ${has('historian_runs') ? 'create table historian_runs (id integer primary key, session_id text, status text, failure_reason text, compartments_produced integer, created_at integer);' : ''}
     ${has('tool_definition_measurements') ? 'create table tool_definition_measurements (provider_id text, model_id text, agent_name text, tool_id text, token_count integer, recorded_at integer);' : ''}
-    ${has('dream_runs') ? 'create table dream_runs (id integer primary key, project_path text, started_at integer, finished_at integer, tasks_succeeded integer, tasks_failed integer, smart_notes_surfaced integer, smart_notes_pending integer);' : ''}
+    ${has('dream_runs') ? 'create table dream_runs (id integer primary key, project_path text, started_at integer, finished_at integer, tasks_succeeded integer, tasks_failed integer, smart_notes_surfaced integer, smart_notes_pending integer, tasks_json text);' : ''}
     ${has('session_facts') ? 'create table session_facts (id integer primary key, session_id text, category text, content text);' : ''}
     ${has('project_state') ? 'create table project_state (project_path text primary key, project_user_profile_version integer);' : ''}
   `)
@@ -91,13 +110,15 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
   insert(
     `insert into session_meta (
       session_id, harness, last_response_time, last_context_percentage, last_input_tokens,
-      detected_context_limit, detected_context_limit_provenance, last_observed_model_key,
+      detected_context_limit, last_usage_context_limit,
+      detected_context_limit_provenance, last_observed_model_key,
       system_prompt_tokens, conversation_tokens, tool_call_tokens, memory_block_count,
       new_work_tokens, total_input_tokens, protected_tokens_effective, prior_boundary_ordinal,
       times_execute_threshold_reached, cache_ttl, compartment_in_progress, historian_failure_count,
       historian_last_failure_at, historian_last_error, last_transform_error,
-      cached_m0_project_user_profile_version, is_subagent
-    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      cached_m0_project_user_profile_version, is_subagent, last_nudge_tokens,
+      pending_compaction_marker_state, cached_m0_bytes, cached_m1_bytes
+    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       [
         SESSION,
@@ -106,6 +127,8 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
         42.5,
         90_100,
         200_000,
+        // The provider-reported limit: the fixture's catalog names a window, so this stays unused.
+        0,
         'observed',
         'buddy/coder-b',
         12_000,
@@ -124,7 +147,13 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
         null,
         null,
         19,
-        0
+        0,
+        // The view rows: the last reduce anchor, no pending marker, and the cached m[0] the token
+        // attribution is counted from. Each block is padded so the bucket sizes are distinguishable.
+        175_000,
+        null,
+        m0Text(),
+        null
       ]
     ]
   )
@@ -164,11 +193,11 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ])
   }
   if (has('tags')) {
-    insert('insert into tags values (?,?,?,?,?)', [
-      [1, SESSION, 'message', 'active', 500],
-      [2, SESSION, 'tool', 'active', 700],
-      [3, SESSION, 'tool', 'dropped', 2_000],
-      [4, SESSION, 'message', 'compacted', 300]
+    insert('insert into tags values (?,?,?,?,?,?)', [
+      [1, SESSION, 'message', 'active', 500, 2_000],
+      [2, SESSION, 'tool', 'active', 700, 3_000],
+      [3, SESSION, 'tool', 'dropped', 2_000, 8_000],
+      [4, SESSION, 'message', 'compacted', 300, 1_200]
     ])
   }
   if (has('historian_runs')) {
@@ -186,8 +215,21 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ])
   }
   if (has('dream_runs')) {
-    insert('insert into dream_runs values (?,?,?,?,?,?,?,?)', [
-      [1, project, 1_699_000_000_000, 1_699_500_000_000, 3, 1, 2, 1]
+    insert('insert into dream_runs values (?,?,?,?,?,?,?,?,?)', [
+      [
+        1,
+        project,
+        1_699_000_000_000,
+        1_699_500_000_000,
+        3,
+        1,
+        2,
+        1,
+        JSON.stringify([
+          { name: 'verify', status: 'completed' },
+          { name: 'curate', status: 'failed', error: 'provider 429' }
+        ])
+      ]
     ])
   }
   if (has('session_facts')) {

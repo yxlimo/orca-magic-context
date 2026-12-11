@@ -11,6 +11,7 @@
 
 import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
 import { buildSnapshot } from '../src/mc/snapshot.mjs'
+import { readMcVersion } from '../src/mc/source.mjs'
 import { renderPanel } from '../src/panel/render.mjs'
 
 const args = process.argv.slice(2)
@@ -37,7 +38,9 @@ if (useFixture) {
 
 const started = performance.now()
 const status = readStatus(dbPath, { sessionId })
-const snapshot = buildSnapshot(status)
+const snapshot = buildSnapshot(status, Date.now(), {
+  version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+})
 const elapsed = performance.now() - started
 
 if (!snapshot.ok) {
@@ -52,7 +55,9 @@ const text = await renderPanel({ initial: { snapshot } })
 
 console.log(`database: ${dbPath}`)
 console.log(`session:  ${snapshot.session.shortId} (${snapshot.session.harness}) source=${snapshot.session.source}`)
-console.log(`read:     ${elapsed.toFixed(1)} ms, ${snapshot.sections.length} sections, ${snapshot.errors.length} failed reads`)
+console.log(
+  `read:     ${elapsed.toFixed(1)} ms, ${snapshot.view?.sections.length ?? 0} sections, ${snapshot.errors.length} failed reads`
+)
 if (status.ok) {
   const { footprint } = status
   const newest = (footprint.newest ?? [])
@@ -74,7 +79,7 @@ console.log('\n--- panel ---')
 console.log(text)
 
 // A section whose values are all missing is the "all zeros" class of bug: call it out loudly.
-const missing = snapshot.sections.flatMap((section) =>
+const missing = (snapshot.view?.sections ?? []).flatMap((section) =>
   section.rows.filter((row) => row.value === '—').map((row) => `${section.title}/${row.label}`)
 )
 if (missing.length > 0) {

@@ -10,22 +10,33 @@ mc: 120.5K (16%) · idle
 
 `idle` / `historian` / `⚠ historian failed` 是 historian 的状态。点开右栏面板能看到 MC 侧栏那一整套板块：
 
-| 板块 | 里面有什么 |
+面板正文就是 MC 自己 `/ctx-status` 的那一屏：同样的标题、同样的行、同样的顺序和数字格式，所以两边
+不会对不上。
+
+| 位置 | 里面有什么 |
 | --- | --- |
-| System | harness、模型、上下文窗口、cache TTL、system prompt token |
-| Context | 占用 %、输入 token、新工作 / 总输入、受保护 token、boundary、触发阈值次数 |
-| Compartments | 数量、最新一段的序号/标题/时间 |
-| Memories | 本工程 active 记忆、记忆块里的条数、会话事实、会话笔记、智能笔记 |
-| User Profile | 用户档案版本、缓存 m0 用的是哪一版（不一致就是过期） |
-| Conversation | 对话 token、tool call token |
-| Tool Defs | 工具 schema 的实测 token、工具数、测的是哪个模型 |
-| Tags | 总数、active / dropped / compacted |
-| Reductions | 待处理操作（按类型）、已丢弃 token |
-| Historian | 成功/失败次数、最近一次的状态与失败原因 |
-| Dreamer | 最近一次运行、任务成功/失败、智能笔记产出/待处理 |
+| 头部 | 标题和写这份数据的 MC 版本（`v0.49.132` 这种） |
+| 标题行 | `占用% / 阈值%`，右边是 `输入 token / 窗口 token` |
+| 窗口行 | `160.1k / 750k usable · window 1m · 250k output reserve`（MC 模型目录里有这个模型才有） |
+| token 条 | System / Docs / Compartments / Memories / User Profile / Conversation / Tool Calls / Tool Defs 各占多少 |
+| Tags | active（含字节数）/ dropped / total |
+| Reductions | 执行阈值、上次 reduce 的锚点 |
+| Pending Queue | 待执行操作数、compaction marker 是否健康 |
+| Context Details | 受保护 tag 数、是否子代理、分母、窗口来源 |
+| Cache TTL | 配置的 TTL、上次响应时间、剩余时间、自动执行的阈值 |
+| History Compression | history 块大小、预算与占用比、dreamer 最近运行、失败/跳过的任务 |
+| Config | 配置代次与采用时间（MC 运行时才有，没写盘时不显示这一节） |
+| Memory | active 记忆数、注入到记忆块里的条数 |
+
+图里那种「A background maintenance task keeps failing on its schedule」的告警也会照原样出现在面板底部。
+
 
 读不到的项显示 `—`（比如 MC 还没记过 context 窗口大小），不会用 0 冒充；是哪一项读不到，去
 `orca plugin logs local.magic-context` 看 `mc: read failed — <字段>: <原因>`。个别字段读不到不影响其他板块。
+
+MC 有两项数字只在它自己的进程里存在，写不进数据库，所以面板这两行是 `—`：`Context Details` 的
+**Protected tags**（受保护的是哪些 tag，由运行中的 transform 决定）和 **Hygiene**（tail hygiene
+基线是内存里的扫描结果）。`Config` 这一节同理，MC 没把配置代次写盘时整节不显示。
 
 面板读的是 MC 自己的数据库，只读：不写、不 checkpoint、不 vacuum，不联网，也不显示记忆和笔记的正文。
 

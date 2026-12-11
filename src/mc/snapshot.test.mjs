@@ -1,291 +1,263 @@
-// What the panel and the status bar show, given one read of the database. These tests pin the
-// labels themselves: the panel renders them verbatim, so this file is where "the panel shows the
-// same sections as Magic Context's sidebar" is actually checked.
+// What the panel shows, given one read of the database.
+//
+// These tests pin the view Magic Context's own `/ctx-status` shows: the same section titles, the same
+// row labels, the same order, and the same number formatting. The rows are produced from a real
+// database built to Magic Context's schema, so a query that stops working fails here rather than in
+// the panel.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
-
-import { ageLabel, buildSnapshot } from './snapshot.mjs'
+import { readStatus } from './read.mjs'
+import { buildSnapshot } from './snapshot.mjs'
+import { fixtureDb, PROJECT, SESSION, tempDir } from './test-fixture.mjs'
 
 const NOW = 1_700_000_180_000
-const HERE = dirname(fileURLToPath(import.meta.url))
 
-/** One read of the fixture, in the shape `readStatus` returns. */
-function fixtureStatus({ errors = [] } = {}) {
-  return {
-    ok: true,
-    dbPath: '/tmp/context.db',
-    errors,
-    session: {
-      sessionId: '01a25f8c-c20b-7469-a451-9711a049fe42',
-      source: 'agent',
-      harness: 'pi',
-      lastResponseTime: NOW - 180_000,
-      inputTokens: 90_100,
-      usagePercentage: 42.5,
-      contextLimit: 200_000,
-      contextLimitProvenance: 'observed',
-      modelKey: 'buddy/coder-b',
-      systemPromptTokens: 12_000,
-      conversationTokens: 7_400,
-      toolCallTokens: 2_300,
-      memoryBlockCount: 3,
-      newWorkTokens: 4_100,
-      totalInputTokens: 90_100,
-      protectedTokens: 18_000,
-      boundaryOrdinal: 4,
-      executeThresholdHits: 2,
-      cacheTtl: '5m',
-      compartmentInProgress: false,
-      historianFailureCount: 0,
-      historianLastFailureAt: 0,
-      historianLastError: null,
-      lastTransformError: null,
-      projectPath: '/home/shay/extensions/orca-magic-context',
-      counts: {
-        compartments: 2,
-        latestCompartment: { sequence: 2, title: 'second', createdAt: NOW - 60_000 },
-        memories: 2,
-        sessionNotes: 2,
-        smartNotes: 1,
-        sessionFacts: 2,
-        tags: {
-          counts: { active: 2, dropped: 1, compacted: 1 },
-          tokens: { active: 1_200, dropped: 2_000, compacted: 300 },
-          total: 4
-        },
-        pendingOps: { total: 3, byOperation: [{ operation: 'drop', count: 2 }, { operation: 'merge', count: 1 }] },
-        historian: {
-          runs: { success: 2, failed: 1, noop: 0 },
-          lastRun: { status: 'failed', failureReason: 'provider 429', compartmentsProduced: 0, at: NOW - 120_000 }
-        },
-        toolDefinitions: {
-          provider: 'buddy',
-          model: 'coder-b',
-          agent: 'build',
-          tools: 2,
-          tokens: 4_000,
-          recordedAt: NOW - 3_600_000
-        },
-        dream: {
-          startedAt: NOW - 7_200_000,
-          finishedAt: NOW - 3_600_000,
-          tasksSucceeded: 3,
-          tasksFailed: 1,
-          smartNotesSurfaced: 2,
-          smartNotesPending: 1
-        }
-      }
-    }
+/** A fixture database plus the catalog and config the view reads next to it. */
+function setup(options = {}) {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath, options)
+  if (options.catalog !== false) {
+    writeFileSync(
+      join(dir, 'model-context-limits-pi.json'),
+      JSON.stringify({
+        'buddy/coder-b': { contextLimit: 1_000_000, outputLimit: 250_000 }
+      })
+    )
   }
+  return { dir, dbPath, cleanup }
 }
 
-/** One section by title, failing loudly when the section is missing. */
-function section(snapshot, title) {
-  const found = snapshot.sections.find((entry) => entry.title === title)
-  assert.ok(found, `no ${title} section in ${snapshot.sections.map((s) => s.title).join(', ')}`)
-  return found
+function snapshotOf(dbPath, options = {}) {
+  const status = readStatus(dbPath, {
+    sessionId: SESSION,
+    now: NOW,
+    config: options.config === undefined ? { execute_threshold_percentage: 30 } : options.config
+  })
+  return buildSnapshot(status, NOW, { version: '0.49.132' })
 }
 
-/** One row by label inside a section. */
-function row(snapshot, title, label) {
-  const found = section(snapshot, title).rows.find((entry) => entry.label === label)
-  assert.ok(found, `no ${label} row in ${title}`)
-  return found
+/** The section titles, in the order the panel draws them. */
+function titles(view) {
+  return view.sections.map((section) => section.title)
 }
 
-test('the snapshot carries the status bar text and the session header', () => {
-  const snapshot = buildSnapshot(fixtureStatus(), NOW)
-  assert.equal(snapshot.ok, true)
-  assert.equal(snapshot.generatedAt, NOW)
-  assert.equal(snapshot.statusLine, 'mc: 90.1K (43%) · idle')
-  assert.equal(snapshot.tone, 'neutral')
-  assert.equal(snapshot.session.shortId, '01a25f8c')
-  assert.equal(snapshot.session.contextLabel, '43%')
-  assert.equal(snapshot.session.lastResponseAge, '3m ago')
-  assert.equal(snapshot.session.source, 'agent')
+/** One section's rows as `label: value` strings. */
+function rows(view, title) {
+  const section = view.sections.find((candidate) => candidate.title === title)
+  assert.ok(section !== undefined, `no section ${title}`)
+  return section.rows.map((row) => `${row.label}: ${row.value}`)
+}
+
+test('the view is Magic Context`s own status view', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+
+  const snapshot = snapshotOf(dbPath)
+  const view = snapshot.view
+  assert.equal(view.title, '⚡ Magic Context Status')
+  assert.equal(view.version, 'v0.49.132')
+  // Pressure against the configured execute threshold, then the absolute count.
+  assert.equal(view.headline.left.text, '42.5% / 30%')
+  // `750K` is what Magic Context prints for the same window: 1M minus the 250K output reserve, with
+  // the wall margin inside the number it rounds.
+  assert.equal(view.headline.right.text, '90K / 746K tokens')
+  assert.equal(view.windowLine, '90.1k / 745.9k usable · window 1m · 250k output reserve')
 })
 
-test('every section Magic Context`s sidebar shows is present, in its order', () => {
-  const snapshot = buildSnapshot(fixtureStatus(), NOW)
+test('the sections and their rows are Magic Context`s, in its order', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+
+  const view = snapshotOf(dbPath).view
+  assert.deepEqual(titles(view), [
+    'Tags',
+    'Reductions',
+    'Pending Queue',
+    'Context Details',
+    'Cache TTL',
+    'History Compression',
+    'Memory'
+  ])
+
+  assert.deepEqual(rows(view, 'Tags'), ['Active: 2 (~5 KB)', 'Dropped: 1', 'Total: 4'])
+  assert.deepEqual(rows(view, 'Reductions'), [
+    'Execute threshold: 30%',
+    'Last reduce anchor: 175K tok'
+  ])
+  assert.deepEqual(rows(view, 'Pending Queue'), ['Drops: 3', 'Marker: healthy'])
+  assert.deepEqual(rows(view, 'Context Details'), [
+    'Protected tags: —',
+    'Subagent: no',
+    'Denominator: 745904 tokens',
+    'Window source: observed'
+  ])
+  assert.deepEqual(rows(view, 'Cache TTL'), [
+    // The session froze Magic Context's built-in default, which is what its own view prints.
+    'Configured: 5m (built-in default, frozen for this session)',
+    'Last response: 3m ago',
+    'Remaining: 2m 0s',
+    'Auto-execute: at ≥30%'
+  ])
+  assert.deepEqual(rows(view, 'History Compression'), [
+    'History block: ~1K tok',
+    // 745904 × 30% × 15% = 33565, printed the way Magic Context prints it.
+    'Budget: ~34K tok (4% used)',
+    'Dreamer: last 5d ago',
+    'Dreamer failing: curate'
+  ])
+  assert.deepEqual(rows(view, 'Memory'), ['Active: 2', 'Injected: 3'])
+})
+
+test('the token bar is the attribution of the cached m[0] blocks', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+
+  const view = snapshotOf(dbPath).view
   assert.deepEqual(
-    snapshot.sections.map((entry) => entry.title),
+    view.bar.map((segment) => `${segment.label}: ${segment.tokens}`),
+    // The counts include the block's own tags, because Magic Context tokenizes the block it sends.
     [
-      'System',
-      'Context',
-      'Compartments',
-      'Memories',
-      'User Profile',
-      'Conversation',
-      'Tool Defs',
-      'Tags',
-      'Reductions',
-      'Historian',
-      'Dreamer'
+      'System: 12000',
+      'Docs: 359',
+      'Compartments (2): 1410',
+      'Memories (3): 290',
+      'User Profile: 79',
+      // Conversation is the remainder after every named bucket, so it moves when Tool Defs is known.
+      'Conversation: 69662',
+      'Tool Calls: 2300',
+      // The newest tool-schema measurement: 1200 + 2800 tokens.
+      'Tool Defs: 4000'
+    ]
+  )
+  assert.deepEqual(
+    view.breakdown.map((row) => `${row.label} ${row.value}`),
+    [
+      'System 12K (13.3%)',
+      'Docs 359 (0.4%)',
+      'Compartments (2) 1K (1.6%)',
+      'Memories (3) 290 (0.3%)',
+      'User Profile 79 (0.1%)',
+      'Conversation 70K (77.3%)',
+      'Tool Calls 2K (2.6%)',
+      'Tool Defs 4K (4.4%)'
     ]
   )
 })
 
-test('a profile version of zero reads as "no m0 built yet", not version zero', () => {
-  // Magic Context stores 0 until it builds the cached m0. Printing that 0 invites a hunt for a bug
-  // that is not there, so the row goes to a dash and says why.
-  const status = fixtureStatus()
-  status.session.cachedProfileVersion = 0
-  status.session.counts.profileVersion = 0
-  const snapshot = buildSnapshot(status, NOW)
-  const cached = row(snapshot, 'User Profile', 'Cached m0')
-  assert.equal(cached.value, '—')
-})
+test('a failing maintenance task is named, not hidden behind a blank row', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
 
-test('a profile block built from an older profile version says it is stale', () => {
-  const status = fixtureStatus()
-  status.session.cachedProfileVersion = 17
-  status.session.counts.profileVersion = 19
-  const snapshot = buildSnapshot(status, NOW)
-  assert.match(row(snapshot, 'User Profile', 'Cached m0').note, /stale/)
-})
-
-test('the numbers come through formatted, not recomputed', () => {
-  const snapshot = buildSnapshot(fixtureStatus(), NOW)
-  assert.equal(row(snapshot, 'System', 'Model').value, 'buddy/coder-b')
-  assert.equal(row(snapshot, 'System', 'Context limit').value, '200K')
-  assert.equal(row(snapshot, 'System', 'Context limit').note, 'observed')
-  assert.equal(row(snapshot, 'System', 'System prompt').value, '12K')
-  assert.equal(row(snapshot, 'Context', 'Used').value, '42.5%')
-  assert.equal(row(snapshot, 'Context', 'Input').value, '90.1K / 200K')
-  assert.equal(row(snapshot, 'Context', 'Protected').value, '18K')
-  assert.equal(row(snapshot, 'Context', 'Boundary').value, 'ordinal 4')
-  assert.equal(row(snapshot, 'Context', 'Threshold hits').value, '2')
-  assert.equal(row(snapshot, 'Compartments', 'Count').value, '2')
-  assert.equal(row(snapshot, 'Compartments', 'Latest').value, '#2 second')
-  assert.equal(row(snapshot, 'Compartments', 'Latest age').value, '1m ago')
-  assert.equal(row(snapshot, 'Memories', 'Active (project)').value, '2')
-  assert.equal(row(snapshot, 'Conversation', 'Tool calls').value, '2.3K')
-  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').value, '4K')
-  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').note, '2 tools, coder-b')
-  assert.equal(row(snapshot, 'Tags', 'Dropped').value, '1')
-  assert.equal(row(snapshot, 'Reductions', 'Pending').value, '3')
-  assert.equal(row(snapshot, 'Reductions', 'Pending').note, 'drop 2, merge 1')
-  assert.equal(row(snapshot, 'Reductions', 'Dropped tokens').value, '2K')
-  assert.equal(row(snapshot, 'Historian', 'Runs').value, '2 ok, 1 failed')
-  assert.equal(row(snapshot, 'Historian', 'Last run').value, 'failed · 2m ago')
-  assert.equal(row(snapshot, 'Historian', 'Last run').note, 'provider 429')
-  assert.equal(row(snapshot, 'Dreamer', 'Tasks').value, '3 ok, 1 failed')
-})
-
-test('a count that could not be read shows a dash, never a zero', () => {
-  const status = fixtureStatus({ errors: [{ field: 'tags', message: 'no such table: tags' }] })
-  status.session.counts.tags = null
-  const snapshot = buildSnapshot(status, NOW)
-  assert.equal(row(snapshot, 'Tags', 'Total').value, '—')
-  assert.equal(row(snapshot, 'Reductions', 'Dropped tokens').value, '—')
-  assert.deepEqual(snapshot.errors, [{ field: 'tags', message: 'no such table: tags' }])
-})
-
-test('a project-scoped count with no project binding reads as a dash', () => {
-  const status = fixtureStatus()
-  status.session.projectPath = null
-  status.session.counts.memories = null
-  status.session.counts.smartNotes = null
-  status.session.counts.dream = null
-  const snapshot = buildSnapshot(status, NOW)
-  assert.equal(row(snapshot, 'Memories', 'Active (project)').value, '—')
-  assert.equal(row(snapshot, 'Dreamer', 'Last run').value, '—')
-  assert.equal(row(snapshot, 'Dreamer', 'Last run').note, 'never ran for this project')
-})
-
-test('no measurements yet reads as "not measured", not as zero cost', () => {
-  const status = fixtureStatus()
-  status.session.counts.toolDefinitions = null
-  const snapshot = buildSnapshot(status, NOW)
-  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').value, '—')
-  assert.equal(row(snapshot, 'Tool Defs', 'Schema cost').note, 'not measured yet')
-})
-
-test('an unreadable database and an empty database both keep every section empty', () => {
-  const failed = buildSnapshot({ ok: false, dbPath: '/tmp/x', error: 'unable to open', errors: [] }, NOW)
-  assert.equal(failed.ok, false)
-  assert.equal(failed.session, null)
-  assert.deepEqual(failed.sections, [])
-  assert.equal(failed.statusLine, 'mc: -- (--) · no database')
-
-  const empty = buildSnapshot({ ok: true, dbPath: '/tmp/x', session: null, errors: [] }, NOW)
-  assert.equal(empty.session, null)
-  assert.deepEqual(empty.sections, [])
-  assert.equal(empty.statusLine, 'mc: -- (--) · no session')
-})
-
-test('ages are coarse and honest about unknown timestamps', () => {
-  assert.equal(ageLabel(0, NOW), 'unknown')
-  assert.equal(ageLabel(Number.NaN, NOW), 'unknown')
-  assert.equal(ageLabel(NOW - 5_000, NOW), 'just now')
-  assert.equal(ageLabel(NOW - 600_000, NOW), '10m ago')
-  assert.equal(ageLabel(NOW - 7_200_000, NOW), '2h ago')
-  assert.equal(ageLabel(NOW - 172_800_000, NOW), '2d ago')
-})
-
-test('the panel only reads fields the snapshot declares', () => {
-  const panel = readFileSync(join(HERE, '..', 'panel', 'panel.tsx'), 'utf8')
-  const protocol = readFileSync(join(HERE, '..', 'protocol.ts'), 'utf8')
-  const snapshot = buildSnapshot(fixtureStatus(), NOW)
-
-  // `session.x` / `data.x` / `section.x` reads in the panel must exist in the snapshot it renders.
-  const sessionFields = new Set([
-    ...Object.keys(snapshot.session),
-    'source',
-    'harness',
-    'shortId',
-    'contextPercent',
-    'contextLabel',
-    'lastResponseAge',
-    'historian',
-    'historianFailures',
-    'historianLastError',
-    'lastTransformError',
-    'projectPath'
-  ])
-  for (const match of panel.matchAll(/\bsession\.([a-zA-Z]+)/g)) {
-    assert.ok(sessionFields.has(match[1]), `panel reads session.${match[1]}, which the snapshot lacks`)
-  }
-  for (const match of panel.matchAll(/\bdata\.(session|sections|errors|ok|dbPath|error|tone)\b/g)) {
-    assert.ok(match[1] in snapshot, `panel reads data.${match[1]}, which the snapshot lacks`)
-  }
-  // The panel's row contract is the protocol's, so a field added to one must be added to the other.
-  assert.match(protocol, /label: string\n  value: string/)
-  assert.match(protocol, /note\?: string/)
-})
-
-test('the snapshot is JSON: no undefined anywhere, and it survives a round trip', () => {
-  // Orca parses every panel answer with its own JSON schema (z.json()). A single `note: undefined`
-  // in a row made the whole answer "answered with a non-JSON value" and the panel showed nothing.
-  const shapes = [
-    fixtureStatus(),
-    fixtureStatus({ errors: [{ field: 'tags', message: 'no such table: tags' }] }),
-    { ok: true, dbPath: '/tmp/x', session: null, errors: [] },
-    { ok: false, dbPath: '/tmp/x', error: 'unable to open', errors: [] }
-  ]
-  for (const status of shapes) {
-    const snapshot = buildSnapshot(status, NOW)
-    const paths = []
-    const walk = (value, path) => {
-      if (Array.isArray(value)) {
-        value.forEach((entry, index) => walk(entry, `${path}[${index}]`))
-        return
-      }
-      if (value === null || typeof value !== 'object') {
-        if (value === undefined) {
-          paths.push(path)
-        }
-        return
-      }
-      for (const [key, inner] of Object.entries(value)) {
-        walk(inner, path === '' ? key : `${path}.${key}`)
-      }
+  const view = snapshotOf(dbPath).view
+  assert.deepEqual(view.warnings, [
+    {
+      text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
+      tone: 'warning'
     }
-    walk(snapshot, '')
-    assert.deepEqual(paths, [], `undefined values at ${paths.join(', ')}`)
-    assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot, 'the snapshot must survive JSON')
-  }
+  ])
+})
+
+test('a database with no catalog entry still shows the count it recorded', (t) => {
+  const { dbPath, cleanup } = setup({ catalog: false })
+  t.after(cleanup)
+
+  const view = snapshotOf(dbPath).view
+  // No catalog entry: no window line to draw, and the denominator is the detected limit.
+  assert.equal(view.windowLine, null)
+  assert.equal(view.headline.right.text, '90K / 200K tokens')
+  assert.deepEqual(rows(view, 'Context Details')[2], 'Denominator: 200000 tokens')
+})
+
+test('compartments still served from m[1] are counted, not pinned to m[0]', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+  // Magic Context serves compartments published since the last m[0] fold from m[1]; counting m[0]
+  // alone would show the empty wrapper's size for a session that just compartmented.
+  const db = new DatabaseSync(dbPath)
+  db.prepare('update session_meta set cached_m1_bytes = ?').run(
+    Buffer.from(`<new-compartments>${'y'.repeat(1_400)}</new-compartments>`)
+  )
+  db.close()
+
+  const view = snapshotOf(dbPath).view
+  const compartment = view.bar.find((segment) => segment.label.startsWith('Compartments'))
+  // m[0]'s session-history (1410) plus the m[1] block including its own tags (411).
+  assert.equal(compartment.tokens, 1_410 + 411)
+})
+
+test('a session with no cached m[0] leaves the buckets unknown, not zero', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+  // Magic Context writes this text; without it there is no attribution to count.
+  const db = new DatabaseSync(dbPath)
+  db.exec('update session_meta set cached_m0_bytes = null')
+  db.close()
+
+  const view = snapshotOf(dbPath).view
+  assert.equal(view.bar.some((segment) => segment.label.startsWith('Compartments')), false)
+  assert.equal(view.bar.some((segment) => segment.label.startsWith('Memories')), false)
+  assert.deepEqual(rows(view, 'History Compression').slice(0, 1), ['History block: ~— tok'])
+})
+
+
+
+test('a count that could not be read shows a dash, never a zero', (t) => {
+  // An older schema without the tags table: the count is unknown, which is not the same as zero.
+  const { dbPath, cleanup } = setup({ tables: ['compartments', 'memories', 'notes'] })
+  t.after(cleanup)
+
+  const status = readStatus(dbPath, { sessionId: SESSION, now: NOW })
+  const view = buildSnapshot(status, NOW, { version: '0.49.132' }).view
+  assert.deepEqual(rows(view, 'Tags'), ['Active: —', 'Dropped: —', 'Total: —'])
+  assert.ok(status.errors.some((error) => error.field === 'tags'))
+  // Every other section still draws: one unreadable table costs its own rows only.
+  assert.deepEqual(rows(view, 'Memory'), ['Active: 2', 'Injected: 3'])
+})
+
+test('an unreadable database says so instead of drawing a view', (t) => {
+  const { dir, cleanup } = tempDir()
+  t.after(cleanup)
+  const missing = join(dir, 'nothing.db')
+
+  const snapshot = buildSnapshot(readStatus(missing, { sessionId: SESSION, now: NOW }), NOW)
+  assert.equal(snapshot.ok, false)
+  assert.equal(snapshot.view, null)
+  assert.match(snapshot.error, /no such file|unable to open|EMPTY/i)
+})
+
+test('an empty database has no session to describe', (t) => {
+  const { dbPath, cleanup } = setup({ seed: false })
+  t.after(cleanup)
+
+  const snapshot = snapshotOf(dbPath)
+  assert.equal(snapshot.ok, true)
+  assert.equal(snapshot.view, null)
+})
+
+test('the panel-facing snapshot carries no undefined values', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+
+  const snapshot = snapshotOf(dbPath)
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot)
+})
+
+test('a compacted session swaps to Magic Context`s knowledge view', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+
+  const view = snapshotOf(dbPath, { config: { compaction_enabled: false } }).view
+  assert.deepEqual(titles(view), ['Knowledge'])
+  assert.deepEqual(rows(view, 'Knowledge'), [
+    'Memories: 2',
+    'Notes: 2',
+    // The fixture has compartments, so Magic Context lists them in the knowledge view too.
+    'Archived compartments: 2',
+    'Smart Notes: 1 ready',
+    'Dreamer: last 5d ago',
+    'Dreamer failing: curate'
+  ])
 })
