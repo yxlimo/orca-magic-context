@@ -295,6 +295,7 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 25 | 插件树里没有裸包 import（`orca` / `node:` / 相对路径之外），所以 `orca plugin test` 在安装副本上也能跑 | ✅ `src/source.test.mjs`「every module imports only orca, node builtins and relative files」；把 `import { build } from 'esbuild'` 加回 `panel/render.mjs` 立刻变红 |
 | 26 | 同一个宿主方法连续失败只记一行，恢复时再记一行 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」（4 次轮询 1 行、换错误 1 行、恢复 1 行）；把 `logHostTrouble` 的去重判断删掉立刻变红 |
 | 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 98/98；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
+| 28 | 数据库默认路径的用例在 Windows 上也成立（期望值不再写死 `/`） | ✅ `src/mc/read.test.mjs`：期望值改用 `join()`，并加一条 `home` 带尾分隔符不得出现 `//` 的断言；把实现改成手写 `${home}/${rel}` → 在 Linux 上也立刻变红（`/home/x//.local/…`）。另用 win32 版 `join` 跑 probe 复核：实现与期望都得到 `C:\Users\shay\.local\share\…`，而旧写法得到 `C:\Users\shay/.local/share/…`，正是 Windows 上那条失败 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -412,6 +413,10 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   而不是 1400，写用例时别按净字数断言。
 - `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
   按工程路径去查会查不到、误报版本 0。
+- **测试里别自己拼路径**。`resolveDbPath` 用 `join()`，用例的期望值却写成 `` `${home}/${rel}` ``：Linux 上两边
+  都是 `/`，全绿；Windows 上实现给反斜杠、期望给正斜杠，必挂。规则：期望值用**和实现同一个函数**算
+  （`join(home, DB_RELATIVE_PATH)`），再补一条「`home` 带尾分隔符时不得出现 `//`」——后者在 POSIX 上也有牙齿，
+  能抓住「手写拼接」这种退化。
 - **插件树里不能有裸包依赖，连 devDependency 也不行**。Orca 加载插件没有打包器：除 `orca`、`node:` 内置、
   相对路径之外的 import 一律被拒（`plugins load without a bundler`），而插件自己的测试也在同一套规则下跑。
   这一条最早咬的是面板转译：`.tsx` 面板要 esbuild，仓库里装着 `node_modules` 时 97 例全绿，一旦装到别人机器上

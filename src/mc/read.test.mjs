@@ -2,6 +2,7 @@
 // have is reported instead of answered with a zero.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { join, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { sessionIdsFor } from '../host-session.mjs'
@@ -294,10 +295,16 @@ test('a named session is read even when it is a subagent: the id is the answer, 
 })
 
 test('the database path defaults to Magic Context`s own location', () => {
-  assert.equal(
-    resolveDbPath('', '/home/x'),
-    `/home/x/${DB_RELATIVE_PATH}`
-  )
-  assert.equal(resolveDbPath('   ', '/home/x'), `/home/x/${DB_RELATIVE_PATH}`)
+  // The separator is the platform's, not this test's: `join` is what the reader uses, so asserting a
+  // `/`-joined string made the suite pass on POSIX and fail on Windows (the machine that installs
+  // this plugin). A path the operator typed is passed through untouched.
+  const expected = join('/home/x', DB_RELATIVE_PATH)
+  assert.equal(resolveDbPath('', '/home/x'), expected)
+  assert.equal(resolveDbPath('   ', '/home/x'), expected)
   assert.equal(resolveDbPath('/tmp/other.db', '/home/x'), '/tmp/other.db')
+  // Teeth on every platform, not just Windows: a home with a trailing separator must not leave a
+  // doubled one, which is what a hand-rolled `${home}/${relative}` produces. On POSIX `join` and
+  // that concatenation are otherwise indistinguishable, which is how the Windows failure shipped.
+  assert.equal(resolveDbPath('', `${join('/home/x', '')}${sep}`), expected)
+  assert.equal(resolveDbPath('', '/home/x/'), expected)
 })
