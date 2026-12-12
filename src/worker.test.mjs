@@ -350,3 +350,69 @@ test('the panel`s workspace decides which project`s session is read', async (t) 
     cleanup()
   }
 })
+
+test('the session an agent event named is used as-is, without asking the host again', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // No agents are listed: the event is the only signal, which is the case when Orca does not track
+  // the pane's provider session (a pi pane started by hand) but still reports its state changes.
+  const orca = fakeOrca({ settings: { dbPath }, agents: [] })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    const asked = orca.agentCalls.length
+
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { sessionId: SESSION, terminalIds: ['t1'] },
+      panelContext
+    )
+
+    assert.equal(orca.agentCalls.length, asked, 'an exact session needs no agents.list')
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.session.source, 'agent')
+    // The poll keeps following it, so the next read does not fall back to another conversation.
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.equal(orca.pushed.at(-1).snapshot.session.shortId, SESSION.slice(0, 8))
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('the agent listing is refused when it belongs to other panes, and the event decides', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: [
+      { terminalId: 't-other', agent: 'pi', state: 'working', stateStartedAt: 10, sessionId: 'theirs' }
+    ]
+  })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+
+    // The panel's own panes are `t1`; the host answered about another workspace's pane.
+    const snapshot = await orca.handlers.get('mc.refresh')({ terminalIds: ['t1'] }, panelContext)
+    assert.equal(snapshot.session.source, 'recent', 'another workspace`s agent must not be borrowed')
+    assert.match(
+      orca.logs.join('\n'),
+      /term=1 => none agents=1\/1\/0/,
+      'the log has to say the listing was there but belonged to other panes'
+    )
+
+    // Its own event then names the session exactly.
+    const own = await orca.handlers.get('mc.refresh')(
+      { terminalIds: ['t1'], sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(own.session.shortId, SESSION.slice(0, 8))
+    assert.equal(own.session.source, 'agent')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})

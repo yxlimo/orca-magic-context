@@ -106,15 +106,15 @@ function readSessionRow(db, sessionId, errors) {
     }
     // Orca named a session this database has never written: not an error, the agent is just new.
   }
-  const forHarness = (harness) =>
-    db
-      .prepare(
-        `select ${select} from session_meta where coalesce(is_subagent, 0) = 0` +
-          `${harness === null ? '' : ' and harness = ?'}` +
-          ' order by last_response_time desc limit 1'
-      )
-      .get(...(harness === null ? [] : [harness]))
-  const recent = forHarness('pi') ?? forHarness(null)
+  // No signal from the host: follow the conversation, whichever harness wrote last. Preferring one
+  // harness pinned the panel to that harness's newest row even while another one was being written,
+  // which is how a stale pi session stayed on screen through every project switch.
+  const recent = db
+    .prepare(
+      `select ${select} from session_meta where coalesce(is_subagent, 0) = 0` +
+        ' order by last_response_time desc limit 1'
+    )
+    .get()
   return recent ? { ...recent, source: 'recent' } : null
 }
 

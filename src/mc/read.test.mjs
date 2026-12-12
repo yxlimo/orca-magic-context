@@ -241,6 +241,26 @@ test('subagent sessions are not conversations', () => {
   }
 })
 
+test('with no host signal, the conversation that moved last wins whatever harness wrote it', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    // The fixture's own pi session is older than an opencode conversation Magic Context is writing.
+    db.prepare(
+      'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
+    ).run('opencode-live', 'opencode2', Number.MAX_SAFE_INTEGER, 0)
+    db.close()
+
+    // Preferring one harness pinned the panel to that harness's newest row forever — the reason a
+    // stale pi session stayed on screen while another conversation was the one being written.
+    assert.equal(readStatus(dbPath).session.sessionId, 'opencode-live')
+    assert.equal(readStatus(dbPath).session.source, 'recent')
+  } finally {
+    cleanup()
+  }
+})
+
 test('the database path defaults to Magic Context`s own location', () => {
   assert.equal(
     resolveDbPath('', '/home/x'),

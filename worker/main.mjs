@@ -34,10 +34,13 @@ export default async function activate(orca) {
   let settings = { ...SETTING_DEFAULTS }
   let settingsLine = null
   /**
-   * The workspace the panel says it lives in, sent with each of its requests: it decides which
-   * project's session the panel shows, so switching projects in Orca follows along.
+   * What the panel knows about itself, sent with each of its requests. The panel is the only side
+   * that hears `agent.status.changed`, and that event carries the agent's own session id, so the
+   * panel is where an exact answer comes from. `workspaceId` is usually absent — Orca strips the raw
+   * workspace id from what frames see — so the terminal list is the usable half: it names the panes
+   * of the panel's own workspace and lets `agents.list` answers be checked against them.
    */
-  let workspaceId = null
+  let hint = { workspaceId: null, sessionId: null, terminalIds: null }
   /** What the last `agents.list` answer looked like, logged once so a wrong session is traceable. */
   let agentLine = null
   /** `undefined` until the first read, so the startup read reports whether the database is there. */
@@ -75,8 +78,21 @@ export default async function activate(orca) {
     if (!footprint) {
       return
     }
+    // Age decides whether the live conversation is even in this database: a "newest" session that is
+    // hours old means Magic Context is writing somewhere else, and no selection rule can help.
+    const now = Date.now()
+    const age = (at) => {
+      if (!Number.isFinite(at) || at <= 0) {
+        return '?'
+      }
+      const minutes = Math.round((now - at) / 60000)
+      return minutes < 1 ? 'now' : minutes < 90 ? `${minutes}m` : `${Math.round(minutes / 60)}h`
+    }
     const newest = (footprint.newest ?? [])
-      .map((row) => `${row.sessionId.slice(0, 8)}(${row.harness}, ${row.compartments}c)`)
+      .map(
+        (row) =>
+          `${row.sessionId.slice(0, 8)}(${row.harness}, ${row.compartments}c, ${age(row.lastResponseTime)})`
+      )
       .join(' ')
     const line =
       `sessions=${num(footprint.sessions)} memories=${num(footprint.memories)}` +
@@ -143,9 +159,17 @@ export default async function activate(orca) {
    */
   async function read(why) {
     const dbPath = resolveDbPath(settings.dbPath)
-    const agent = await focusedAgent(orca, { workspaceId })
-    // Which workspace asked, and what the host named in it: the two facts that decide the session.
-    const agentLineNow = `${workspaceId ?? '-'} => ${agent?.sessionId?.slice(0, 8) ?? 'none'}`
+    // The panel's own agent event is the exact answer; `agents.list` is the fallback, and the
+    // diagnostics say why it had nothing — an untracked pane and a denied call look the same there.
+    const listed = hint.sessionId === null ? await focusedAgent(orca, hint) : null
+    const agent = hint.sessionId === null ? listed?.agent ?? null : { sessionId: hint.sessionId }
+    const found = listed?.diagnostics ?? null
+    const agentLineNow =
+      `${hint.workspaceId === '-' ? '-' : (hint.workspaceId ?? '-')}` +
+      ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
+      ` => ${agent?.sessionId?.slice(0, 8) ?? 'none'}` +
+      (found === null ? ' (event)' : ` agents=${found.rows}/${found.withSession}/${found.matched}`) +
+      (found?.error === undefined ? '' : ` ${found.error}`)
     if (agentLineNow !== agentLine) {
       agentLine = agentLineNow
       log(`mc: workspace ${agentLineNow}`)
@@ -278,23 +302,40 @@ export default async function activate(orca) {
   }
 
   /**
-   * A request names the workspace its panel sits in. It decides the session, so a request from a
-   * project other than the one shown before must read again rather than answer the cached row.
+   * A request carries what its panel knows: the workspace (or only its terminals, when Orca stripped
+   * the id), and the agent's session id when an event named one. Any of them changing means the
+   * session may now be a different one, so the answer must be read again instead of cached.
    */
-  function noteWorkspace(input) {
-    const asked = typeof input?.workspaceId === 'string' ? input.workspaceId : null
-    if (asked === null || asked === workspaceId) {
-      return false
+  function noteHint(input) {
+    const askedWorkspace = typeof input?.workspaceId === 'string' ? input.workspaceId : null
+    const askedSession = typeof input?.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : null
+    const askedTerminals = Array.isArray(input?.terminalIds)
+      ? new Set(input.terminalIds.filter((id) => typeof id === 'string' && id !== ''))
+      : null
+    const terminalsChanged =
+      (askedTerminals === null) !== (hint.terminalIds === null) ||
+      (askedTerminals !== null &&
+        hint.terminalIds !== null &&
+        (askedTerminals.size !== hint.terminalIds.size ||
+          [...askedTerminals].some((id) => !hint.terminalIds.has(id))))
+    const changed =
+      (askedWorkspace !== null && askedWorkspace !== hint.workspaceId) ||
+      (askedSession !== null && askedSession !== hint.sessionId) ||
+      terminalsChanged
+    hint = {
+      workspaceId: askedWorkspace ?? hint.workspaceId,
+      // A session the host stops naming (the pane closed, a new one started) must not stay pinned.
+      sessionId: askedSession ?? hint.sessionId,
+      terminalIds: askedTerminals ?? hint.terminalIds
     }
-    workspaceId = asked
-    return true
+    return changed
   }
 
   /** Answers a panel with a snapshot, reading again when the last one is stale or another project. */
   async function snapshotFor(input, context) {
     subscribe(context)
     await refreshSettings()
-    const moved = noteWorkspace(input)
+    const moved = noteHint(input)
     const fresh = moved || snapshot === null || Date.now() - snapshot.generatedAt > STALE_MS
     if (fresh) {
       await read('mc.snapshot')
@@ -313,7 +354,7 @@ export default async function activate(orca) {
   orca.panels.handle('mc.refresh', async (input, context) => {
     subscribe(context)
     await refreshSettings()
-    noteWorkspace(input)
+    noteHint(input)
     await read('mc.refresh')
     await publishStatusBar()
     if (panels.size > 0) {

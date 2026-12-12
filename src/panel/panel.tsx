@@ -31,17 +31,36 @@ const snapshot = atom<Snapshot | null>('snapshot')
 const requestError = atom<string | null>('requestError')
 
 /**
- * Asks the worker for a snapshot.
+ * What this panel knows about itself, sent with every request because the worker cannot see any of
+ * it: `plugin.request` carries no workspace and Orca never tells a frame which workspace it is in
+ * (the `workspace.changed` payload is stripped of the raw id, which encodes the path).
  *
- * `workspaceId` travels with the request because the worker cannot see which project this panel is
- * in: Orca tells the frame through the workspace events, not through `plugin.request`.
+ * The panel is where the exact answer comes from instead: `agent.status.changed` names the agent's
+ * own `sessionId`, and the workspace payload names this workspace's `terminals`, which is how the
+ * worker can tell an answer about this workspace from one about another.
  */
-async function load(
-  name: 'mc.snapshot' | 'mc.refresh',
-  workspaceId: string | null = null
-): Promise<void> {
+type PanelHint = {
+  workspaceId?: string
+  sessionId?: string
+  terminalIds?: string[]
+}
+
+/** Asks the worker for a snapshot, telling it what this panel is looking at. */
+async function load(name: 'mc.snapshot' | 'mc.refresh', hint: PanelHint = {}): Promise<void> {
   try {
-    set(snapshot, await plugin.request(name, workspaceId === null ? {} : { workspaceId }))
+    // A request input crosses the same JSON boundary a snapshot answer does, which has no undefined:
+    // a key with no value must be absent, not present-and-undefined.
+    const input: PanelHint = {}
+    if (hint.workspaceId !== undefined) {
+      input.workspaceId = hint.workspaceId
+    }
+    if (hint.sessionId !== undefined) {
+      input.sessionId = hint.sessionId
+    }
+    if (hint.terminalIds !== undefined) {
+      input.terminalIds = hint.terminalIds
+    }
+    set(snapshot, await plugin.request(name, input))
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
@@ -57,21 +76,24 @@ async function load(
 const THROTTLE_MS = 400
 let lastEventRefresh = 0
 let trailing: ReturnType<typeof setTimeout> | null = null
+/** What the newest event said, so the deferred refresh is sent with the latest hint, not a stale one. */
+let pendingHint: PanelHint = {}
 
-function refreshOnEvent(workspaceId: string | null): void {
+function refreshOnEvent(hint: PanelHint): void {
+  pendingHint = hint
   const wait = Math.max(0, THROTTLE_MS - (Date.now() - lastEventRefresh))
   if (wait > 0) {
     if (trailing === null) {
       trailing = setTimeout(() => {
         trailing = null
         lastEventRefresh = Date.now()
-        void load('mc.refresh', workspaceId)
+        void load('mc.refresh', pendingHint)
       }, wait)
     }
     return
   }
   lastEventRefresh = Date.now()
-  void load('mc.refresh', workspaceId)
+  void load('mc.refresh', hint)
 }
 
 /** Runs once before the first render; whatever it pushes to `subscriptions` ends with the panel. */
@@ -79,17 +101,28 @@ export function setup(ctx: PanelContext): void {
   void load('mc.snapshot')
   ctx.subscriptions.push(plugin.on('mc.snapshot', (next) => set(snapshot, next)))
 
+  // What this panel knows: its workspace and, from the agent events, the session id itself.
+  let hint: PanelHint = {}
+
   // The workspace this panel lives in, and every move to another one. Orca delivers the current
-  // answer as soon as this subscription exists, so the first read is never for another project's
-  // session — and switching projects in Orca reads again instead of keeping the old row on screen.
-  let workspaceId: string | null = null
+  // answer as soon as this subscription exists — `{ context }`, where the raw workspace id has been
+  // stripped because it encodes the path. The terminals survive, and they are what ties the panel to
+  // its own workspace: without them the worker can only answer for whichever workspace has focus.
   try {
     ctx.subscriptions.push(
-      on('workspace.changed', ({ workspaceId: next }) => {
-        const changed = typeof next === 'string' && next !== workspaceId
-        workspaceId = typeof next === 'string' ? next : null
-        if (changed) {
-          void load('mc.refresh', workspaceId)
+      on('workspace.changed', ({ context }) => {
+        const terminals = Array.isArray(context?.terminals) ? context.terminals : []
+        const terminalIds = terminals
+          .map((terminal) => terminal?.id)
+          .filter((id): id is string => typeof id === 'string' && id !== '')
+        const workspaceId = typeof context?.workspaceId === 'string' ? context.workspaceId : undefined
+        const moved =
+          workspaceId !== hint.workspaceId ||
+          terminalIds.length !== (hint.terminalIds?.length ?? 0) ||
+          terminalIds.some((id) => !(hint.terminalIds ?? []).includes(id))
+        hint = { ...hint, workspaceId, terminalIds }
+        if (moved) {
+          void load('mc.refresh', hint)
         }
       })
     )
@@ -97,17 +130,24 @@ export function setup(ctx: PanelContext): void {
     // No workspace events on this host: the worker answers for the focused workspace instead.
   }
 
-  // A turn starting, a tool finishing, an agent going idle: every one of them moves the numbers.
+  // A turn starting, a tool finishing, an agent going idle: every one of them moves the numbers, and
+  // the event names the agent's own session — the one fact that says which row of Magic Context's
+  // database this panel is about. Events arrive for every workspace's agents, so one from a pane that
+  // is not in this workspace is ignored rather than borrowed.
   //
   // A host that refuses the subscription (an older one, or a capability it did not grant) must not
   // cost the panel its rendering: the 5 s poll still keeps it current.
   try {
     ctx.subscriptions.push(
-      on('agent.status.changed', ({ workspaceId: from }) => {
-        if (typeof from === 'string' && workspaceId === null) {
-          workspaceId = from
+      on('agent.status.changed', ({ terminalId, sessionId }) => {
+        const mine = (hint.terminalIds ?? []).length === 0 || (hint.terminalIds ?? []).includes(terminalId)
+        if (!mine) {
+          return
         }
-        refreshOnEvent(workspaceId)
+        if (typeof sessionId === 'string' && sessionId !== '') {
+          hint = { ...hint, sessionId }
+        }
+        refreshOnEvent(hint)
       })
     )
   } catch {
