@@ -1,4 +1,4 @@
-// The panel, rendered for real: the shipping `panel.tsx` is transpiled and executed against a
+// The panel, rendered for real: the shipping `panel.mjs` is executed against a
 // stand-in for Orca's `orca` module (see render.mjs), fed by the shipping read layer reading an
 // actual SQLite database. What the assertions read is the text a person would see in the panel.
 import assert from 'node:assert/strict'

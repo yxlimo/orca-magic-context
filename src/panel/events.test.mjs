@@ -1,6 +1,6 @@
 // The panel follows the conversation and the project it sits in.
 //
-// These drive the shipping `panel.tsx` through the `orca` stand-in: a test emits the events Orca
+// These drive the shipping `panel.mjs` through the `orca` stand-in: a test emits the events Orca
 // delivers and reads the requests the panel made, using Orca's real payload shapes. Both shapes
 // matter — `workspace.changed` is `{ context }` with the raw workspace id stripped (it encodes the
 // path), and `agent.status.changed` carries the agent's own `sessionId`. A panel written against

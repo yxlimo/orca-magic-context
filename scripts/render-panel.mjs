@@ -5,9 +5,9 @@
 //   node scripts/render-panel.mjs --db PATH    # a different database
 //   node scripts/render-panel.mjs --fixture    # the test fixture, for a quick smoke check
 //
-// This is the acceptance check the unit tests cannot give: the shipping `panel.tsx` is transpiled and
-// executed, fed by the shipping read layer reading an actual database, and the resulting component
-// tree is printed as text.
+// This is the acceptance check the unit tests cannot give: the shipping `panel.mjs` is executed as it
+// ships, fed by the shipping read layer reading an actual database, and the resulting component tree
+// is printed as text.
 
 import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
 import { buildSnapshot } from '../src/mc/snapshot.mjs'

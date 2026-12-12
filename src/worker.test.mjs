@@ -24,7 +24,7 @@ const defaultAgent = {
  * The host, with the fixture's own session named as the agent running in it — the state the plugin
  * needs to show anything at all now that it only reports the session a host identifies.
  */
-function fakeOrca({ settings = {}, statusBarMethod = true, agents = [defaultAgent] } = {}) {
+function fakeOrca({ settings = {}, statusBarMethod = true, agents = [defaultAgent], failing = null } = {}) {
   const pushed = []
   const handlers = new Map()
   const logs = []
@@ -60,6 +60,10 @@ function fakeOrca({ settings = {}, statusBarMethod = true, agents = [defaultAgen
         calls.push({ method, params })
         if (!implemented.has(method)) {
           throw new Error(`this Orca has no handler for ${method}`)
+        }
+        // A host that answers, then starts refusing, then answers again: the log must not repeat.
+        if (failing !== null && failing.methods.includes(method) && failing.now) {
+          throw new Error(failing.message)
         }
         return method === 'agents.list' ? { agents: agents ?? [] } : { ok: true }
       }
@@ -534,6 +538,46 @@ test('the agent listing is refused when it belongs to other panes, and the event
     assert.equal(fromPath.session?.shortId, SESSION.slice(0, 8))
     assert.equal(fromPath.notice, undefined, 'a resolved session has no empty-state notice')
     assert.match(orca.logs.join('\n'), /raw=…/, 'the log has to show the id as the host reported it')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a host method that keeps failing is logged once, and once more when it clears', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // The observed case: a panel on a workspace this Orca cannot resolve answers `selector_not_found`
+  // on every poll — twelve identical lines a minute, which buries everything else in the log.
+  const failing = { methods: ['agents.list'], message: 'no workspace has this id', now: true }
+  const orca = fakeOrca({ settings: { dbPath }, agents: [], failing })
+  try {
+    await activate(orca)
+    const failedLines = () => orca.logs.filter((line) => line.includes('agents.list failed'))
+    assert.equal(failedLines().length, 1, 'the first failure is worth a line')
+
+    for (let poll = 0; poll < 3; poll += 1) {
+      t.mock.timers.tick(2000)
+      await settle()
+    }
+    assert.equal(failedLines().length, 1, 'the same failure repeated is the same line')
+
+    // A different failure is news again.
+    failing.message = 'permission denied'
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.equal(failedLines().length, 2)
+    assert.match(orca.logs.filter((line) => line.includes('agents.list failed')).at(-1), /permission denied/)
+
+    // And recovering says so, once.
+    failing.now = false
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.equal(orca.logs.filter((line) => line.includes('agents.list answers again')).length, 1)
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.equal(orca.logs.filter((line) => line.includes('agents.list answers again')).length, 1)
   } finally {
     await deactivate()
     cleanup()

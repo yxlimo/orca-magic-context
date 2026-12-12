@@ -1,13 +1,44 @@
-// Renders the real panel for real: `panel.tsx` is transpiled with esbuild, then executed against a
-// stand-in for Orca's `orca` module. The stand-in implements the panel contract (atoms, `plugin`,
-// `ui`, and the components the panel uses) and turns the component tree it returns into text, so a
-// test can read what the panel would put on screen. This is how the panel's output is verified
-// without the desktop app: the component code under test is the shipping `panel.tsx`, unchanged.
+// Renders the real panel for real: the shipping `panel.mjs` is executed against a stand-in for
+// Orca's `orca` module. The stand-in implements the panel contract (atoms, `plugin`, `ui`, and the
+// components the panel uses) and turns the component tree it returns into text, so a test can read
+// what the panel would put on screen. This is how the panel's output is verified without the desktop
+// app: the code under test is the file Orca loads, with nothing compiled in between — which is also
+// why the panel is plain ESM (a plugin gets no bundler, so a bare package import would be refused
+// when Orca runs the plugin's own tests).
 
 import { mkdtempSync, writeFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+/** The panel Orca loads, and what the tests execute. */
+const PANEL_PATH = new URL('./panel.mjs', import.meta.url)
+
+/** The stand-in module every `import … from 'orca'` in the panel resolves to, per mount. */
+let shimForOrca = null
+let hooksRegistered = false
+let mounts = 0
+
+/**
+ * Maps the bare `orca` specifier to the stand-in. Registered once; the answer follows
+ * `shimForOrca`, so each mount still gets its own instance. `node:` builtins and relative files are
+ * untouched — they resolve exactly as they do under Orca.
+ */
+function registerOrcaShim() {
+  if (hooksRegistered) {
+    return
+  }
+  hooksRegistered = true
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'orca') {
+        return { url: pathToFileURL(shimForOrca).href, shortCircuit: true }
+      }
+      return nextResolve(specifier, context)
+    }
+  })
+}
 
 /** The `orca` module as the panel sees it: a store, a request/on channel, and the components. */
 const SHIM = `
@@ -185,49 +216,26 @@ export function renderToText(tree) {
 }
 
 /**
- * Transpiles and runs the shipping panel with its `setup`, so a test can drive the events Orca
- * delivers: `emit('agent.status.changed', payload)` then `requests` shows what the panel asked for.
+ * Runs the shipping panel with its `setup`, so a test can drive the events Orca delivers:
+ * `emit('agent.status.changed', payload)` then `requests` shows what the panel asked for.
  *
  * `requestHandler` answers `plugin.request`; it defaults to refusing, which is the loading state.
+ *
+ * The panel is loaded as it ships — `panel.mjs`, plain ESM — with `orca` resolved to the stand-in
+ * below. No transpiler: a plugin loads without a bundler, so the file Orca runs is already runnable
+ * by Node, and the test executes that same file rather than a compiled copy of it.
  */
 export async function mountPanel({ initial = {}, requestHandler = null, setup = true } = {}) {
-  const esbuild = await import('esbuild')
   const dir = mkdtempSync(join(tmpdir(), 'orca-panel-'))
-  const shimPath = join(dir, 'orca-shim.mjs')
-  writeFileSync(shimPath, SHIM)
-  // Bundled, not merely transpiled: the panel imports its own modules (`../event-scope.mjs`), and a
-  // transpiled copy in a temp directory would resolve those against the temp directory. `orca` stays
-  // external so it can be pointed at the stand-in.
-  const built = await esbuild.build({
-    stdin: {
-      contents: await (await import('node:fs/promises')).readFile(
-        new URL('./panel.tsx', import.meta.url),
-        'utf8'
-      ),
-      resolveDir: dirname(fileURLToPath(new URL('./panel.tsx', import.meta.url))),
-      sourcefile: 'panel.tsx',
-      loader: 'tsx'
-    },
-    bundle: true,
-    external: ['orca'],
-    format: 'esm',
-    jsxFactory: 'h',
-    jsxFragment: 'Fragment',
-    target: 'node22',
-    write: false
-  })
-  const compiled = built.outputFiles[0]
-  // The compiled JSX calls `h`/`Fragment`, which the panel itself does not import: Orca's bundler
-  // injects them the same way.
-  const shimUrl = JSON.stringify(pathToFileURL(shimPath).href)
-  const code =
-    `import { h as __h, Fragment as __Fragment } from ${shimUrl}\n` +
-    `const h = __h, Fragment = __Fragment\n` +
-    compiled.text.replace(/from ['"]orca['"]/g, `from ${shimUrl}`)
-  const panelPath = join(dir, 'panel.mjs')
-  writeFileSync(panelPath, code)
-  const shim = await import(pathToFileURL(shimPath).href)
-  const panel = await import(pathToFileURL(panelPath).href)
+  // A fresh stand-in per mount: its atoms store and its request log are per module instance.
+  shimForOrca = join(dir, 'orca-shim.mjs')
+  writeFileSync(shimForOrca, SHIM)
+  registerOrcaShim()
+  const shim = await import(pathToFileURL(shimForOrca).href)
+  // A cache-busting query gives each mount its own panel module, so one test's atoms and
+  // subscriptions never reach the next.
+  mounts += 1
+  const panel = await import(`${PANEL_PATH.href}?mount=${mounts}`)
   shim.setRequestHandler(requestHandler)
   // Atoms are keyed by object identity, and the panel creates them at import time; priming by value
   // has to go through the shim so it writes the same store the panel reads.

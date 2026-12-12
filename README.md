@@ -149,7 +149,7 @@ manifest 声明 `engines.orca: ">=1.4.248"`。这个下限来自 orca 文档的�
 | 用到的东西 | 文档要求 |
 | --- | --- |
 | `execution: "trusted-worker"` | 1.4.245 |
-| 面板 `ui: "components"`（含 `.tsx` entry 由 orca 转译） | 1.4.246 |
+| 面板 `ui: "components"`（entry 是 `.mjs`，不需要 orca 转译） | 1.4.246 |
 | `contributes.statusBarItems` + `statusBar.update` | 1.4.248 |
 | `workspace.changed` / `workspace.readContext` | 1.0 |
 | `agents.list({ workspaceId })`（按面板所在工作区选会话） | host API 1.10；更早的宿主退回「聚焦工作区」 |

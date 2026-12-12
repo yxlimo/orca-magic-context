@@ -16,8 +16,8 @@ src/mc/              ── 数据层：照抄 Magic Context 的读库代码，�
   snapshot.mjs       把上面两层接起来，出面板要的 JSON
   test-fixture.mjs   造一个同形状的临时库
 src/panel/           ── 渲染层：orca 侧 ──
-  panel.tsx          面板 UI（orca components），只画 view，不认识 SQLite
-  render.mjs         真渲染器：esbuild 打包 panel.tsx（连它 import 的模块），用 orca 模块替身执行，输出文本
+  panel.mjs          面板 UI（orca components + `h()`），只画 view，不认识 SQLite
+  render.mjs         真渲染器：把 `orca` 解析成替身模块，直接执行 panel.mjs，输出文本（无转译）
 src/host.mjs         问 orca「聚焦的 agent 是哪个」（agents.list → sessionId，harness 无关）
 src/event-scope.mjs  判一个 agent 事件是不是本工作区的（workspaceListId 比对，三值）
 src/protocol.ts      面板 ↔ worker 的消息类型（含 MC 视图的 View 形状）
@@ -238,19 +238,31 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-pnpm install                    # 只为下面两件：esbuild（打包 panel.tsx）与测试
-pnpm test                       # node:test，97 例
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 97 例，零依赖，不用先 install
+npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
-orca plugin inspect .           # 会拿到哪些权限、内容 hash（本目录装过 node_modules 时会报 symlink 不允许：见下）
+orca plugin inspect .           # 会拿到哪些权限、内容 hash（本插件零依赖，不需要 node_modules）
 orca plugin dev watch .         # 本机调试：加载 + 流式日志 + 面板
 orca plugin shot <key>          # 截图
 ```
 
-`node scripts/render-panel.mjs` 是改面板后的必看项：它用 esbuild 打包 `src/panel/panel.tsx`，用一个
-`orca` 模块替身（`atom`/`read`/`set`/`plugin`/`ui` + 面板用到的组件）执行真正的面板代码，把组件树按终端
-排版打成文本。数据来自真实的 `context.db`（或 `--fixture`）。`src/panel/render.test.mjs` 跑同一套管道，
+`node scripts/render-panel.mjs` 是改面板后的必看项：它把 `orca` 解析成替身模块，直接执行
+`src/panel/panel.mjs`（**没有**转译/打包这一步——Orca 里也没有），把组件树按终端排版打成文本；数据来自真实的
+`context.db`（或 `--fixture`）。`src/panel/render.test.mjs` 跑同一套管道，
 所以面板坏了测试会红，而不是等窗口里看不见。
+
+### 为什么面板是 `.mjs` 而不是 `.tsx`
+
+Orca 的插件加载器**没有打包器**：一个模块除了 `orca`、`node:` 内置和相对路径之外，任何裸包名都会被拒（
+`plugins load without a bundler`），**插件自己的测试也在同一套规则下跑**。面板原本是 `.tsx` + esbuild 转译，
+仓库里有 `node_modules` 时一切正常，装到别人机器上 `orca plugin test` 直接红——那是「只在仓库里成立」的测试。
+
+现在：面板是纯 ESM，JSX 换成 `orca` 导出的 `h()`（Orca 编 JSX 时也是转到 `jsx`/`jsxs`/`h` 这几个函数）。
+于是 `npm test` 零依赖（不用先 install）、`orca plugin inspect` 不会再撞 pnpm 的 symlink、manifest 的 panel
+entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`src/source.test.mjs` 有一条静态扫描把这条规则钉住
+（见验收记录第 25 条）。
+替身提供 `atom`/`read`/`set`/`plugin`/`ui`/`h` 和面板用到的组件，所以整条渲染管道没有外部依赖。
 
 ## 验收记录
 
@@ -280,6 +292,9 @@ orca plugin shot <key>          # 截图
 | 22 | 别的 `workspaceListId` 的 agent 事件不会进这个面板 | ✅ `src/event-scope.test.mjs`（6 例，含真机抓的 folder / git / 无工作区三种 payload）与 `src/panel/events.test.mjs`「an event whose `workspaceListId` is another workspace is dropped」；去掉面板里的 `other` 早退立刻红 2 例 |
 | 23 | 判据用 `workspaceListId` 而不是含路径的 `workspaceId` | ✅ `src/event-scope.test.mjs`（git 工作区：原始 id 是路径，必须靠 list id 判定）与 `events.test.mjs`（`identity:` 面板 + 无 list id 时降级为 `unknown`）；把 `listed` 换成 `event.workspaceId` 立刻红 3 例 |
 | 24 | 工作区搬走 → 丢掉旧会话；`sessionId: null` → 忘掉手上会话 | ✅ `src/panel/events.test.mjs`「a workspace move forgets the session…」、`src/worker.test.mjs` 两例（面板侧与 worker 侧各一）；分别去掉面板的 `workspaceMoved` 重置、去掉 worker 的 `workspaceMoved`、把 `sessionCleared` 写成 `false`，各变红 1 例 |
+| 25 | 插件树里没有裸包 import（`orca` / `node:` / 相对路径之外），所以 `orca plugin test` 在安装副本上也能跑 | ✅ `src/source.test.mjs`「every module imports only orca, node builtins and relative files」；把 `import { build } from 'esbuild'` 加回 `panel/render.mjs` 立刻变红 |
+| 26 | 同一个宿主方法连续失败只记一行，恢复时再记一行 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」（4 次轮询 1 行、换错误 1 行、恢复 1 行）；把 `logHostTrouble` 的去重判断删掉立刻变红 |
+| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 98/98；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -397,9 +412,13 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   而不是 1400，写用例时别按净字数断言。
 - `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
   按工程路径去查会查不到、误报版本 0。
-- `node_modules` 在插件目录里只对**开发目录**无害：orca 发现开发目录时按
-  `DEV_FOLDER_SKIPPED_DIRECTORIES` 跳过它，`orca plugin validate .` 也过；但 `orca plugin inspect .`
-  按安装产物哈希整棵树，遇到 pnpm 的 symlink 就报 `symlink not allowed in plugin content`。
-  从 git 装（不含 `node_modules`，已在 `.gitignore`）不受影响；本地要看 inspect 就先移走 `node_modules`。
+- **插件树里不能有裸包依赖，连 devDependency 也不行**。Orca 加载插件没有打包器：除 `orca`、`node:` 内置、
+  相对路径之外的 import 一律被拒（`plugins load without a bundler`），而插件自己的测试也在同一套规则下跑。
+  这一条最早咬的是面板转译：`.tsx` 面板要 esbuild，仓库里装着 `node_modules` 时 97 例全绿，一旦装到别人机器上
+  `orca plugin test` 整个红掉。现在面板是纯 ESM + `orca` 的 `h()`，`src/source.test.mjs` 静态扫一遍全树把这条
+  规则钉住。
+- 顺带：`node_modules` 本身在插件目录里只对**开发目录**无害（orca 发现开发目录时按 `DEV_FOLDER_SKIPPED_DIRECTORIES`
+  跳过它，`validate` 也过），但 `inspect` 按安装产物哈希整棵树，遇到 pnpm 的 symlink 就报
+  `symlink not allowed in plugin content`。零依赖之后这个坑不会再出现，`.gitignore` 里那条留着无妨。
 - 面板回答里不能有 `undefined`：orca 用 `z.json()` 校验，`note: undefined` 会让整个回答变成
   `answered with a non-JSON value`。`buildSnapshot` 结尾统一过 `withoutUndefined()`。

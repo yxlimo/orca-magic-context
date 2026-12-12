@@ -74,19 +74,44 @@ export default async function activate(orca) {
    * chaining short-circuits, a missing method throws into a `catch`), which is how the status bar
    * stayed on its manifest text and `agents.list` never ran at all.
    */
+  /**
+   * Host-call trouble, one line per method per state.
+   *
+   * A failing host method is retried on every poll, and each retry would otherwise write the same
+   * line: a panel pointed at a workspace this Orca cannot resolve (`agents.list` answers
+   * `selector_not_found`) produced 12 identical lines a minute, which buries everything else. The
+   * line is written when the trouble starts and again only when it changes or clears.
+   */
+  const hostTrouble = new Map()
+  const logHostTrouble = (method, message) => {
+    if (hostTrouble.get(method) === message) {
+      return
+    }
+    hostTrouble.set(method, message)
+    log(message)
+  }
+  const logHostRecovered = (method) => {
+    if (!hostTrouble.delete(method)) {
+      return
+    }
+    log(`mc: ${method} answers again`)
+  }
+
   const hostCall = async (method, params) => {
     if (typeof orca.host?.call !== 'function') {
-      log(`mc: this Orca gives workers no orca.host.call, so ${method} is unavailable`)
+      logHostTrouble(method, `mc: this Orca gives workers no orca.host.call, so ${method} is unavailable`)
       return undefined
     }
     if (orca.host.has?.(method) === false) {
-      log(`mc: this Orca's worker host does not implement ${method}`)
+      logHostTrouble(method, `mc: this Orca's worker host does not implement ${method}`)
       return undefined
     }
     try {
-      return await orca.host.call(method, params)
+      const answer = await orca.host.call(method, params)
+      logHostRecovered(method)
+      return answer
     } catch (error) {
-      log(`mc: ${method} failed — ${error?.message ?? String(error)}`)
+      logHostTrouble(method, `mc: ${method} failed — ${error?.message ?? String(error)}`)
       return undefined
     }
   }

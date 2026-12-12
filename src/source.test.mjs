@@ -76,3 +76,60 @@ test('the worker only reaches the orca members the worker API actually has', () 
     assert.ok(members.has(member), `worker/main.mjs uses orca.${member}, which the worker API does not have`)
   }
 })
+
+/**
+ * A plugin loads without a bundler: Orca refuses any import that is not `orca`, a `node:` builtin or
+ * a relative file — including in the plugin's own tests, which run inside this same tree. A dev-only
+ * dependency (`esbuild`, used once to compile the panel) made every test fail when the plugin was
+ * installed, and nothing in the repo noticed because the repo had `node_modules`. This scan is that
+ * notice: the tree must be runnable exactly as it ships.
+ */
+test('every module imports only orca, node builtins and relative files', () => {
+  const files = [
+    'mc/read.mjs',
+    'mc/text.mjs',
+    'mc/snapshot.mjs',
+    'mc/source.mjs',
+    'mc/view.mjs',
+    'mc/m0.mjs',
+    'mc/config.mjs',
+    'mc/test-fixture.mjs',
+    'settings.mjs',
+    'host.mjs',
+    'host-session.mjs',
+    'event-scope.mjs',
+    'panel/panel.mjs',
+    'panel/render.mjs',
+    'panel/render.test.mjs',
+    'panel/events.test.mjs',
+    // This scan's own file is left out: it holds import-looking text as regex source, which the
+    // parser below cannot tell from a real import. Orca's own loader rules on it dynamically.
+    'worker.test.mjs',
+    'host.test.mjs',
+    'host-session.test.mjs',
+    'event-scope.test.mjs',
+    '../worker/main.mjs',
+    '../scripts/render-panel.mjs'
+  ]
+  const allowed = (specifier) =>
+    specifier === 'orca' ||
+    specifier.startsWith('orca/') ||
+    specifier.startsWith('node:') ||
+    specifier.startsWith('./') ||
+    specifier.startsWith('../') ||
+    specifier.startsWith('/')
+  for (const name of files) {
+    const source = read(name).replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '')
+    const specifiers = [
+      ...[...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((match) => match[1]),
+      ...[...source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)].map((match) => match[1]),
+      ...[...source.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)].map((match) => match[1])
+    ]
+    for (const specifier of specifiers) {
+      assert.ok(
+        allowed(specifier),
+        `${name} imports "${specifier}", which Orca refuses: a plugin loads without a bundler`
+      )
+    }
+  }
+})

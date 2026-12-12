@@ -18,7 +18,7 @@
         "id": "magic-context",
         "title": "Magic Context",
         "icon": "gauge",
-        "entry": "src/panel/panel.tsx",
+        "entry": "src/panel/panel.mjs",
         "ui": "components"
       }
     ],
