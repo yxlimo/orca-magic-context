@@ -28,10 +28,29 @@ export const setRequestHandler = (fn) => {
 export const plugin = {
   request: async (name, input) => {
     if (requestHandler === null) throw new Error('no request handler')
+    requests.push({ name, input })
     return requestHandler(name, input)
   },
-  on: () => ({ dispose() {} })
+  on: (event, handler) => {
+    if (eventHandlers.has(event)) eventHandlers.get(event).add(handler)
+    return { dispose() {} }
+  }
 }
+
+/** Event handlers the panel registered with \`on\`, and every request it made, in order. */
+const eventHandlers = new Map()
+export const requests = []
+export const on = (event, handler) => {
+  if (!eventHandlers.has(event)) eventHandlers.set(event, new Set())
+  eventHandlers.get(event).add(handler)
+  return { dispose() {} }
+}
+export const emit = async (event, payload) => {
+  for (const handler of eventHandlers.get(event) ?? []) {
+    await handler(payload)
+  }
+}
+export const handlerCount = (event) => (eventHandlers.get(event) ?? new Set()).size
 export const ui = { has: () => true }
 
 const node = (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) })
@@ -166,10 +185,12 @@ export function renderToText(tree) {
 }
 
 /**
- * Transpiles and runs the shipping panel, primed with `initial` atom values.
+ * Transpiles and runs the shipping panel with its `setup`, so a test can drive the events Orca
+ * delivers: `emit('agent.status.changed', payload)` then `requests` shows what the panel asked for.
+ *
  * `requestHandler` answers `plugin.request`; it defaults to refusing, which is the loading state.
  */
-export async function renderPanel({ initial = {}, requestHandler = null } = {}) {
+export async function mountPanel({ initial = {}, requestHandler = null, setup = true } = {}) {
   const esbuild = await import('esbuild')
   const dir = mkdtempSync(join(tmpdir(), 'orca-panel-'))
   const shimPath = join(dir, 'orca-shim.mjs')
@@ -202,5 +223,27 @@ export async function renderPanel({ initial = {}, requestHandler = null } = {}) 
   for (const [key, value] of Object.entries(initial)) {
     shim.mount({ [key]: value })
   }
-  return renderToText(panel.default())
+  const subscriptions = []
+  if (setup && typeof panel.setup === 'function') {
+    panel.setup({ subscriptions, signal: new AbortController().signal })
+  }
+  return {
+    render: () => renderToText(panel.default()),
+    emit: shim.emit,
+    requests: shim.requests,
+    subscriptions,
+    /** Resolves after the microtask queue drains, so an awaited `load` has landed. */
+    settle: async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve()
+    }
+  }
+}
+
+/**
+ * Transpiles and runs the shipping panel, primed with `initial` atom values, and returns its text.
+ * A one-shot convenience over `mountPanel`: no events are fired and no timers are waited for.
+ */
+export async function renderPanel({ initial = {}, requestHandler = null } = {}) {
+  const mounted = await mountPanel({ initial, requestHandler, setup: false })
+  return mounted.render()
 }

@@ -13,10 +13,12 @@ const LIVE_STATES = new Set(['working', 'blocked', 'waiting'])
  * The agent of the focused workspace, preferring one that is working over one that is done, then
  * the one that started last. `null` when the host cannot say.
  */
-export async function focusedAgent(orca) {
+export async function focusedAgent(orca, { workspaceId = null } = {}) {
   let agents = []
   try {
-    const answer = await orca.agents?.list?.({})
+    // A named workspace is the one the panel sits in; without one the host answers for whichever
+    // workspace has focus, which is the same thing whenever the person is looking at that panel.
+    const answer = await orca.agents?.list?.(workspaceId === null ? {} : { workspaceId })
     agents = Array.isArray(answer?.agents) ? answer.agents : []
   } catch {
     // Not granted, or a host too old for the call: not an error the panel should show.

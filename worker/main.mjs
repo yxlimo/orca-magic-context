@@ -33,6 +33,13 @@ export default async function activate(orca) {
   let statusBarVisible = null
   let settings = { ...SETTING_DEFAULTS }
   let settingsLine = null
+  /**
+   * The workspace the panel says it lives in, sent with each of its requests: it decides which
+   * project's session the panel shows, so switching projects in Orca follows along.
+   */
+  let workspaceId = null
+  /** What the last `agents.list` answer looked like, logged once so a wrong session is traceable. */
+  let agentLine = null
   /** `undefined` until the first read, so the startup read reports whether the database is there. */
   let lastErrorLine = undefined
   let disposed = false
@@ -104,6 +111,15 @@ export default async function activate(orca) {
 
   const num = (value) => (value === null || value === undefined ? '?' : String(value))
 
+  /** The panel's own id, however this host names it: an object today, a string on an older one. */
+  const panelId = (context) => {
+    const panel = context?.panel
+    if (typeof panel === 'string') {
+      return panel === '' ? null : panel
+    }
+    return typeof panel?.id === 'string' && panel.id !== '' ? panel.id : null
+  }
+
   /** `context.panel` is `{ id, surface, contributionId }`; logging the object prints [object Object]. */
   const panelLabel = (context) => {
     const panel = context?.panel
@@ -127,7 +143,13 @@ export default async function activate(orca) {
    */
   async function read(why) {
     const dbPath = resolveDbPath(settings.dbPath)
-    const agent = await focusedAgent(orca)
+    const agent = await focusedAgent(orca, { workspaceId })
+    // Which workspace asked, and what the host named in it: the two facts that decide the session.
+    const agentLineNow = `${workspaceId ?? '-'} => ${agent?.sessionId?.slice(0, 8) ?? 'none'}`
+    if (agentLineNow !== agentLine) {
+      agentLine = agentLineNow
+      log(`mc: workspace ${agentLineNow}`)
+    }
     const status = readStatus(dbPath, { sessionId: agent?.sessionId })
     snapshot = buildSnapshot(status, Date.now(), {
       version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
@@ -234,9 +256,15 @@ export default async function activate(orca) {
     }
   }
 
-  /** A panel is watching: remember it until its request signal aborts. */
+  /**
+   * A panel is watching: remember it until its request signal aborts.
+   *
+   * `context.panel` is the caller object `{ id, surface, contributionId }`, not a string — reading it
+   * as a string left the set empty, so a poll never pushed anything and the panel only ever showed
+   * the one read it made when it mounted.
+   */
   function subscribe(context) {
-    const panel = typeof context?.panel === 'string' ? context.panel : null
+    const panel = panelId(context)
     if (panel === null || panels.has(panel)) {
       return
     }
@@ -249,25 +277,43 @@ export default async function activate(orca) {
     })
   }
 
-  /** Answers a panel with a snapshot, reading again when the last one is older than STALE_MS. */
-  async function snapshotFor(context) {
+  /**
+   * A request names the workspace its panel sits in. It decides the session, so a request from a
+   * project other than the one shown before must read again rather than answer the cached row.
+   */
+  function noteWorkspace(input) {
+    const asked = typeof input?.workspaceId === 'string' ? input.workspaceId : null
+    if (asked === null || asked === workspaceId) {
+      return false
+    }
+    workspaceId = asked
+    return true
+  }
+
+  /** Answers a panel with a snapshot, reading again when the last one is stale or another project. */
+  async function snapshotFor(input, context) {
     subscribe(context)
     await refreshSettings()
-    const fresh = snapshot === null || Date.now() - snapshot.generatedAt > STALE_MS
+    const moved = noteWorkspace(input)
+    const fresh = moved || snapshot === null || Date.now() - snapshot.generatedAt > STALE_MS
     if (fresh) {
       await read('mc.snapshot')
     }
     await publishStatusBar()
     schedule()
-    log(`mc: mc.snapshot answered (${fresh ? 'fresh read' : 'cached'}) panel=${panelLabel(context)}`)
+    log(
+      `mc: mc.snapshot answered (${fresh ? (moved ? 'workspace changed' : 'fresh read') : 'cached'})` +
+        ` panel=${panelLabel(context)}`
+    )
     return snapshot
   }
 
-  orca.panels.handle('mc.snapshot', async (_input, context) => snapshotFor(context))
+  orca.panels.handle('mc.snapshot', async (input, context) => snapshotFor(input, context))
 
-  orca.panels.handle('mc.refresh', async (_input, context) => {
+  orca.panels.handle('mc.refresh', async (input, context) => {
     subscribe(context)
     await refreshSettings()
+    noteWorkspace(input)
     await read('mc.refresh')
     await publishStatusBar()
     if (panels.size > 0) {

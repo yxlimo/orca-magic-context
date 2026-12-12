@@ -91,16 +91,34 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 
 `node scripts/render-panel.mjs` 会打同一行，不用等日志。
 
+## 面板跟着对话走
+
+面板不在挂载时读一次就完事。三条路都会触发一次新的读：
+
+1. **agent 状态变化**（`agent.status.changed`）：一轮对话里每走一步都会有事件，面板据此重读，
+   400 ms 内合并成一次，不会一个 token 一次请求；
+2. **切换工作区**（`workspace.changed`）：事件带的是新工作区的 `workspace.readContext` 答案
+   （`{ workspaceId, branch, displayName, terminals }`），而且**订阅那一刻就发一次**，所以面板一开
+   拿到的就是自己所在的项目，不会先显示别的项目再跳；
+3. **worker 轮询**（默认 5 s）：兜底，事件没到也能跟上。
+
+关键是面板要把 `workspaceId` 随请求发给 worker：worker 看不见面板挂在哪个工作区，Orca 也不会在
+`plugin.request` 里告诉它。缺了这一步就只能靠「聚焦工作区」——切项目时容易拿到上一个项目。
+
 ## 会话选择
 
 `session_meta` 是 pi / opencode2 / omp 共用的表，historian 子会话也写在这里，所以 harness 名字不足以说明
 哪一行是「你正在看的那个」。规则：
 
-1. `orca.agents.list()`（需 `agent:read` 能力）回答聚焦工作区的 agent：`sessionId`、种类、`state`。
-   取正在干活的（working / blocked / waiting）优先，同档取 `stateStartedAt` 最新；
+1. `orca.agents.list({ workspaceId })`（需 `agent:read` 能力）回答**该工作区**的 agent：`sessionId`、
+   种类、`state`。给了 `workspaceId` 就问那个工作区，没给就问当前聚焦的（host API 1.10 起才支持
+   `workspaceId`）。取正在干活的（working / blocked / waiting）优先，同档取 `stateStartedAt` 最新；
 2. 用这个 `sessionId` 精确查 `session_meta`——与 harness 无关；
-3. 问不到（未授权、旧宿主、MC 还没写过该行）时退回：`is_subagent = 0` 里优先 `harness = 'pi'`，
-   再取 `last_response_time` 最新的。面板据此标 `focused agent` 或 `newest session`。
+3. 问不到（未授权、旧宿主、MC 还没写过该行、pi 面板没报 `sessionId`）时退回：`is_subagent = 0` 里优先
+   `harness = 'pi'`，再取 `last_response_time` 最新的。面板据此标 `focused agent` 或 `newest session`。
+
+`mc: workspace <workspaceId 或 -> => <session 前 8 位或 none>` 这行日志就是选择的结果：切项目时它会变，
+没变说明宿主没把工作区或 session 报上来。
 
 ## 只读怎么保证
 
@@ -115,6 +133,8 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 ## 轮询
 
 只在有东西看的时候跑：状态栏项开着，或有面板打开。没有面板且状态栏关掉时 worker 完全停止读库。
+「有面板打开」这件事靠 `context.panel` 认出来——它是 `{ id, surface, contributionId }` 这个对象，
+不是字符串；按字符串判会让 `panels` 永远为空，于是轮询从不 `post` 给面板，面板就停在挂载那一次读。
 
 ## 宿主进程在哪、日志在哪
 
@@ -164,6 +184,8 @@ orca plugin shot <key>          # 截图
 | 9 | 缺表/缺列 → 该行 `—`、其他板块照常画、错误只进日志 | ✅ `src/mc/read.test.mjs`、`src/mc/snapshot.test.mjs`（缺 tags 表时三行都是 `—` 且 Memory 仍画）、`src/panel/render.test.mjs` |
 | 10 | 关掉 setting 后状态栏消失且停止轮询 | ✅ `src/worker.test.mjs` |
 | 11 | 变异验证（改坏的实现必须让用例变红） | ✅ 窗口 reserve、tag 计数替 0、dreamer 失败筛选、m[1] 增量 compartment 四处各变红一次 |
+| 12 | 面板跟着对话走：agent 事件触发重读、切项目换成那个项目的会话 | ✅ `src/panel/events.test.mjs`（6 例：订阅、切工作区、同工作区不重读、agent 事件、400 ms 合并、首读不带 workspaceId）+ `src/worker.test.mjs`（轮询推面板、workspaceId 传到 `agents.list` 并被后续轮询沿用） |
+| 13 | 面板不是「死的」：注册上的面板每个轮询都收到推送 | ✅ `src/worker.test.mjs`「a poll pushes to the panel that asked」；把 `subscribe` 退回按字符串判会立刻变红 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -228,6 +250,17 @@ session 01a25f8c (pi) · newest session · read-only  [button:refresh] Refresh
 
 ## 坑（文档里没有，踩过）
 
+- **`context.panel` 是对象**（`{ id, surface, contributionId }`），不是字符串。按字符串判会让面板永远注册
+  不上，轮询就从不推给面板——面板看起来是「死的」。用例里用 `panel: 'p1'` 这种字符串会掩盖它，所以要按
+  真实形状写夹具。
+- **`agents.list()` 只回答「聚焦工作区」**，面板挂在哪个工作区 Orca 不通过 `plugin.request` 告诉；
+  要 `workspace.changed` 事件拿 `workspaceId`，再 `agents.list({ workspaceId })`（host API 1.10 起）。
+- **`workspace.changed` 订阅那一刻就发一次**，内容是 `workspace.readContext` 的答案——这是面板唯一能知道
+  自己属于哪个工作区的途径，别等用户切项目才去问。
+- `events.subscribe` 只有 panel / editor 能调（worker 没有），worker 要事件得写 `contributes.events`。
+  本插件不用后者：面板订阅事件、再 `plugin.request('mc.refresh')` 让 worker 重读，路径更短。
+- 新增能力（这次加了 `workspace:read`）要重新批准插件：已安装的插件仍是旧 manifest 的授权集，
+  `orca plugin update` 之后会再要一次 `--approve`。
 - 状态栏贡献点是 `contributes.statusBarItems`（数组；orca 文档标 1.4.248 起），动态值走
   `orca.statusBar.update({ id, text, tone, visible })`。
 - 面板图标只能取 `PLUGIN_PANEL_ICONS` 里的名字，没有 `brain`（`gauge` / `database` / `layers` 可用）。

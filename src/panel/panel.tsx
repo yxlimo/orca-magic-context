@@ -10,6 +10,7 @@ import {
   EmptyState,
   Heading,
   IconButton,
+  on,
   plugin,
   Progress,
   read,
@@ -29,19 +30,89 @@ const snapshot = atom<Snapshot | null>('snapshot')
 /** Set only when the worker could not be reached at all, which is not the same as a bad read. */
 const requestError = atom<string | null>('requestError')
 
-async function load(name: 'mc.snapshot' | 'mc.refresh'): Promise<void> {
+/**
+ * Asks the worker for a snapshot.
+ *
+ * `workspaceId` travels with the request because the worker cannot see which project this panel is
+ * in: Orca tells the frame through the workspace events, not through `plugin.request`.
+ */
+async function load(
+  name: 'mc.snapshot' | 'mc.refresh',
+  workspaceId: string | null = null
+): Promise<void> {
   try {
-    set(snapshot, await plugin.request(name, {}))
+    set(snapshot, await plugin.request(name, workspaceId === null ? {} : { workspaceId }))
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
   }
 }
 
+/**
+ * A refresh asked for by an event, at most once per `THROTTLE_MS`.
+ *
+ * An agent reports a state change for every step of a turn; each one is worth re-reading, but not
+ * one request per token, so trailing calls collapse into one.
+ */
+const THROTTLE_MS = 400
+let lastEventRefresh = 0
+let trailing: ReturnType<typeof setTimeout> | null = null
+
+function refreshOnEvent(workspaceId: string | null): void {
+  const wait = Math.max(0, THROTTLE_MS - (Date.now() - lastEventRefresh))
+  if (wait > 0) {
+    if (trailing === null) {
+      trailing = setTimeout(() => {
+        trailing = null
+        lastEventRefresh = Date.now()
+        void load('mc.refresh', workspaceId)
+      }, wait)
+    }
+    return
+  }
+  lastEventRefresh = Date.now()
+  void load('mc.refresh', workspaceId)
+}
+
 /** Runs once before the first render; whatever it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
   void load('mc.snapshot')
   ctx.subscriptions.push(plugin.on('mc.snapshot', (next) => set(snapshot, next)))
+
+  // The workspace this panel lives in, and every move to another one. Orca delivers the current
+  // answer as soon as this subscription exists, so the first read is never for another project's
+  // session — and switching projects in Orca reads again instead of keeping the old row on screen.
+  let workspaceId: string | null = null
+  try {
+    ctx.subscriptions.push(
+      on('workspace.changed', ({ workspaceId: next }) => {
+        const changed = typeof next === 'string' && next !== workspaceId
+        workspaceId = typeof next === 'string' ? next : null
+        if (changed) {
+          void load('mc.refresh', workspaceId)
+        }
+      })
+    )
+  } catch {
+    // No workspace events on this host: the worker answers for the focused workspace instead.
+  }
+
+  // A turn starting, a tool finishing, an agent going idle: every one of them moves the numbers.
+  //
+  // A host that refuses the subscription (an older one, or a capability it did not grant) must not
+  // cost the panel its rendering: the 5 s poll still keeps it current.
+  try {
+    ctx.subscriptions.push(
+      on('agent.status.changed', ({ workspaceId: from }) => {
+        if (typeof from === 'string' && workspaceId === null) {
+          workspaceId = from
+        }
+        refreshOnEvent(workspaceId)
+      })
+    )
+  } catch {
+    // No agent events on this host: the poll carries the panel.
+  }
 }
 
 /** A status tone as the panel's own tone vocabulary. `text` is the default colour, so it is absent. */
