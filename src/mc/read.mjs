@@ -10,7 +10,9 @@
 
 import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+
+import { buildSource, readMagicContextConfig } from './source.mjs'
 
 /** Where Magic Context keeps its database, relative to the home directory. */
 export const DB_RELATIVE_PATH = '.local/share/cortexkit/magic-context/context.db'
@@ -48,6 +50,10 @@ const SESSION_COLUMNS = [
   'last_input_tokens',
   'last_context_percentage',
   'detected_context_limit',
+  // The limit the provider itself reported on the last response: with no catalog entry for the
+  // model, it is the only real denominator on disk, and it is the one the percentage was computed
+  // against.
+  'last_usage_context_limit',
   'detected_context_limit_provenance',
   'last_observed_model_key',
   'system_prompt_tokens',
@@ -65,6 +71,13 @@ const SESSION_COLUMNS = [
   'historian_last_failure_at',
   'historian_last_error',
   'cached_m0_project_user_profile_version',
+  // The status view's own rows: the anchor the last reduce moved to, the pending marker, and the
+  // cached m[0]/m[1] text the token attribution is counted from.
+  'last_nudge_tokens',
+  'pending_compaction_marker_state',
+  'cached_m0_bytes',
+  'cached_m1_bytes',
+  'is_subagent',
   'last_transform_error'
 ].join(', ')
 
@@ -261,6 +274,24 @@ function readCounts(db, sessionId, projectPath, errors) {
     }
   })
 
+  // The status view prints the active tags' byte size next to their count, and the byte total is a
+  // per-row sum Magic Context keeps in the tags table.
+  counts.activeBytes = attempt(errors, 'activeBytes', null, () => {
+    const row = db
+      .prepare("select coalesce(sum(byte_size), 0) as bytes from tags where session_id = ? and status = 'active'")
+      .get(sessionId)
+    return row?.bytes ?? 0
+  })
+  counts.lastDreamerRunAt = projectPath
+    ? attempt(errors, 'lastDreamerRunAt', null, () => {
+        const row = db
+          .prepare('select max(finished_at) as at from dream_runs where project_path = ?')
+          .get(projectPath)
+        return row?.at ?? null
+      })
+    : null
+
+
   counts.pendingOps = attempt(errors, 'pendingOps', null, () => {
     const rows = db
       .prepare('select operation, count(*) as count from pending_ops where session_id = ? group by operation')
@@ -378,7 +409,7 @@ export function readStatus(path, options = {}) {
       })
     }
 
-    return {
+    const result = {
       ok: true,
       dbPath: path,
       errors,
@@ -415,6 +446,18 @@ export function readStatus(path, options = {}) {
         counts: readCounts(db, sessionId, projectPath, errors)
       }
     }
+    // The status view's input is assembled here, while the connection is open: the dreamer's failed
+    // tasks and the m[0] token attribution are both read from this database.
+    result.source = buildSource({
+      db,
+      row: session,
+      counts: result.session.counts,
+      storageDir: dirname(path),
+      projectPath,
+      config: options.config ?? readMagicContextConfig(),
+      now: options.now ?? Date.now()
+    })
+    return result
   } catch (error) {
     return {
       ok: false,

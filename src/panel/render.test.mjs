@@ -2,6 +2,8 @@
 // stand-in for Orca's `orca` module (see render.mjs), fed by the shipping read layer reading an
 // actual SQLite database. What the assertions read is the text a person would see in the panel.
 import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { readStatus } from '../mc/read.mjs'
@@ -9,78 +11,105 @@ import { buildSnapshot } from '../mc/snapshot.mjs'
 import { fixtureDb, tempDir } from '../mc/test-fixture.mjs'
 import { renderPanel, renderToText } from './render.mjs'
 
+const NOW = 1_700_000_180_000
+
 const render = async (snapshot) => renderPanel({ initial: { snapshot } })
 
-test('the panel renders every section of a healthy database', async () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
-  try {
-    const snapshot = buildSnapshot(readStatus(dbPath), 0)
-    const text = await render(snapshot)
-    for (const title of [
-      'SYSTEM',
-      'CONTEXT',
-      'COMPARTMENTS',
-      'MEMORIES',
-      'USER PROFILE',
-      'CONVERSATION',
-      'TOOL DEFS',
-      'TAGS',
-      'REDUCTIONS',
-      'HISTORIAN',
-      'DREAMER'
-    ]) {
-      assert.match(text, new RegExp(title), `the panel must show the ${title} section`)
-    }
-    // Values, not just headings: the numbers are the whole point of the panel.
-    assert.match(text, /Magic Context/)
-    assert.match(text, /Context used 42\.5%/)
-    assert.match(text, /COMPARTMENTS\s+Count {2}2/)
-    assert.match(text, /Smart notes {2}1/)
-    assert.match(text, /Read-only/)
-    // The thread the worker and the panel share: one snapshot in, the same labels out.
-    assert.match(text, /session 01a25f8c \(pi\)/)
-  } finally {
-    cleanup()
+/** A fixture with the catalog Magic Context keeps next to its database. */
+function withFixture(options = {}) {
+  const temp = tempDir()
+  fixtureDb(temp.dbPath, options)
+  writeFileSync(
+    join(temp.dir, 'model-context-limits-pi.json'),
+    JSON.stringify({ 'buddy/coder-b': { contextLimit: 1_000_000, outputLimit: 250_000 } })
+  )
+  return temp
+}
+
+function snapshotOf(dbPath, config = { execute_threshold_percentage: 30 }) {
+  return buildSnapshot(readStatus(dbPath, { now: NOW, config }), NOW, { version: '0.49.132' })
+}
+
+test('the panel draws Magic Context`s status view, section by section', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  const text = await render(snapshotOf(dbPath))
+  // The headline, the window derivation and the token attribution.
+  assert.match(text, /⚡ Magic Context Status/)
+  assert.match(text, /v0\.49\.132/)
+  assert.match(text, /42\.5% \/ 30% {2}90K \/ 746K tokens/)
+  assert.match(text, /90\.1k \/ 745\.9k usable · window 1m · 250k output reserve/)
+  assert.match(text, /System 13\.3% · Docs 0\.4% · Compartments \(2\) 1\.6%/)
+  assert.match(text, /Conversation {2}70K \(77\.3%\)/)
+  assert.match(text, /Tool Defs {2}4K \(4\.4%\)/)
+
+  // Every section Magic Context's own view draws, in its order.
+  const order = [
+    'Tags',
+    'Reductions',
+    'Pending Queue',
+    'Context Details',
+    'Cache TTL',
+    'History Compression',
+    'Memory'
+  ]
+  let cursor = -1
+  for (const title of order) {
+    const at = text.indexOf(`\n${title}\n`)
+    assert.ok(at > cursor, `the ${title} section must be present and after the previous one`)
+    cursor = at
   }
+  // Values, not just headings: the numbers are the whole point of the panel.
+  assert.match(text, /Active {2}2 \(~5 KB\)/)
+  assert.match(text, /Execute threshold {2}30%/)
+  assert.match(text, /Last reduce anchor {2}175K tok/)
+  assert.match(text, /Denominator {2}745904 tokens/)
+  assert.match(text, /Injected {2}3/)
+  assert.match(text, /session 01a25f8c \(pi\)/)
 })
 
-test('a field that cannot be read costs its own row only: the rest of the panel still draws', async () => {
-  const { dbPath, cleanup } = tempDir()
-  // An older Magic Context schema: no tags, no pending_ops, no tool measurements, no project state.
-  fixtureDb(dbPath, {
+test('a background failure is named in the panel, as Magic Context names it', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  const text = await render(snapshotOf(dbPath))
+  assert.match(text, /A background maintenance task keeps failing on its schedule\./)
+  assert.match(text, /Dreamer failing {2}curate/)
+})
+
+test('a field that cannot be read costs its own row only: the rest of the panel still draws', async (t) => {
+  // An older Magic Context schema: no tags, no pending_ops.
+  const { dbPath, cleanup } = withFixture({
     tables: ['compartments', 'memories', 'notes', 'historian_runs', 'dream_runs', 'session_facts']
   })
-  try {
-    const snapshot = buildSnapshot(readStatus(dbPath), 0)
-    assert.ok(snapshot.errors.length > 0, 'the fixture must actually lose some reads')
+  t.after(cleanup)
 
-    const text = await render(snapshot)
-    // The sections are all still there, with a dash where the value is unknown.
-    for (const title of ['SYSTEM', 'CONTEXT', 'COMPARTMENTS', 'MEMORIES', 'TAGS', 'REDUCTIONS']) {
-      assert.match(text, new RegExp(title), `a failed read must not remove the ${title} section`)
-    }
-    assert.match(text, /Total {2}—/, 'an unreadable tag count shows as a dash')
-    // ... and the panel does not become an error report: the log carries that.
-    assert.equal(/read failed|no such table/i.test(text), false, `the panel must not print read errors:\n${text}`)
-  } finally {
-    cleanup()
-  }
+  const snapshot = snapshotOf(dbPath)
+  assert.ok(snapshot.errors.length > 0, 'the fixture must actually lose some reads')
+  const text = await render(snapshot)
+  // The section is still there, with a dash where the value is unknown.
+  assert.match(text, /Total {2}—/)
+  assert.match(text, /Drops {2}—/)
+  assert.match(text, /Memory\nActive {2}2/)
+  // ... and the panel does not become an error report: the log carries that.
+  assert.equal(
+    /read failed|no such table/i.test(text),
+    false,
+    `the panel must not print read errors:\n${text}`
+  )
 })
 
-test('an unreadable database says so instead of rendering an empty panel', async () => {
+test('an unreadable database says so instead of rendering an empty panel', async (t) => {
   const { dbPath, cleanup } = tempDir()
-  try {
-    // Nothing was ever created at this path.
-    const snapshot = buildSnapshot(readStatus(dbPath), 0)
-    assert.equal(snapshot.ok, false)
-    const text = await render(snapshot)
-    assert.match(text, /\[card\] context\.db could not be read/)
-    assert.match(text, /unavailable \[badge:danger\]/)
-    assert.doesNotMatch(text, /COMPARTMENTS/, 'there is nothing to count, so no sections are drawn')
-  } finally {
-    cleanup()
-  }
+  t.after(cleanup)
+
+  // Nothing was ever created at this path.
+  const snapshot = buildSnapshot(readStatus(dbPath, { now: NOW }), NOW)
+  assert.equal(snapshot.ok, false)
+  const text = await render(snapshot)
+  assert.match(text, /\[card\] context\.db could not be read/)
+  assert.doesNotMatch(text, /Context Details/, 'there is nothing to describe, so no sections are drawn')
 })
 
 test('before the first answer the panel is a spinner, and a worker that never answers says so', async () => {
@@ -101,7 +130,14 @@ test('the renderer keeps Text inline and gives each machine-readable value its o
     props: {},
     children: [
       { type: 'Text', props: {}, children: ['session ', '01a25f8c', ' (', 'pi', ')'] },
-      { type: 'Row', props: {}, children: [{ type: 'Text', props: {}, children: ['Label'] }, { type: 'Text', props: {}, children: ['value'] }] }
+      {
+        type: 'Row',
+        props: {},
+        children: [
+          { type: 'Text', props: {}, children: ['Label'] },
+          { type: 'Text', props: {}, children: ['value'] }
+        ]
+      }
     ]
   }
   assert.equal(renderToText(tree), 'session 01a25f8c (pi)\nLabel  value')

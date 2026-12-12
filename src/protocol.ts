@@ -4,17 +4,63 @@
 
 export type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
-/** One label/value line, as Magic Context's own sidebar draws them. */
-export type Row = {
+/**
+ * A tone of Magic Context's status view. Its own hosts resolve these against their theme, so the
+ * view carries the role rather than a colour.
+ */
+export type StatusTone = 'accent' | 'text' | 'muted' | 'warning' | 'error'
+
+/** One label/value line of a section, as Magic Context's own status view draws it. */
+export type StatusRow = {
   label: string
   value: string
-  /** A second, dimmer line: where the number came from, or why it is missing. */
-  note?: string
+  tone: StatusTone
 }
 
 export type Section = {
   title: string
-  rows: Row[]
+  /** Columns Magic Context reserves for this section's labels. */
+  labelWidth: number
+  rows: StatusRow[]
+}
+
+/** One category of the token bar, with its share of the context. */
+export type BarSegment = {
+  label: string
+  tokens: number
+  /** Magic Context's fixed category colour; Orca's tones cannot carry it, so it is informational. */
+  color: string
+  /** The same share the breakdown row prints, e.g. `18.1%`. */
+  percent: string
+}
+
+export type BreakdownRow = {
+  label: string
+  value: string
+  color: string
+}
+
+export type Warning = {
+  text: string
+  tone: 'warning' | 'error'
+}
+
+/** Magic Context's own status view: title, headline, token bar, sections, warnings. */
+export type View = {
+  title: string
+  /** The Magic Context build the data came from, e.g. `v0.49.131`; empty when unknown. */
+  version: string
+  headline: {
+    left: { text: string; tone: StatusTone }
+    right: { text: string; tone: StatusTone }
+  }
+  /** `160.1k / 750k usable · window 1m · 250k output reserve`, or null without window geometry. */
+  windowLine: string | null
+  bar: BarSegment[]
+  breakdown: BreakdownRow[]
+  hygiene: { label: string; value: string; tone: StatusTone } | null
+  sections: Section[]
+  warnings: Warning[]
 }
 
 export type Snapshot = {
@@ -44,7 +90,8 @@ export type Snapshot = {
     historianLastError: string | null
     lastTransformError: string | null
   } | null
-  sections: Section[]
+  /** The status view the panel draws; null when there is no session to describe. */
+  view: View | null
 }
 
 export type SnapshotRequest = Record<string, never>

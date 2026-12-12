@@ -14,6 +14,7 @@ import { focusedAgent } from '../src/host.mjs'
 import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
 import { buildSnapshot } from '../src/mc/snapshot.mjs'
+import { readMcVersion } from '../src/mc/source.mjs'
 
 /** The status bar item this worker updates; it matches `contributes.statusBarItems[0].id`. */
 const STATUS_BAR_ID = 'context'
@@ -128,7 +129,9 @@ export default async function activate(orca) {
     const dbPath = resolveDbPath(settings.dbPath)
     const agent = await focusedAgent(orca)
     const status = readStatus(dbPath, { sessionId: agent?.sessionId })
-    snapshot = buildSnapshot(status)
+    snapshot = buildSnapshot(status, Date.now(), {
+      version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+    })
 
     const line = snapshot.ok ? null : snapshot.error
     if (line !== lastErrorLine) {
@@ -155,7 +158,7 @@ export default async function activate(orca) {
       log(
         `mc: read ${why} — session=${snapshot.session?.shortId ?? 'none'}` +
           ` source=${snapshot.session?.source ?? '-'} agent=${agent?.sessionId?.slice(0, 8) ?? '-'}` +
-          ` errors=${snapshot.errors.length} sections=${snapshot.sections.length}` +
+          ` errors=${snapshot.errors.length} sections=${snapshot.view?.sections.length ?? 0}` +
           ` bytes=${jsonBytes(snapshot)}`
       )
     }

@@ -57,11 +57,11 @@ test('activation publishes the status line and answers a panel', async (t) => {
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.ok, true)
     assert.equal(snapshot.session.shortId, '01a25f8c')
-    // The panel is fed the same sections its own tests pin.
-    const section = snapshot.sections.find((entry) => entry.title === 'Compartments')
-    assert.equal(section.rows.find((row) => row.label === 'Count').value, '2')
-    const memories = snapshot.sections.find((entry) => entry.title === 'Memories')
-    assert.equal(memories.rows.find((row) => row.label === 'Active (project)').value, '2')
+    // The panel is fed the same view its own tests pin.
+    assert.equal(snapshot.view.title, '⚡ Magic Context Status')
+    const memory = snapshot.view.sections.find((entry) => entry.title === 'Memory')
+    assert.equal(memory.rows.find((row) => row.label === 'Active').value, '2')
+    assert.equal(snapshot.view.sections.length, 7)
     assert.deepEqual(snapshot.errors, [])
   } finally {
     await deactivate()
@@ -223,7 +223,7 @@ test('the worker says what it decided, where the plugin host is, and who it read
     assert.match(logs, /capabilities=\["settings:own","agent:read"\]/)
     assert.match(logs, /settings \{"statusBar":true,"pollSeconds":2,"dbPath":/)
     assert.match(logs, /context\.db readable \(/)
-    assert.match(logs, /read startup — session=01a25f8c source=recent agent=- errors=0 sections=11/)
+    assert.match(logs, /read startup — session=01a25f8c source=recent agent=- errors=0 sections=7/)
     assert.match(logs, /status bar item shown — "mc: 90\.1K/)
   } finally {
     await deactivate()
