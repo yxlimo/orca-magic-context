@@ -11,6 +11,7 @@
 // because a panel that fails to load shows one sentence and nothing else.
 
 import { focusedAgent } from '../src/host.mjs'
+import { sessionIdsFor } from '../src/host-session.mjs'
 import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
 import { buildSnapshot } from '../src/mc/snapshot.mjs'
@@ -161,17 +162,29 @@ export default async function activate(orca) {
     const listed = hint.sessionId === null ? await focusedAgent(orca, hint) : null
     const agent = hint.sessionId === null ? listed?.agent ?? null : { sessionId: hint.sessionId }
     const found = listed?.diagnostics ?? null
+    // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
+    // file's path), so the lookup gets every form of the one id the host named.
+    const ids = sessionIdsFor(agent?.sessionId)
+    const rawId = typeof agent?.sessionId === 'string' ? agent.sessionId.trim() : ''
+    // The log has to show both forms: an id that is really a path is exactly the case where "no row
+    // for this session" is a lie, and eight characters of a path tell nobody anything.
+    const agentLabel =
+      ids.length === 0
+        ? 'none'
+        : ids[0] === rawId
+          ? ids[0].slice(0, 8)
+          : `${ids[0].slice(0, 8)} raw=…${rawId.slice(-40)}`
     const agentLineNow =
       `${hint.workspaceId === '-' ? '-' : (hint.workspaceId ?? '-')}` +
       ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
-      ` => ${agent?.sessionId?.slice(0, 8) ?? 'none'}` +
+      ` => ${agentLabel}` +
       (found === null ? ' (event)' : ` agents=${found.rows}/${found.withSession}/${found.matched}`) +
       (found?.error === undefined ? '' : ` ${found.error}`)
     if (agentLineNow !== agentLine) {
       agentLine = agentLineNow
       log(`mc: workspace ${agentLineNow}`)
     }
-    const status = readStatus(dbPath, { sessionId: agent?.sessionId })
+    const status = readStatus(dbPath, { sessionId: ids[0] ?? null, aliases: ids.slice(1) })
     snapshot = buildSnapshot(status, Date.now(), {
       version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
     })
@@ -200,7 +213,7 @@ export default async function activate(orca) {
     if (snapshot.ok) {
       log(
         `mc: read ${why} — session=${snapshot.session?.shortId ?? 'none'}` +
-          ` notice=${snapshot.notice?.code ?? '-'} agent=${agent?.sessionId?.slice(0, 8) ?? '-'}` +
+          ` notice=${snapshot.notice?.code ?? '-'} agent=${agentLabel}` +
           ` errors=${snapshot.errors.length} sections=${snapshot.view?.sections.length ?? 0}` +
           ` bytes=${jsonBytes(snapshot)}`
       )

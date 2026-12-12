@@ -130,6 +130,24 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
    不校验就会把别的项目的 agent 当成自己的。同一次答复里有多个（多开 pane）时，正在干活的
    （working / blocked / waiting）优先，同档取 `stateStartedAt` 最新。
 
+拿到 id 之后还有一步，否则上面两条都白做：**宿主说的 `sessionId` 不是这张表的键**。Orca 文档里
+`agent.status.changed.sessionId` 是「`agent.resume` 取的 id」，而 pi 的这条 id 是会话转录文件的**完整路径**：
+
+```
+C:\Users\shay\.pi\agent\sessions\--C--Users-shay--\2026-12-12T13-00-32-205Z_01a26a57-….jsonl
+```
+
+`session_meta.session_id` 存的是文件名里那一段 id（`01a26a57-…`）。逐字比较永远不等，于是面板对**正在写的
+会话**报「还没写过这一行」——比空面板更误导。`src/host-session.mjs` 负责这一步，只做减法、不发明 id：
+
+1. 取最后一段路径（`\` 与 `/` 都算），去掉 `.jsonl` / `.json` / `.ndjson`（可带 `.gz`）；
+2. 名字里有 uuid 就用那个 uuid；否则去掉 `<ISO 时间戳>_` 前缀后剩下的部分；
+3. 再退到文件名本身、以及宿主报的原始值。
+
+候选按顺序查 `session_meta`（`collate nocase`，所以大小写不至于让查询落空），第一个命中的行胜出；全都不
+命中仍然是「没有这一行」。**不要**用「按最后一个 `_` 切」的写法代替第 2 步：真实 id 自己可能带 `_`
+（`ses_01xYz` 会被切成 `01xYz`），那是造出来的 id，永远查不到。
+
 两者都没有 → **没有会话**，面板显示原因，而不是别人的数字。两个原因含义相反，都要能区分：
 
 | notice | 含义 | 下一句 |
@@ -219,6 +237,7 @@ orca plugin shot <key>          # 截图
 | 15 | 事件给的 `sessionId` 直接生效，不再问 `agents.list`；`agents.list` 的答案必须属于本面板的 pane | ✅ `src/host.test.mjs`（9 例）+ `src/worker.test.mjs` 两例；去掉 sessionId 短路、去掉 terminalId 过滤各变红 2–3 例 |
 | 16 | 会话只来自宿主指认；没有指认就没有会话，且面板说明是哪种原因 | ✅ `src/mc/read.test.mjs` 两例（按 id 取、无 id 与未写入各自的 `reason`）、`src/worker.test.mjs`「with no agent named, the panel shows no session instead of borrowing one」；把 `readSessionRow` 的任何兜底查询加回去，这两处立刻变红 |
 | 17 | 面板渲染「没有会话」而不是别人的数字 | ✅ `src/panel/render.test.mjs`（空状态 + notice 文案）与 `src/worker.test.mjs`（`snapshot.session === null`、状态栏 `mc: -- (--) · no session`） |
+| 18 | 宿主报的转录路径能解析成 `session_meta` 的 id，且只解析这一个 | ✅ `src/host-session.test.mjs`（6 例，用真机抄的 Windows / POSIX 路径）、`src/mc/read.test.mjs`（按候选顺序、大小写、全不命中仍是「没这一行」）、`src/worker.test.mjs`（路径形态的 `sessionId` 端到端出会话）；去掉候选归一化、去掉 `collate nocase` 各自变红 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -298,6 +317,11 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
 - **永远不要在没有宿主指认时挑一个会话显示**。任何「取最新一行」的规则（按时间、按 harness、按项目）都是
   在赌「机器上最后被写的会话 = 你眼前的会话」，而这两件事在切换项目、别的 agent 刚回过话、多个 harness 混写
   时立刻分叉。面板对此的正确答案是「没有会话」加原因，不是另一个会话的数字。
+- **`agent.status.changed.sessionId` 不能直接当数据库键**。pi 报的是转录文件路径，`session_meta` 存的是文件名
+  里的 id。只在自己的测试里喂数据库形态的 id，测出来全绿而现场永远空——这是真实踩过的坑，所以
+  `src/host-session.test.mjs` 用的是从真机抄下来的 Windows / POSIX 路径原文。
+- **日志里别只打 `slice(0, 8)`**。路径形态的 id 前 8 位是 `C:\Users`，十条日志长得一模一样，看一天也看不出
+  问题。现在归一化后的 id 与原始值的尾巴一起打：`=> 01a26a57 raw=…3-205Z_01a26a57-….jsonl`。
 - `events.subscribe` 只有 panel / editor 能调（worker 没有），worker 要事件得写 `contributes.events`。
   本插件不用后者：面板订阅事件、再 `plugin.request('mc.refresh')` 让 worker 重读，路径更短。
 - 新增能力（这次加了 `workspace:read`）要重新批准插件：已安装的插件仍是旧 manifest 的授权集，

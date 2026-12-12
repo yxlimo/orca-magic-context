@@ -429,6 +429,14 @@ test('the agent listing is refused when it belongs to other panes, and the event
       panelContext
     )
     assert.equal(own.session.shortId, SESSION.slice(0, 8))
+
+    // On a real machine the harness reports a transcript path, not the id this table keys on. The
+    // worker has to resolve it, or the panel says "no row yet" about the session it is writing.
+    const transcript = `C:\\Users\\shay\\.pi\\agent\\sessions\\--C--Users-shay--\\2026-12-12T13-00-32-205Z_${SESSION}.jsonl`
+    const fromPath = await orca.handlers.get('mc.refresh')({ sessionId: transcript }, panelContext)
+    assert.equal(fromPath.session?.shortId, SESSION.slice(0, 8))
+    assert.equal(fromPath.notice, undefined, 'a resolved session has no empty-state notice')
+    assert.match(orca.logs.join('\n'), /raw=…/, 'the log has to show the id as the host reported it')
   } finally {
     await deactivate()
     cleanup()

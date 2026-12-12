@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
+import { sessionIdsFor } from '../host-session.mjs'
 import { DB_RELATIVE_PATH, readStatus, resolveDbPath } from './read.mjs'
 import { ALL_TABLES, PROJECT, SESSION, fixtureDb, tempDir } from './test-fixture.mjs'
 
@@ -191,6 +192,39 @@ test('with no session named there is no session, and the reason says which case 
     assert.equal(unnamed.session, null)
     assert.equal(unnamed.reason.code, 'not-written-yet')
     assert.match(unnamed.reason.message, /never-wr/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('every form of the one id the host reported is looked up, and only those', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    // pi reports a transcript path; this table keys on the id inside the name. The read layer is
+    // handed the candidates the host layer derived, and the first one that exists wins.
+    const [id] = sessionIdsFor(
+      `C:\\Users\\shay\\.pi\\agent\\sessions\\--C--Users-shay--\\2026-12-12T13-00-32-205Z_${SESSION}.jsonl`
+    )
+    const fromPath = readStatus(dbPath, { sessionId: id, aliases: [] })
+    assert.equal(fromPath.session?.sessionId, SESSION)
+    assert.equal(fromPath.ok, true)
+
+    // The same, with the path itself as the first candidate: the alias still resolves it.
+    const viaAlias = readStatus(dbPath, {
+      sessionId: `C:\\Users\\shay\\.pi\\agent\\sessions\\x\\2026-12-12T13-00-32-205Z_${SESSION}.jsonl`,
+      aliases: [id]
+    })
+    assert.equal(viaAlias.session?.sessionId, SESSION)
+
+    // A candidate list that matches nothing is still "no row", not "some row".
+    const bogus = readStatus(dbPath, { sessionId: 'no-such-session', aliases: ['also-not-a-session'] })
+    assert.equal(bogus.session, null)
+    assert.equal(bogus.reason.code, 'not-written-yet')
+
+    // Case is not held against a lookup: a host that upper-cases an id still finds its row.
+    const shouted = readStatus(dbPath, { sessionId: SESSION.toUpperCase(), aliases: [] })
+    assert.equal(shouted.session?.sessionId, SESSION)
   } finally {
     cleanup()
   }

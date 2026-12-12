@@ -94,7 +94,7 @@ const SESSION_COLUMNS = [
  * `is_subagent = 0` would skip historian child sessions, but that filter belongs to any listing, not
  * to a lookup by id: the id the host names is the whole answer.
  */
-function readSessionRow(db, sessionId, errors) {
+function readSessionRow(db, candidates, errors) {
   // A column Magic Context added after this database was created must not fail the whole read: an
   // older schema is the normal case, and one missing column used to take the entire panel down.
   const present = new Set(db.prepare('pragma table_info(session_meta)').all().map((column) => column.name))
@@ -107,10 +107,21 @@ function readSessionRow(db, sessionId, errors) {
       message: `this database has no ${missing.join(', ')} (older Magic Context schema)`
     })
   }
-  if (typeof sessionId !== 'string' || sessionId.length === 0) {
-    return null
+  // Every candidate is a form of the one id the host reported (a transcript path, for pi). They are
+  // tried in order and the first row wins; an id that matches nothing still matches nothing.
+  const lookup = db.prepare(
+    `select ${columns.join(', ')} from session_meta where session_id = ? collate nocase`
+  )
+  for (const candidate of Array.isArray(candidates) ? candidates : [candidates]) {
+    if (typeof candidate !== 'string' || candidate.length === 0) {
+      continue
+    }
+    const row = lookup.get(candidate)
+    if (row !== undefined && row !== null) {
+      return row
+    }
   }
-  return db.prepare(`select ${columns.join(', ')} from session_meta where session_id = ?`).get(sessionId) ?? null
+  return null
 }
 
 /**
@@ -378,15 +389,20 @@ function readCounts(db, sessionId, projectPath, errors) {
 /**
  * One read of the database as plain data: no formatting, no settings. A missing or unreadable
  * database returns `{ ok: false }` rather than throwing, because the panel shows the failure.
- * `options.sessionId` is the agent Orca has focused, if any; see `readSessionRow`.
+ * `options.sessionId` is the session the host identified, and `options.aliases` the other forms of
+ * that same id (pi reports a transcript path where this table stores the id inside the name); see
+ * `readSessionRow`.
  */
 export function readStatus(path, options = {}) {
   let db = null
   const errors = []
   try {
     db = openReadOnly(path)
-    const named = typeof options.sessionId === 'string' ? options.sessionId : ''
-    const session = readSessionRow(db, options.sessionId, errors)
+    // Every form of the one id the host named, most specific first; the first row found wins.
+    const candidates = [options.sessionId, ...(Array.isArray(options.aliases) ? options.aliases : [])]
+      .filter((id) => typeof id === 'string' && id.length > 0)
+    const named = candidates[0] ?? ''
+    const session = readSessionRow(db, candidates, errors)
     if (!session) {
       // Two different "no session", and the panel has to say which: nothing identified the agent in
       // front of you, or the agent is identified but Magic Context has not written it yet. Neither is
@@ -401,7 +417,10 @@ export function readStatus(path, options = {}) {
             }
           : {
               code: 'not-written-yet',
-              message: `Magic Context has no row for session ${named.slice(0, 8)} yet. It writes one when the agent answers.`
+              message:
+                `Magic Context has no row for session ${named.slice(0, 8)} yet. It writes one when ` +
+                'the agent answers the first turn. This is the id as Orca reports it, reduced to the ' +
+                'name inside a transcript path; check it against the ids in `mc: db footprint`.'
             }
       return {
         ok: true,
