@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
 import activate, { deactivate } from '../worker/main.mjs'
-import { fixtureDb, tempDir } from './mc/test-fixture.mjs'
+import { fixtureDb, SESSION, tempDir } from './mc/test-fixture.mjs'
 
 /** The smallest host the worker uses: settings, one status bar item, and panel handlers. */
 function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}) {
@@ -19,15 +19,23 @@ function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}
   const pushed = []
   const handlers = new Map()
   const logs = []
+  /** Every `agents.list` call, so a test can see which workspace was asked about. */
+  const agentCalls = []
   return {
     statusBar: statusBarEnabled ? statusBarCalls : undefined,
     statusBarCalls,
     pushed,
     handlers,
     logs,
+    agentCalls,
     grantedCapabilities: ['settings:own', 'agent:read'],
     settings: { get: async () => ({ dbPath: '', pollSeconds: 2, statusBar: true, ...settings }) },
-    agents: { list: async () => ({ agents: agents ?? [] }) },
+    agents: {
+      list: async (params) => {
+        agentCalls.push(params)
+        return { agents: agents ?? [] }
+      }
+    },
     panels: {
       handle: (name, handler) => handlers.set(name, handler),
       post: (name, snapshot) => pushed.push({ name, snapshot })
@@ -36,7 +44,13 @@ function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}
   }
 }
 
-const panelContext = { panel: 'p1', signal: new AbortController().signal }
+// Orca names the caller as `{ id, surface, contributionId }`. A test that passed the string 'p1'
+// once hid a bug where the worker read this as a string, registered no panel at all, and therefore
+// never pushed an update — the panel showed its first read forever.
+const panelContext = {
+  panel: { id: 'p1', surface: 'panel', contributionId: 'magic-context' },
+  signal: new AbortController().signal
+}
 
 /** Lets queued promise jobs run: the timers are mocked, `setImmediate` is not. */
 const settle = () => new Promise((resolve) => setImmediate(resolve))
@@ -265,6 +279,72 @@ test('a field that cannot be read is logged once, not on every poll', async (t) 
     const lines = orca.logs.filter((line) => line.includes('read failed — tags:'))
     assert.equal(lines.length, 1, `expected one tags line, got ${lines.length}`)
     assert.match(lines[0], /no such table: tags/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a poll pushes to the panel that asked, so the panel is not frozen at its first read', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath, pollSeconds: 2 } })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    const pushedBefore = orca.pushed.length
+
+    t.mock.timers.tick(2000)
+    await settle()
+
+    assert.ok(
+      orca.pushed.length > pushedBefore,
+      'a registered panel must hear each poll: without this it keeps showing its mount-time read'
+    )
+    assert.equal(orca.pushed.at(-1).name, 'mc.snapshot')
+    assert.match(orca.logs.join('\n'), /panel p1 attached \(1 open\)/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('the panel`s workspace decides which project`s session is read', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  // The host names the fixture's own session as the one running in this workspace.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: [
+      {
+        terminalId: 't1',
+        title: 'pi',
+        agent: 'pi',
+        state: 'working',
+        stateStartedAt: 10,
+        sessionId: SESSION
+      }
+    ]
+  })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    // The first read has no workspace to name yet.
+    assert.deepEqual(orca.agentCalls.at(-1), {})
+
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'ws-project-b' },
+      panelContext
+    )
+    assert.deepEqual(orca.agentCalls.at(-1), { workspaceId: 'ws-project-b' })
+    assert.equal(snapshot.session.source, 'agent')
+    assert.equal(snapshot.session.shortId, '01a25f8c')
+    // The hint is remembered, so the poll keeps following the same project.
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.deepEqual(orca.agentCalls.at(-1), { workspaceId: 'ws-project-b' })
   } finally {
     await deactivate()
     cleanup()

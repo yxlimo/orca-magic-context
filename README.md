@@ -122,9 +122,17 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
 | `pollSeconds` | `5` | 刷新间隔。 |
 | `dbPath` | 空 | 留空用 `~/.local/share/cortexkit/magic-context/context.db`。 |
 
-权限：`settings:own` 和 `agent:read`。`agent:read` 只用来问 orca「当前聚焦的 agent 是哪个会话」，用来把面板
-对准你正在看的那个 agent；不给也能用，只是会退回到「最近的一个会话」，面板上会标 `newest session` 而不是
-`focused agent`。
+权限：`settings:own`、`agent:read`、`workspace:read`。
+
+- `workspace:read` 只用来知道**这个面板挂在哪个工作区**，加上「切换到别的项目」事件。切项目时面板会跟着换
+  成那个项目的会话。
+- `agent:read` 只用来问 orca「这个工作区里哪个 agent 在跑、它对应哪个会话」。两者都拿不到时仍能用，只是退回
+  到「最近的一个会话」，面板底部会标 `newest session` 而不是 `focused agent`。
+
+面板不是静态的：agent 每走一步（`agent.status.changed`）都会重读一次库，400 ms 内合并；切项目、开新终端这类
+工作区变化也会立刻重读。默认再叠一层 5 秒轮询兜底。
+
+升级到带 `workspace:read` 的版本后，orca 会再要一次批准：新增能力属于新的授权集。
 
 ## 支持的版本
 
@@ -135,6 +143,8 @@ manifest 声明 `engines.orca: ">=1.4.248"`。这个下限来自 orca 文档的�
 | `execution: "trusted-worker"` | 1.4.245 |
 | 面板 `ui: "components"`（含 `.tsx` entry 由 orca 转译） | 1.4.246 |
 | `contributes.statusBarItems` + `statusBar.update` | 1.4.248 |
+| `workspace.changed` / `workspace.readContext` | 1.0 |
+| `agents.list({ workspaceId })`（按面板所在工作区选会话） | host API 1.10；更早的宿主退回「聚焦工作区」 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
 上验证过**，1.4.248–1.4.294 没有跑过。
