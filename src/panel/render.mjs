@@ -6,8 +6,8 @@
 
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 /** The `orca` module as the panel sees it: a store, a request/on channel, and the components. */
 const SHIM = `
@@ -195,24 +195,35 @@ export async function mountPanel({ initial = {}, requestHandler = null, setup = 
   const dir = mkdtempSync(join(tmpdir(), 'orca-panel-'))
   const shimPath = join(dir, 'orca-shim.mjs')
   writeFileSync(shimPath, SHIM)
-  const source = await (await import('node:fs/promises')).readFile(
-    new URL('./panel.tsx', import.meta.url),
-    'utf8'
-  )
-  const compiled = await esbuild.transform(source, {
-    loader: 'tsx',
+  // Bundled, not merely transpiled: the panel imports its own modules (`../event-scope.mjs`), and a
+  // transpiled copy in a temp directory would resolve those against the temp directory. `orca` stays
+  // external so it can be pointed at the stand-in.
+  const built = await esbuild.build({
+    stdin: {
+      contents: await (await import('node:fs/promises')).readFile(
+        new URL('./panel.tsx', import.meta.url),
+        'utf8'
+      ),
+      resolveDir: dirname(fileURLToPath(new URL('./panel.tsx', import.meta.url))),
+      sourcefile: 'panel.tsx',
+      loader: 'tsx'
+    },
+    bundle: true,
+    external: ['orca'],
     format: 'esm',
     jsxFactory: 'h',
     jsxFragment: 'Fragment',
-    target: 'node22'
+    target: 'node22',
+    write: false
   })
+  const compiled = built.outputFiles[0]
   // The compiled JSX calls `h`/`Fragment`, which the panel itself does not import: Orca's bundler
   // injects them the same way.
   const shimUrl = JSON.stringify(pathToFileURL(shimPath).href)
   const code =
     `import { h as __h, Fragment as __Fragment } from ${shimUrl}\n` +
     `const h = __h, Fragment = __Fragment\n` +
-    compiled.code.replace(/from ['"]orca['"]/g, `from ${shimUrl}`)
+    compiled.text.replace(/from ['"]orca['"]/g, `from ${shimUrl}`)
   const panelPath = join(dir, 'panel.mjs')
   writeFileSync(panelPath, code)
   const shim = await import(pathToFileURL(shimPath).href)

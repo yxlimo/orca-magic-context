@@ -23,6 +23,7 @@ import {
   ui,
   type PanelContext
 } from 'orca'
+import { agentEventScope } from '../event-scope.mjs'
 import type { BreakdownRow, Section, Snapshot, StatusRow, Tone, View } from '../protocol'
 
 /** The last snapshot the worker sent, or null before the first answer. */
@@ -41,7 +42,8 @@ const requestError = atom<string | null>('requestError')
  */
 type PanelHint = {
   workspaceId?: string
-  sessionId?: string
+  /** `null` tells the worker to forget the session it had: the event named none it could vouch for. */
+  sessionId?: string | null
   terminalIds?: string[]
 }
 
@@ -116,11 +118,16 @@ export function setup(ctx: PanelContext): void {
           .map((terminal) => terminal?.id)
           .filter((id): id is string => typeof id === 'string' && id !== '')
         const workspaceId = typeof context?.workspaceId === 'string' ? context.workspaceId : undefined
+        // A session seen in the old workspace is not this one's: it must not survive the move, or the
+        // panel would show the previous project's numbers under the new project's name.
+        const workspaceMoved = workspaceId !== hint.workspaceId
         const moved =
-          workspaceId !== hint.workspaceId ||
+          workspaceMoved ||
           terminalIds.length !== (hint.terminalIds?.length ?? 0) ||
           terminalIds.some((id) => !(hint.terminalIds ?? []).includes(id))
-        hint = { ...hint, workspaceId, terminalIds }
+        hint = workspaceMoved
+          ? { workspaceId, terminalIds }
+          : { ...hint, workspaceId, terminalIds }
         if (moved) {
           void load('mc.refresh', hint)
         }
@@ -132,22 +139,31 @@ export function setup(ctx: PanelContext): void {
 
   // A turn starting, a tool finishing, an agent going idle: every one of them moves the numbers, and
   // the event names the agent's own session — the one fact that says which row of Magic Context's
-  // database this panel is about. Events arrive for every workspace's agents, so one from a pane that
-  // is not in this workspace is ignored rather than borrowed.
+  // database this panel is about. Events arrive for every workspace's agents, so an event about
+  // another workspace must be ignored rather than borrowed: otherwise the panel shows whoever spoke
+  // last, which is the same mistake as picking the newest row in the database.
   //
   // A host that refuses the subscription (an older one, or a capability it did not grant) must not
   // cost the panel its rendering: the 5 s poll still keeps it current.
   try {
     ctx.subscriptions.push(
-      on('agent.status.changed', ({ terminalId, sessionId }) => {
-        const mine = (hint.terminalIds ?? []).length === 0 || (hint.terminalIds ?? []).includes(terminalId)
-        if (!mine) {
+      on('agent.status.changed', (event) => {
+        const scope = agentEventScope(event, hint)
+        if (scope === 'other') {
           return
         }
-        if (typeof sessionId === 'string' && sessionId !== '') {
-          hint = { ...hint, sessionId }
-        }
-        refreshOnEvent(hint)
+        // 'unknown' means Orca did not say which workspace this came from. The session id is then no
+        // evidence about this panel, so it is not passed on: the worker answers from `agents.list`
+        // for this workspace instead. The exception is a panel that knows nothing about itself yet
+        // (no `workspace.changed` on this host): there is nothing to check against, and refusing the
+        // only signal available would leave the panel permanently empty.
+        const knowsItself = typeof hint.workspaceId === 'string' || (hint.terminalIds ?? []).length > 0
+        const named = typeof event?.sessionId === 'string' && event.sessionId !== '' ? event.sessionId : null
+        // Only a session this panel can vouch for is passed down; otherwise the refresh says "no
+        // session" and the worker answers from `agents.list` for this workspace.
+        const sessionId = named !== null && (scope === 'mine' || !knowsItself) ? named : null
+        hint = { ...hint, sessionId: sessionId ?? undefined }
+        refreshOnEvent({ ...hint, ...(sessionId === null ? { sessionId: null } : {}) })
       })
     )
   } catch {

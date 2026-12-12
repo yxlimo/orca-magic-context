@@ -17,8 +17,9 @@ src/mc/              ── 数据层：照抄 Magic Context 的读库代码，�
   test-fixture.mjs   造一个同形状的临时库
 src/panel/           ── 渲染层：orca 侧 ──
   panel.tsx          面板 UI（orca components），只画 view，不认识 SQLite
-  render.mjs         真渲染器：esbuild 转译 panel.tsx，用 orca 模块替身执行，输出文本
+  render.mjs         真渲染器：esbuild 打包 panel.tsx（连它 import 的模块），用 orca 模块替身执行，输出文本
 src/host.mjs         问 orca「聚焦的 agent 是哪个」（agents.list → sessionId，harness 无关）
+src/event-scope.mjs  判一个 agent 事件是不是本工作区的（workspaceListId 比对，三值）
 src/protocol.ts      面板 ↔ worker 的消息类型（含 MC 视图的 View 形状）
 scripts/render-panel.mjs  拿真实库把面板画一遍（验收用）
 ```
@@ -107,10 +108,11 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
   被**故意剥掉**了（真实 id 里嵌着工作区路径，只有 `identity:` / `folder:` 这两种不含路径的形态会保留）。
   留下的 `context.terminals`（`[{ id, title }]`）才是能用的那半：它点名了这个工作区的 pane。
 - `agent.status.changed` 才带 **`sessionId`**（agent 自己的会话 id，Orca 没跟踪到就没有），而且这个事件
-  **不会被剥**——`workspaceId`、`terminalId` 都在。
+  **不会被剥**——`workspaceId`、`workspaceListId`、`terminalId` 都在。
 
-于是面板把 `terminalIds` 和事件给的 `sessionId` 一起发下去；worker 用 `sessionId` 精确查，用 `terminalIds`
-判「这个 `agents.list` 答案是不是我这个工作区的」。
+于是面板先判断这个事件是不是本工作区的（`src/event-scope.mjs`，见下节），再把 `workspaceId` /
+`terminalIds` / 事件给的 `sessionId` 一起发下去；worker 用 `sessionId` 精确查，用 `terminalIds` 判
+「这个 `agents.list` 答案是不是我这个工作区的」。
 
 ## 会话选择
 
@@ -163,6 +165,40 @@ C:\Users\shay\.pi\agent\sessions\--C--Users-shay--\2026-12-12T13-00-32-205Z_01a2
 - `agents=3/3/0` → 有会话，但没有一个属于这个面板的 pane（`terminalIds` 没送到，或面板在别的工作区）；
 - `(event)` 而不是 `agents=a/b/c` → 这次用的是事件里的 `sessionId`，没问 `agents.list`。
 
+### 事件属于哪个工作区（`src/event-scope.mjs`）
+
+`agent.status.changed` 会发给**所有**订阅了的面板，不管你那个面板在哪个工作区。所以「事件带 `sessionId` 就
+用」等于换了个入口重犯「谁最后说话就显示谁」的错：现场见过 A 工作区的面板显示 B 工作区会话的数字。
+
+判据在 `agentEventScope(event, hint)`，返回三值，不是二值：
+
+先把两个 id 分清楚，它们**不可互换**：
+
+| 字段 | 是什么 | 能不能和面板的 `workspaceId` 比 |
+| --- | --- | --- |
+| `context.workspaceId`（`workspace.changed`） | `pluginListedWorkspaceId` 的结果，`identity:…` 或 `folder:…` | —— |
+| `event.workspaceListId` | 同一个函数算出来的，`workspace.list` 给的那个 id | **能**，逐字相等即可 |
+| `event.workspaceId` | **原始** id，git 工作区里含路径 | 只有 folder 工作区碰巧也是 `folder:…`；git 工作区永远不等 |
+
+所以拿 `event.workspaceId` 去比是本 PR 差点写下的第二个错：在 coordinator 那台机器的 folder 工作区上它
+「看起来能用」，一到 git 工作区就把该收的事件全丢了。
+
+1. 两边都有 `workspaceListId` / `context.workspaceId` → 相等即 `mine`，不等即 `other`；
+2. 只有原始 id：等于面板 id → `mine`；面板 id 是 `identity:…`（含路径的原始 id 不可能等于它）→ `unknown`，
+   其余 → `other`；
+3. 回落到 pane：`terminalIds` 非空且事件带 `terminalId` → 命中 `mine`，否则 `other`；
+4. 什么都不知道 → `unknown`。
+
+`unknown` **不是** `mine`：面板不把那个 `sessionId` 交给 worker（请求里显式带 `sessionId: null`），worker 于是
+按这个工作区去问 `agents.list`——宁可等一个正确的答案，也不要一个不知道是谁的答案。唯一的例外是面板连自己
+在哪个工作区都不知道（宿主根本没发 `workspace.changed`）：那时没有可比的东西，拒绝唯一可用的信号只会让面板
+永远空白，所以按 `mine` 处理。
+
+另外两条不变量，两边各钉一次（面板 `events.test.mjs`、worker `worker.test.mjs`）：
+
+- 工作区搬走时**丢掉旧的 `sessionId`**，否则新项目下会显示旧项目的数字；
+- `sessionId: null` 与「请求里没有 `sessionId`」是**两个意思**：前者是「忘掉手上这个」，后者是「这次没消息」。
+
 `mc: db footprint` 那行是**诊断**，不参与选择：它带每行的**年龄**（`now` / `12m` / `3h`）。如果你眼前的
 会话在 `newest` 里根本没有，或最新一行是几小时前，那说明当前对话没写进这个库（`dbPath` 指错、或 MC 没在
 这个宿主上装）——这时面板显示 `not-written-yet` 是对的，不是 bug。
@@ -202,8 +238,8 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-pnpm install                    # 只为下面两件：esbuild（转译 panel.tsx）与测试
-pnpm test                       # node:test，53 例
+pnpm install                    # 只为下面两件：esbuild（打包 panel.tsx）与测试
+pnpm test                       # node:test，97 例
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
 orca plugin inspect .           # 会拿到哪些权限、内容 hash（本目录装过 node_modules 时会报 symlink 不允许：见下）
@@ -211,7 +247,7 @@ orca plugin dev watch .         # 本机调试：加载 + 流式日志 + 面板
 orca plugin shot <key>          # 截图
 ```
 
-`node scripts/render-panel.mjs` 是改面板后的必看项：它用 esbuild 转译 `src/panel/panel.tsx`，用一个
+`node scripts/render-panel.mjs` 是改面板后的必看项：它用 esbuild 打包 `src/panel/panel.tsx`，用一个
 `orca` 模块替身（`atom`/`read`/`set`/`plugin`/`ui` + 面板用到的组件）执行真正的面板代码，把组件树按终端
 排版打成文本。数据来自真实的 `context.db`（或 `--fixture`）。`src/panel/render.test.mjs` 跑同一套管道，
 所以面板坏了测试会红，而不是等窗口里看不见。
@@ -233,7 +269,7 @@ orca plugin shot <key>          # 截图
 | 11 | 变异验证（改坏的实现必须让用例变红） | ✅ 窗口 reserve、tag 计数替 0、dreamer 失败筛选、m[1] 增量 compartment 四处各变红一次 |
 | 12 | 面板跟着对话走：agent 事件触发重读、切项目换成那个项目的会话 | ✅ `src/panel/events.test.mjs`（6 例：订阅、切工作区、同工作区不重读、agent 事件、400 ms 合并、首读不带 workspaceId）+ `src/worker.test.mjs`（轮询推面板、workspaceId 传到 `agents.list` 并被后续轮询沿用） |
 | 13 | 面板不是「死的」：注册上的面板每个轮询都收到推送 | ✅ `src/worker.test.mjs`「a poll pushes to the panel that asked」；把 `subscribe` 退回按字符串判会立刻变红 |
-| 14 | 按 Orca 真实载荷解析事件：`workspace.changed` 是 `{ context }`（剥掉 id，留 terminals），agent 事件带 `sessionId` | ✅ `src/panel/events.test.mjs`（8 例，真实载荷形状）；把 `{ context }` 退回平铺解构 4 例立刻变红 |
+| 14 | 按 Orca 真实载荷解析事件：`workspace.changed` 是 `{ context }`（剥掉 id，留 terminals），agent 事件带 `sessionId` | ✅ `src/panel/events.test.mjs`（11 例，真实载荷形状）；把 `{ context }` 退回平铺解构 4 例立刻变红 |
 | 15 | 事件给的 `sessionId` 直接生效，不再问 `agents.list`；`agents.list` 的答案必须属于本面板的 pane | ✅ `src/host.test.mjs`（9 例）+ `src/worker.test.mjs` 两例；去掉 sessionId 短路、去掉 terminalId 过滤各变红 2–3 例 |
 | 16 | 会话只来自宿主指认；没有指认就没有会话，且面板说明是哪种原因 | ✅ `src/mc/read.test.mjs` 两例（按 id 取、无 id 与未写入各自的 `reason`）、`src/worker.test.mjs`「with no agent named, the panel shows no session instead of borrowing one」；把 `readSessionRow` 的任何兜底查询加回去，这两处立刻变红 |
 | 17 | 面板渲染「没有会话」而不是别人的数字 | ✅ `src/panel/render.test.mjs`（空状态 + notice 文案）与 `src/worker.test.mjs`（`snapshot.session === null`、状态栏 `mc: -- (--) · no session`） |
@@ -241,6 +277,9 @@ orca plugin shot <key>          # 截图
 | 19 | 状态栏与 `agents.list` 都真的发出去了：走 `orca.host.call`，不通的成员根本不存在 | ✅ `src/worker.test.mjs`（fake 只有 `host.call`/`host.has`，16 例）与 `src/host.test.mjs`（`agents.list` 按方法名发出）；把 `orca.statusBar?.update` 或 `orca.agents` 加回 worker，分别红 6 / 6 例 |
 | 20 | worker 只碰 worker API 真有的成员 | ✅ `src/source.test.mjs` 静态扫描 `orca.<member>` 白名单；加回 `orca.statusBar` 立刻变红 |
 | 21 | 状态栏 patch 不超 orca 的 64 / 256 上限（超了整条被拒，状态栏冻住） | ✅ `src/worker.test.mjs`（超长路径的 tooltip 被裁到 256 且带 `…`）；去掉裁剪立刻变红 |
+| 22 | 别的 `workspaceListId` 的 agent 事件不会进这个面板 | ✅ `src/event-scope.test.mjs`（6 例，含真机抓的 folder / git / 无工作区三种 payload）与 `src/panel/events.test.mjs`「an event whose `workspaceListId` is another workspace is dropped」；去掉面板里的 `other` 早退立刻红 2 例 |
+| 23 | 判据用 `workspaceListId` 而不是含路径的 `workspaceId` | ✅ `src/event-scope.test.mjs`（git 工作区：原始 id 是路径，必须靠 list id 判定）与 `events.test.mjs`（`identity:` 面板 + 无 list id 时降级为 `unknown`）；把 `listed` 换成 `event.workspaceId` 立刻红 3 例 |
+| 24 | 工作区搬走 → 丢掉旧会话；`sessionId: null` → 忘掉手上会话 | ✅ `src/panel/events.test.mjs`「a workspace move forgets the session…」、`src/worker.test.mjs` 两例（面板侧与 worker 侧各一）；分别去掉面板的 `workspaceMoved` 重置、去掉 worker 的 `workspaceMoved`、把 `sessionCleared` 写成 `false`，各变红 1 例 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -315,8 +354,14 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
 - **`workspace.changed` 的载荷是 `{ context }`**，不是平铺的 `workspaceId`/`terminals`；按平铺解构会
   永远拿到 `undefined`，表现就是「切项目没反应」。`context.workspaceId` 只在 `identity:` / `folder:`
   形态下保留，别把它当通用字段。
-- **`agent.status.changed` 自带 `sessionId` 和 `terminalId`**，且不被路径剥离；但它会发给所有订阅了的面板，
-  必须用 `terminalId` 过滤，否则会把别的项目的 agent 当成自己的。
+- **`agent.status.changed` 自带 `sessionId` 和 `terminalId`**，且不被原始路径剥离；但它会发给所有订阅了的面板，
+  必须自己判断是不是本工作区的，否则会把别的项目的 agent 当成自己的。
+- **别用 `terminalId` 当唯一判据**。`terminalIds` 为空时（面板还没收到 `workspace.changed`、或宿主没给 pane
+  列表）`includes` 恒假而「空即全收」的写法恒真，两种都错。真正的判据是同源的 `workspaceListId`
+  与面板 `context.workspaceId`，pane 只是补充；见「事件属于哪个工作区」。
+- **`event.workspaceId` 不是 `context.workspaceId` 的同义词**。前者是含路径的原始 id，后者是
+  `pluginListedWorkspaceId` 的 `identity:`/`folder:` 形态；拿前者去比在 folder 工作区上碰巧成立，在 git
+  工作区上永远不等。可比的是 `event.workspaceListId`（host API 1.7 起）。
 - **永远不要在没有宿主指认时挑一个会话显示**。任何「取最新一行」的规则（按时间、按 harness、按项目）都是
   在赌「机器上最后被写的会话 = 你眼前的会话」，而这两件事在切换项目、别的 agent 刚回过话、多个 harness 混写
   时立刻分叉。面板对此的正确答案是「没有会话」加原因，不是另一个会话的数字。

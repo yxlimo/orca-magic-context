@@ -437,6 +437,64 @@ test('the session an agent event named is used as-is, without asking the host ag
   }
 })
 
+test('an event that names no session it can vouch for unpins the one in hand', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [] })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    // The panel knows its workspace first; only the session hint changes below, so this test cannot
+    // pass by way of "another workspace clears it".
+    await orca.handlers.get('mc.refresh')({ workspaceId: 'ws-a' }, panelContext)
+    const first = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'ws-a', sessionId: SESSION, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(first.session.shortId, SESSION.slice(0, 8))
+
+    // The panel could not tell whose event it saw (`sessionId: null`), so it must not keep showing
+    // the session it had: that would be the same "whoever spoke last" mistake.
+    const next = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'ws-a', terminalIds: ['t1'], sessionId: null },
+      panelContext
+    )
+    assert.equal(next.session, null)
+    assert.equal(next.notice.code, 'no-session-signal')
+    // And the poll does not quietly restore it.
+    t.mock.timers.tick(2000)
+    await settle()
+    assert.equal(orca.pushed.at(-1).snapshot.session, null)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('moving to another workspace forgets the session seen in the old one', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // The listing answers for the focused workspace: no agents, so nothing rescues the old session.
+  const orca = fakeOrca({ settings: { dbPath }, agents: [] })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    const here = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'ws-a', sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(here.session.shortId, SESSION.slice(0, 8))
+
+    const there = await orca.handlers.get('mc.refresh')({ workspaceId: 'ws-b' }, panelContext)
+    assert.equal(there.session, null, 'a session from ws-a cannot be shown as ws-b`s')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
 test('the agent listing is refused when it belongs to other panes, and the event decides', async (t) => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)

@@ -357,7 +357,11 @@ export default async function activate(orca) {
    */
   function noteHint(input) {
     const askedWorkspace = typeof input?.workspaceId === 'string' ? input.workspaceId : null
-    const askedSession = typeof input?.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : null
+    const sessionGiven = typeof input?.sessionId === 'string' && input.sessionId !== ''
+    // An explicit `null` is the panel saying "this event named no session I can vouch for", which is
+    // different from an absent key ("no news"): only the former unpins the session.
+    const sessionCleared =
+      typeof input === 'object' && input !== null && 'sessionId' in input && input.sessionId === null
     const askedTerminals = Array.isArray(input?.terminalIds)
       ? new Set(input.terminalIds.filter((id) => typeof id === 'string' && id !== ''))
       : null
@@ -367,14 +371,22 @@ export default async function activate(orca) {
         hint.terminalIds !== null &&
         (askedTerminals.size !== hint.terminalIds.size ||
           [...askedTerminals].some((id) => !hint.terminalIds.has(id))))
+    const workspaceMoved = askedWorkspace !== null && askedWorkspace !== hint.workspaceId
+    // A session named for the old workspace cannot be this one's. When the same request names both,
+    // the panel has already checked that they belong together, so the session stands.
+    const sessionId = sessionGiven
+      ? (typeof input.sessionId === 'string' ? input.sessionId : null)
+      : sessionCleared || workspaceMoved
+        ? null
+        : hint.sessionId
     const changed =
-      (askedWorkspace !== null && askedWorkspace !== hint.workspaceId) ||
-      (askedSession !== null && askedSession !== hint.sessionId) ||
+      workspaceMoved ||
+      (sessionGiven && input.sessionId !== hint.sessionId) ||
+      (sessionCleared && hint.sessionId !== null) ||
       terminalsChanged
     hint = {
       workspaceId: askedWorkspace ?? hint.workspaceId,
-      // A session the host stops naming (the pane closed, a new one started) must not stay pinned.
-      sessionId: askedSession ?? hint.sessionId,
+      sessionId,
       terminalIds: askedTerminals ?? hint.terminalIds
     }
     return changed
