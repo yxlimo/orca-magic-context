@@ -238,6 +238,9 @@ orca plugin shot <key>          # 截图
 | 16 | 会话只来自宿主指认；没有指认就没有会话，且面板说明是哪种原因 | ✅ `src/mc/read.test.mjs` 两例（按 id 取、无 id 与未写入各自的 `reason`）、`src/worker.test.mjs`「with no agent named, the panel shows no session instead of borrowing one」；把 `readSessionRow` 的任何兜底查询加回去，这两处立刻变红 |
 | 17 | 面板渲染「没有会话」而不是别人的数字 | ✅ `src/panel/render.test.mjs`（空状态 + notice 文案）与 `src/worker.test.mjs`（`snapshot.session === null`、状态栏 `mc: -- (--) · no session`） |
 | 18 | 宿主报的转录路径能解析成 `session_meta` 的 id，且只解析这一个 | ✅ `src/host-session.test.mjs`（6 例，用真机抄的 Windows / POSIX 路径）、`src/mc/read.test.mjs`（按候选顺序、大小写、全不命中仍是「没这一行」）、`src/worker.test.mjs`（路径形态的 `sessionId` 端到端出会话）；去掉候选归一化、去掉 `collate nocase` 各自变红 |
+| 19 | 状态栏与 `agents.list` 都真的发出去了：走 `orca.host.call`，不通的成员根本不存在 | ✅ `src/worker.test.mjs`（fake 只有 `host.call`/`host.has`，16 例）与 `src/host.test.mjs`（`agents.list` 按方法名发出）；把 `orca.statusBar?.update` 或 `orca.agents` 加回 worker，分别红 6 / 6 例 |
+| 20 | worker 只碰 worker API 真有的成员 | ✅ `src/source.test.mjs` 静态扫描 `orca.<member>` 白名单；加回 `orca.statusBar` 立刻变红 |
+| 21 | 状态栏 patch 不超 orca 的 64 / 256 上限（超了整条被拒，状态栏冻住） | ✅ `src/worker.test.mjs`（超长路径的 tooltip 被裁到 256 且带 `…`）；去掉裁剪立刻变红 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -326,8 +329,17 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   本插件不用后者：面板订阅事件、再 `plugin.request('mc.refresh')` 让 worker 重读，路径更短。
 - 新增能力（这次加了 `workspace:read`）要重新批准插件：已安装的插件仍是旧 manifest 的授权集，
   `orca plugin update` 之后会再要一次 `--approve`。
-- 状态栏贡献点是 `contributes.statusBarItems`（数组；orca 文档标 1.4.248 起），动态值走
-  `orca.statusBar.update({ id, text, tone, visible })`。
+- 状态栏贡献点是 `contributes.statusBarItems`（数组；orca 文档标 1.4.248 起）。动态值**没有** `orca.statusBar`
+  这个成员：worker 的 `orca` 是 `PluginWorkerOrcaApi`，只有 `api / commands / events / hooks / host / panels /
+  storage / settings / secrets / grantedCapabilities / log`，宿主方法一律走
+  `orca.host.call('statusBar.update', { id, text, tone, tooltip, visible })`，`orca.host.has(name)` 问有没有。
+  这是真实踩过的坑：`orca.statusBar?.update` 永远 undefined，状态栏一直停在 manifest 里的文案，日志也一句话没有。
+- 同理 `agents.list` 不是 `orca.agents`：`orca.agents?.list?.(…)` 也是 undefined，那条兜底从来没跑过。
+  `src/source.test.mjs` 现在扫 `worker/main.mjs` 里所有 `orca.<member>`，只允许上面那 11 个，这类错误不会再
+  靠人眼发现。**测试假的 orca 必须只有 `host.call`/`host.has`**：之前 fake 里给了 `statusBar` 和 `agents`，
+  于是单测全绿而真机全废——自证式 fixture 只能证明自己自洽。
+- `statusBar.update` 的 patch 被严格校验：`text` ≤ 64、`tooltip` ≤ 256，超了整条 patch 被拒（不是截断），
+  状态栏就冻在上一次的值。所以发送前按这两个上限裁剪并加 `…`。
 - 面板图标只能取 `PLUGIN_PANEL_ICONS` 里的名字，没有 `brain`（`gauge` / `database` / `layers` 可用）。
 - `session_meta` 有 100+ 列且含大 BLOB：禁 `select *`。
 - MC 的状态栏百分比在它自己进程里还来自实时 context usage，进程外只有 `last_context_percentage`；

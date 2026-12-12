@@ -3,6 +3,7 @@
 // put back. Node's mock timers stand in for the clock, so no test waits.
 import assert from 'node:assert/strict'
 import { renameSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -23,30 +24,44 @@ const defaultAgent = {
  * The host, with the fixture's own session named as the agent running in it — the state the plugin
  * needs to show anything at all now that it only reports the session a host identifies.
  */
-function fakeOrca({ settings = {}, statusBarEnabled = true, agents = [defaultAgent] } = {}) {
-  // One array serves both sides: the worker calls `update`, the test reads what it recorded.
-  const statusBarCalls = []
-  statusBarCalls.update = async (item) => {
-    statusBarCalls.push(item)
-  }
+function fakeOrca({ settings = {}, statusBarMethod = true, agents = [defaultAgent] } = {}) {
   const pushed = []
   const handlers = new Map()
   const logs = []
-  /** Every `agents.list` call, so a test can see which workspace was asked about. */
-  const agentCalls = []
+  /**
+   * Every host call, in order. The fake has the *real* worker shape: `orca` has no `statusBar` and no
+   * `agents` member — Orca's `PluginWorkerOrcaApi` reaches all of that through
+   * `orca.host.call(name, params)`. A fake that grew those members is how the status bar kept showing
+   * its manifest text: the real worker's `orca.statusBar?.update` was simply undefined, and optional
+   * chaining returned without a word.
+   */
+  const calls = []
+  const implemented = new Set(
+    statusBarMethod === false ? ['agents.list'] : ['statusBar.update', 'agents.list']
+  )
   return {
-    statusBar: statusBarEnabled ? statusBarCalls : undefined,
-    statusBarCalls,
+    calls,
     pushed,
     handlers,
     logs,
-    agentCalls,
+    /** `statusBar.update` params, in order. */
+    get statusBarCalls() {
+      return calls.filter((call) => call.method === 'statusBar.update').map((call) => call.params)
+    },
+    /** `agents.list` params, so a test can see which workspace was asked about. */
+    get agentCalls() {
+      return calls.filter((call) => call.method === 'agents.list').map((call) => call.params)
+    },
     grantedCapabilities: ['settings:own', 'agent:read'],
     settings: { get: async () => ({ dbPath: '', pollSeconds: 2, statusBar: true, ...settings }) },
-    agents: {
-      list: async (params) => {
-        agentCalls.push(params)
-        return { agents: agents ?? [] }
+    host: {
+      has: (method) => implemented.has(method),
+      call: async (method, params) => {
+        calls.push({ method, params })
+        if (!implemented.has(method)) {
+          throw new Error(`this Orca has no handler for ${method}`)
+        }
+        return method === 'agents.list' ? { agents: agents ?? [] } : { ok: true }
       }
     },
     panels: {
@@ -75,11 +90,11 @@ test('activation publishes the status line and answers a panel', async (t) => {
   const orca = fakeOrca({ settings: { dbPath } })
   try {
     await activate(orca)
-    assert.equal(orca.statusBar.length, 1)
-    assert.equal(orca.statusBar[0].id, 'context')
-    assert.equal(orca.statusBar[0].visible, true)
-    assert.match(orca.statusBar[0].text, /^mc: 90\.1K \(\d+%\) · idle$/)
-    assert.equal(orca.statusBar[0].tone, 'neutral')
+    assert.equal(orca.statusBarCalls.length, 1)
+    assert.equal(orca.statusBarCalls[0].id, 'context')
+    assert.equal(orca.statusBarCalls[0].visible, true)
+    assert.match(orca.statusBarCalls[0].text, /^mc: 90\.1K \(\d+%\) · idle$/)
+    assert.equal(orca.statusBarCalls[0].tone, 'neutral')
 
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.ok, true)
@@ -104,11 +119,11 @@ test('a poll refreshes the status bar and pushes to the open panel', async (t) =
   try {
     await activate(orca)
     await orca.handlers.get('mc.snapshot')(undefined, panelContext)
-    const afterSnapshot = orca.statusBar.length
+    const afterSnapshot = orca.statusBarCalls.length
 
     t.mock.timers.tick(2000)
     await settle()
-    assert.equal(orca.statusBar.length, afterSnapshot + 1, 'the poll updates the status bar item')
+    assert.equal(orca.statusBarCalls.length, afterSnapshot + 1, 'the poll updates the status bar item')
     assert.equal(orca.pushed.length, 1, 'the poll pushes to the subscribed panel')
     assert.equal(orca.pushed[0].name, 'mc.snapshot')
     assert.equal(orca.pushed[0].snapshot.ok, true)
@@ -125,11 +140,11 @@ test('turning the status bar item off hides it and stops polling with no panel o
   const orca = fakeOrca({ settings: { dbPath, statusBar: false, pollSeconds: 2 } })
   try {
     await activate(orca)
-    assert.deepEqual(orca.statusBar.at(-1), { id: 'context', visible: false })
+    assert.deepEqual(orca.statusBarCalls.at(-1), { id: 'context', visible: false })
     await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     t.mock.timers.tick(10_000)
     await settle()
-    assert.equal(orca.statusBar.length, 1, 'nothing polls while the item is off')
+    assert.equal(orca.statusBarCalls.length, 1, 'nothing polls while the item is off')
   } finally {
     await deactivate()
     cleanup()
@@ -144,18 +159,18 @@ test('a renamed database degrades on the next read and recovers when it comes ba
   const away = `${dir}/away.db`
   try {
     await activate(orca)
-    assert.match(orca.statusBar.at(-1).text, /^mc: 90\.1K/)
+    assert.match(orca.statusBarCalls.at(-1).text, /^mc: 90\.1K/)
 
     renameSync(dbPath, away)
     const failed = await orca.handlers.get('mc.refresh')(undefined, panelContext)
     assert.equal(failed.ok, false)
     assert.match(failed.statusLine, /^mc: -- \(--\) · no database$/)
-    assert.equal(orca.statusBar.at(-1).text, 'mc: -- (--) · no database')
+    assert.equal(orca.statusBarCalls.at(-1).text, 'mc: -- (--) · no database')
 
     renameSync(away, dbPath)
     t.mock.timers.tick(2000)
     await settle()
-    assert.match(orca.statusBar.at(-1).text, /^mc: 90\.1K/)
+    assert.match(orca.statusBarCalls.at(-1).text, /^mc: 90\.1K/)
   } finally {
     await deactivate()
     cleanup()
@@ -169,26 +184,50 @@ test('deactivate stops the timer, so nothing reads after the worker is gone', as
   const orca = fakeOrca({ settings: { dbPath, pollSeconds: 2 } })
   try {
     await activate(orca)
-    const before = orca.statusBar.length
+    const before = orca.statusBarCalls.length
     await deactivate()
     t.mock.timers.tick(10_000)
     await settle()
-    assert.equal(orca.statusBar.length, before)
+    assert.equal(orca.statusBarCalls.length, before)
   } finally {
     await deactivate()
     cleanup()
   }
 })
 
-test('a host without a status bar still answers panels', async (t) => {
+test('a host without a status bar still answers panels, and says why the item never moves', async (t) => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const orca = fakeOrca({ settings: { dbPath }, statusBarEnabled: false })
+  const orca = fakeOrca({ settings: { dbPath }, statusBarMethod: false })
   try {
     await activate(orca)
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.ok, true)
+    // Silence is what hid the real bug for releases: the item kept its manifest text and nothing said
+    // so. A method this host cannot answer has to leave a line in the log.
+    assert.match(orca.logs.join('\n'), /does not implement statusBar\.update/)
+    assert.deepEqual(orca.statusBarCalls, [], 'nothing is sent to a method this host does not have')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('the status bar patch fits the limits Orca validates it against', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // A long path is normal on Windows, and a failed read puts it in the tooltip. Over the limit Orca
+  // rejects the whole patch, which would freeze the item at whatever it last said.
+  const nested = join(dir, 'a'.repeat(120), 'b'.repeat(120), 'c'.repeat(40))
+  const orca = fakeOrca({ settings: { dbPath: `${nested}/context.db` } })
+  try {
+    await activate(orca)
+    const last = orca.statusBarCalls.at(-1)
+    assert.ok(last.text.length <= 64, `text is ${last.text.length} long`)
+    assert.ok(last.tooltip.length <= 256, `tooltip is ${last.tooltip.length} long`)
+    assert.match(last.tooltip, /…$/, 'a cut tooltip says it was cut')
   } finally {
     await deactivate()
     cleanup()
@@ -211,7 +250,7 @@ test('the focused agent decides which session shows, whatever its harness', asyn
   })
   try {
     await activate(orca)
-    assert.equal(orca.statusBar.at(-1).text, 'mc: 4.2K (12%) · idle')
+    assert.equal(orca.statusBarCalls.at(-1).text, 'mc: 4.2K (12%) · idle')
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.session.harness, 'opencode')
     // The id the host named, not the newest row: this session is a year older than the fixture's own.
@@ -236,7 +275,7 @@ test('with no agent named, the panel shows no session instead of borrowing one',
     assert.equal(snapshot.session, null)
     assert.equal(snapshot.notice.code, 'no-session-signal')
     assert.equal(snapshot.view, null)
-    assert.equal(orca.statusBar.at(-1).text, 'mc: -- (--) · no session')
+    assert.equal(orca.statusBarCalls.at(-1).text, 'mc: -- (--) · no session')
   } finally {
     await deactivate()
     cleanup()

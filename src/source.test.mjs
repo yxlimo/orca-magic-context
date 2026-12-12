@@ -46,3 +46,33 @@ test('the worker never opens the database itself: it goes through the read modul
   // The copied Magic Context layer is the only thing that touches the database.
   assert.match(worker, /from '\.\.\/src\/mc\/read\.mjs'/)
 })
+
+test('the worker only reaches the orca members the worker API actually has', () => {
+  // `orca` in a worker is `PluginWorkerOrcaApi` (orca/src/shared/plugins/workers/plugin-worker-orca-api.ts):
+  // there is no `statusBar` and no `agents` member — host *methods* like `statusBar.update` and
+  // `agents.list` travel through `orca.host.call(name, params)`. Reaching for a member that does not
+  // exist is silent (optional chaining short-circuits; a missing method throws into a `catch`), which
+  // is how the status bar item kept its manifest text and `agents.list` never ran at all.
+  const members = new Set([
+    'api',
+    'commands',
+    'events',
+    'hooks',
+    'host',
+    'panels',
+    'storage',
+    'settings',
+    'secrets',
+    'grantedCapabilities',
+    'log'
+  ])
+  const worker = readFileSync(join(here, '..', 'worker', 'main.mjs'), 'utf8')
+    // Comments describe the bug this pins; they are not code.
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+  const used = new Set([...worker.matchAll(/\borca\.([A-Za-z_$][\w$]*)/g)].map((match) => match[1]))
+  assert.ok(used.size > 0, 'the scan found no `orca.` member at all, so it proves nothing')
+  for (const member of used) {
+    assert.ok(members.has(member), `worker/main.mjs uses orca.${member}, which the worker API does not have`)
+  }
+})

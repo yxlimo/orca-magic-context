@@ -19,6 +19,15 @@ import { readMcVersion } from '../src/mc/source.mjs'
 
 /** The status bar item this worker updates; it matches `contributes.statusBarItems[0].id`. */
 const STATUS_BAR_ID = 'context'
+/** Orca's own limits for the fields `statusBar.update` carries; a longer patch is rejected whole. */
+const STATUS_BAR_TEXT_MAX = 64
+const STATUS_BAR_TOOLTIP_MAX = 256
+
+/** A value that fits Orca's limit, with the tail marked as cut rather than dropped in silence. */
+const clip = (value, max) => {
+  const text = typeof value === 'string' ? value : String(value ?? '')
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
 /** A snapshot older than this is re-read when a panel asks, so opening a panel never shows stale data. */
 const STALE_MS = 2000
 
@@ -55,6 +64,30 @@ export default async function activate(orca) {
       orca.log?.(message)
     } catch {
       // A missing logger never changes what the panel shows.
+    }
+  }
+
+  /**
+   * One host method call. The worker's `orca` has no `statusBar` or `agents` member — the whole host
+   * surface is reached through `orca.host.call(name, params)`, and `has` says whether this Orca
+   * implements a method for workers. Calling a member that does not exist is silent (optional
+   * chaining short-circuits, a missing method throws into a `catch`), which is how the status bar
+   * stayed on its manifest text and `agents.list` never ran at all.
+   */
+  const hostCall = async (method, params) => {
+    if (typeof orca.host?.call !== 'function') {
+      log(`mc: this Orca gives workers no orca.host.call, so ${method} is unavailable`)
+      return undefined
+    }
+    if (orca.host.has?.(method) === false) {
+      log(`mc: this Orca's worker host does not implement ${method}`)
+      return undefined
+    }
+    try {
+      return await orca.host.call(method, params)
+    } catch (error) {
+      log(`mc: ${method} failed — ${error?.message ?? String(error)}`)
+      return undefined
     }
   }
 
@@ -159,7 +192,7 @@ export default async function activate(orca) {
     const dbPath = resolveDbPath(settings.dbPath)
     // The panel's own agent event is the exact answer; `agents.list` is the fallback, and the
     // diagnostics say why it had nothing — an untracked pane and a denied call look the same there.
-    const listed = hint.sessionId === null ? await focusedAgent(orca, hint) : null
+    const listed = hint.sessionId === null ? await focusedAgent(hostCall, hint) : null
     const agent = hint.sessionId === null ? listed?.agent ?? null : { sessionId: hint.sessionId }
     const found = listed?.diagnostics ?? null
     // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
@@ -222,24 +255,30 @@ export default async function activate(orca) {
   }
 
   async function publishStatusBar() {
-    if (typeof orca.statusBar?.update !== 'function') {
-      return
-    }
     if (settings.statusBar === false) {
       if (statusBarVisible !== false) {
-        await orca.statusBar.update({ id: STATUS_BAR_ID, visible: false })
-        statusBarVisible = false
-        log('mc: status bar item hidden')
+        const hidden = await hostCall('statusBar.update', { id: STATUS_BAR_ID, visible: false })
+        statusBarVisible = hidden === undefined ? null : false
+        if (statusBarVisible === false) {
+          log('mc: status bar item hidden')
+        }
       }
       return
     }
-    await orca.statusBar.update({
+    // The patch replaces the fields given and leaves the rest, so text/tone/tooltip ride together.
+    // Orca caps these (`pluginStatusBarItemDisplayFields`: text 64, tooltip 256) and rejects a longer
+    // patch as invalid, which would freeze the item; clipping shows what fits instead.
+    const shown = await hostCall('statusBar.update', {
       id: STATUS_BAR_ID,
-      text: snapshot.statusLine,
+      text: clip(snapshot.statusLine, STATUS_BAR_TEXT_MAX),
       tone: snapshot.tone,
-      tooltip: snapshot.tooltip,
+      tooltip: clip(snapshot.tooltip, STATUS_BAR_TOOLTIP_MAX),
       visible: true
     })
+    if (shown === undefined) {
+      statusBarVisible = null
+      return
+    }
     if (statusBarVisible !== true) {
       statusBarVisible = true
       log(`mc: status bar item shown — "${snapshot.statusLine}"`)

@@ -10,8 +10,12 @@
 //    but only when Orca itself tracks that pane's provider session, which it learns from its agent
 //    hooks. A pane started by hand may be listed with no session id at all.
 //
-// Both return null when the host cannot say, and the caller falls back to a recent session: a missing
-// grant or an untracked pane degrades the selection instead of breaking the panel.
+// Both return null when the host cannot say. There is no fallback to "the newest session": a missing
+// grant or an untracked pane means the panel has no session to describe, and it says so.
+//
+// `agents.list` is a host *method*, not a member of the worker's `orca` object — the worker reaches
+// every host call through `orca.host.call(name, params)`. So this takes the caller's `call` rather
+// than the `orca` object: reaching for `orca.agents` finds nothing and never worked.
 
 /** A state that means the agent is doing something now, so it outranks an idle sibling. */
 const LIVE_STATES = new Set(['working', 'blocked', 'waiting'])
@@ -24,16 +28,15 @@ const LIVE_STATES = new Set(['working', 'blocked', 'waiting'])
  * workspace's agents is refused rather than shown, because a panel may hear agent events from any
  * workspace. The diagnostics come back with the answer so the worker can log why it chose nothing.
  */
-export async function focusedAgent(orca, { workspaceId = null, terminalIds = null } = {}) {
-  let agents = []
-  try {
-    // A named workspace is the one the panel sits in; without one the host answers for whichever
-    // workspace has focus, which is the same thing whenever the person is looking at that panel.
-    const answer = await orca.agents?.list?.(workspaceId === null ? {} : { workspaceId })
-    agents = Array.isArray(answer?.agents) ? answer.agents : []
-  } catch {
-    // Not granted, or a host too old for the call: not an error the panel should show.
-    return { agent: null, diagnostics: { rows: 0, withSession: 0, matched: 0, error: 'agents.list refused' } }
+export async function focusedAgent(call, { workspaceId = null, terminalIds = null } = {}) {
+  // A named workspace is the one the panel sits in; without one the host answers for whichever
+  // workspace has focus, which is the same thing whenever the person is looking at that panel.
+  const answer = await call('agents.list', workspaceId === null ? {} : { workspaceId })
+  const agents = Array.isArray(answer?.agents) ? answer.agents : []
+  if (answer === undefined) {
+    // The caller's `call` already logged why (no such method, not granted, or it threw): the panel
+    // still works from the agent events, so this only changes the diagnostic line.
+    return { agent: null, diagnostics: { rows: 0, withSession: 0, matched: 0, error: 'agents.list did not answer' } }
   }
   const usable = agents.filter(
     (agent) => typeof agent?.sessionId === 'string' && agent.sessionId.length > 0
