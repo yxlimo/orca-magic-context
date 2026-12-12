@@ -70,15 +70,15 @@ export function buildSnapshot(status, now = Date.now(), { version = '', config =
     view: null
   }
   if (!session) {
-    return withoutUndefined(base)
+    // No session is a fact the panel shows, with its cause: the panel only ever reports the agent the
+    // host named, so "nothing here" has to read as "nothing identified", never as another session.
+    return withoutUndefined({ ...base, notice: status.reason ?? null })
   }
   const view = status.source ? buildStatusView(status.source, { now, version }) : null
   return withoutUndefined({
     ...base,
     session: {
       shortId: session.sessionId.slice(0, 8),
-      /** `agent`: the agent Orca has focused. `recent`: no agent to ask, so the newest session. */
-      source: session.source,
       harness: session.harness,
       projectPath: session.projectPath,
       lastResponseAge: ageLabel(session.lastResponseTime, now),

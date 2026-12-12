@@ -12,7 +12,8 @@ function readFixture(options) {
   const { dbPath, cleanup } = tempDir()
   try {
     fixtureDb(dbPath, options)
-    return readStatus(dbPath)
+    // The fixture's own session is the one a host would name for these reads.
+    return readStatus(dbPath, { sessionId: SESSION })
   } finally {
     cleanup()
   }
@@ -76,7 +77,7 @@ test('an empty database is a session-less read, not a failure', () => {
 test('a database that is not there fails the read and says why', () => {
   const { dbPath, cleanup } = tempDir()
   try {
-    const status = readStatus(dbPath)
+    const status = readStatus(dbPath, { sessionId: SESSION })
     assert.equal(status.ok, false)
     assert.match(status.error, /unable to open|no such file/i)
   } finally {
@@ -107,7 +108,7 @@ test('a column this database does not have yet does not take the whole read down
     const db = new DatabaseSync(dbPath)
     db.exec('alter table session_meta drop column cached_m0_project_user_profile_version')
     db.close()
-    const status = readStatus(dbPath)
+    const status = readStatus(dbPath, { sessionId: SESSION })
     assert.equal(status.ok, true, `the read failed: ${status.error}`)
     assert.equal(status.session.sessionId, SESSION)
     // What is there still answers in full.
@@ -130,7 +131,7 @@ test('a session with no project row says so instead of reading zero memories', (
     const db = new DatabaseSync(dbPath)
     db.exec('delete from session_projects')
     db.close()
-    const status = readStatus(dbPath)
+    const status = readStatus(dbPath, { sessionId: SESSION })
     assert.equal(status.session.projectPath, null)
     assert.equal(status.session.counts.memories, null)
     assert.equal(status.session.counts.smartNotes, null)
@@ -152,7 +153,7 @@ test('no tool measurements yet is null, not a zero cost', () => {
   assert.ok(status.errors.some((error) => error.field === 'toolDefinitions'))
 })
 
-test('an explicit session id wins over recency and harness', () => {
+test('the session is the one the host named, whatever its age or harness', () => {
   const { dbPath, cleanup } = tempDir()
   try {
     fixtureDb(dbPath)
@@ -162,15 +163,34 @@ test('an explicit session id wins over recency and harness', () => {
     ).run('older-opencode', 'opencode', 1_600_000_000_000, 4_200, 12)
     db.close()
 
+    // Older than the fixture's own session, and a different harness: still the one being shown.
     const own = readStatus(dbPath, { sessionId: 'older-opencode' }).session
     assert.equal(own.sessionId, 'older-opencode')
     assert.equal(own.harness, 'opencode')
     assert.equal(own.inputTokens, 4_200)
-    assert.equal(own.source, 'agent')
+  } finally {
+    cleanup()
+  }
+})
 
-    // No id, or an id this database never saw: the most recent session, labelled `recent`.
-    assert.equal(readStatus(dbPath).session.source, 'recent')
-    assert.equal(readStatus(dbPath, { sessionId: 'never-written' }).session.source, 'recent')
+test('with no session named there is no session, and the reason says which case it is', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+
+    // No id at all: nothing identified the agent, so the panel has nothing to describe. It must not
+    // substitute another conversation — that is the defect this pins.
+    const nothing = readStatus(dbPath)
+    assert.equal(nothing.ok, true)
+    assert.equal(nothing.session, null)
+    assert.equal(nothing.reason.code, 'no-session-signal')
+
+    // An id this database has never written: identified, just not recorded yet. Semantically the
+    // opposite of "nothing identified", and the panel says so.
+    const unnamed = readStatus(dbPath, { sessionId: 'never-written' })
+    assert.equal(unnamed.session, null)
+    assert.equal(unnamed.reason.code, 'not-written-yet')
+    assert.match(unnamed.reason.message, /never-wr/)
   } finally {
     cleanup()
   }
@@ -217,15 +237,14 @@ test('the footprint separates "this session is empty" from "this database is emp
     assert.equal(empty.footprint.session.tags, 0)
     assert.equal(empty.footprint.compartments, 3)
 
-    // An id the database has no row for falls back to the newest session rather than showing nothing:
-    // the panel must show something real, not an empty shell.
-    assert.equal(readStatus(dbPath, { sessionId: 'never-written' }).session.sessionId, 'fresh-session')
+    // An id the database has no row for is "not written yet", never some other session's numbers.
+    assert.equal(readStatus(dbPath, { sessionId: 'never-written' }).session, null)
   } finally {
     cleanup()
   }
 })
 
-test('subagent sessions are not conversations', () => {
+test('a named session is read even when it is a subagent: the id is the answer, not a listing rule', () => {
   const { dbPath, cleanup } = tempDir()
   try {
     fixtureDb(dbPath)
@@ -234,28 +253,7 @@ test('subagent sessions are not conversations', () => {
       'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
     ).run('subagent-session', 'pi', 1_800_000_000_000, 1)
     db.close()
-    // Newer, but a subagent: the conversation is still the one it belongs to.
-    assert.equal(readStatus(dbPath).session.sessionId, SESSION)
-  } finally {
-    cleanup()
-  }
-})
-
-test('with no host signal, the conversation that moved last wins whatever harness wrote it', () => {
-  const { dbPath, cleanup } = tempDir()
-  try {
-    fixtureDb(dbPath)
-    const db = new DatabaseSync(dbPath)
-    // The fixture's own pi session is older than an opencode conversation Magic Context is writing.
-    db.prepare(
-      'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
-    ).run('opencode-live', 'opencode2', Number.MAX_SAFE_INTEGER, 0)
-    db.close()
-
-    // Preferring one harness pinned the panel to that harness's newest row forever — the reason a
-    // stale pi session stayed on screen while another conversation was the one being written.
-    assert.equal(readStatus(dbPath).session.sessionId, 'opencode-live')
-    assert.equal(readStatus(dbPath).session.source, 'recent')
+    assert.equal(readStatus(dbPath, { sessionId: 'subagent-session' }).session.sessionId, 'subagent-session')
   } finally {
     cleanup()
   }

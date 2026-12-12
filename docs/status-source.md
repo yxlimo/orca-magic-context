@@ -89,14 +89,17 @@ pi / opencode / omp 一视同仁。
 `session_meta` 是 pi 与 opencode2 共用的表，且 historian 子会话也写在这里。选择规则：
 
 `session_meta` 是 pi / opencode2 / omp 共用的表，且 historian 子会话也写在这里。而这个插件跑在 orca 里，
-所以**会话该由 orca 指认，不是靠猜 harness**：
+所以**会话只由 orca 指认，没有任何兜底**：
 
-1. `orca.agents.list()`（需要 `agent:read` 能力）回答聚焦工作区里的 agent：`sessionId`、`agent` 种类、
-   `state`。取「正在干活」的那个（working / blocked / waiting）优先，同档取 `stateStartedAt` 最新的；
-2. 用它给的 `sessionId` 精确查 `session_meta`——**与 harness 无关**，pi、opencode、omp 一视同仁；
-3. 拿不到 agent（未授权、旧宿主、该 session MC 还没写过行）时退回：`is_subagent = 0` 里 `harness = 'pi'`
-   优先，再取任意 harness 里 `last_response_time` 最新的。面板上会标 `newest session` 而不是 `focused agent`，
-   让人知道这个数字不是当前 agent 的。
+1. `agent.status.changed` 事件里的 `sessionId`（agent 自己的会话 id）——最准，也不依赖 `agent:read`；
+2. 首读还没收到事件时，`orca.agents.list()`（需要 `agent:read` 能力）回答聚焦工作区里的 agent：`sessionId`、
+   `agent` 种类、`state`。取「正在干活」的那个（working / blocked / waiting）优先，同档取 `stateStartedAt`
+   最新的；
+3. 拿到 id 后精确查 `session_meta`——**与 harness 无关**，pi、opencode、omp 一视同仁。
+
+拿不到 id 时**没有第 4 步**：面板显示「没有会话」并给出原因（`no-session-signal` / `not-written-yet`）。
+早期版本在这里退回「`is_subagent = 0` 里 `last_response_time` 最新的一行」，那等于把「机器上最后被写的会话」
+当成「你眼前的会话」，切项目或别的 agent 刚回过话时就显示错的那一场，而且面板上没有任何标识说明这一点。
 
 这样多会话并存时不再「只会选最近那个」：orca 知道每个终端跑的是哪个 agent、哪个 session
 （`agents.list` 的字段见 orca 的 `docs/reference/plugin-host-api.md`）。

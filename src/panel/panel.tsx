@@ -285,16 +285,18 @@ export default function Panel() {
     )
   }
 
-  // A read that failed inside a readable database shows as `—` in its row and nothing else: the
-  // worker logs which field failed, so one bad field never costs the panel its other sections.
+  // Nothing to describe. The panel reports the agent Orca named for this pane — never another
+  // session picked by recency — so this state says which of the two causes it is, instead of showing
+  // some other conversation's numbers under this one's title.
   if (data.view === null) {
+    const notice = data.notice
     return (
       <Stack gap="md">
         {header}
         <EmptyState
           icon="info"
-          title="No session yet"
-          description="Magic Context has not recorded a session on this machine. Start an agent and it appears here."
+          title={notice?.code === 'not-written-yet' ? 'Magic Context has no row for this session' : 'No session identified'}
+          description={notice?.message ?? 'Orca did not name the agent in this pane.'}
         />
         <Text muted size="xs" truncate>
           {data.dbPath}
@@ -371,9 +373,7 @@ export default function Panel() {
         <Text muted size="xs" truncate>
           {data.session === null
             ? `Read-only · ${data.dbPath}`
-            : `session ${data.session.shortId} (${data.session.harness}) · ${
-                data.session.source === 'agent' ? 'focused agent' : 'newest session'
-              } · read-only`}
+            : `session ${data.session.shortId} (${data.session.harness}) · read-only`}
         </Text>
         <Row gap="xs" align="center">
           {data.session !== null && data.session.historianFailures > 0 ? (

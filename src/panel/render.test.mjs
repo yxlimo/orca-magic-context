@@ -8,7 +8,7 @@ import { test } from 'node:test'
 
 import { readStatus } from '../mc/read.mjs'
 import { buildSnapshot } from '../mc/snapshot.mjs'
-import { fixtureDb, tempDir } from '../mc/test-fixture.mjs'
+import { SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
 import { renderPanel, renderToText } from './render.mjs'
 
 const NOW = 1_700_000_180_000
@@ -27,7 +27,10 @@ function withFixture(options = {}) {
 }
 
 function snapshotOf(dbPath, config = { execute_threshold_percentage: 30 }) {
-  return buildSnapshot(readStatus(dbPath, { now: NOW, config }), NOW, { version: '0.49.132' })
+  // A host names the session; the panel never picks one itself.
+  return buildSnapshot(readStatus(dbPath, { sessionId: SESSION, now: NOW, config }), NOW, {
+    version: '0.49.132'
+  })
 }
 
 test('the panel draws Magic Context`s status view, section by section', async (t) => {
@@ -110,6 +113,25 @@ test('an unreadable database says so instead of rendering an empty panel', async
   const text = await render(snapshot)
   assert.match(text, /\[card\] context\.db could not be read/)
   assert.doesNotMatch(text, /Context Details/, 'there is nothing to describe, so no sections are drawn')
+})
+
+test('no identified session draws the reason, never another session`s numbers', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  // The database has a session; nothing named one. The panel must not show that session.
+  const unnamed = await render(buildSnapshot(readStatus(dbPath, { now: NOW }), NOW))
+  assert.match(unnamed, /No session identified/)
+  assert.match(unnamed, /Orca did not name the agent in this pane/)
+  assert.doesNotMatch(unnamed, /Context used/, 'another conversation`s numbers must not appear')
+  assert.doesNotMatch(unnamed, /01a25f8c/)
+
+  // Identified but not written yet: the opposite case, with its own words.
+  const unwritten = await render(
+    buildSnapshot(readStatus(dbPath, { sessionId: 'never-written-at-all', now: NOW }), NOW)
+  )
+  assert.match(unwritten, /Magic Context has no row for this session/)
+  assert.match(unwritten, /never-wr/)
 })
 
 test('before the first answer the panel is a spinner, and a worker that never answers says so', async () => {

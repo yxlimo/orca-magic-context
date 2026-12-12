@@ -82,8 +82,17 @@ const SESSION_COLUMNS = [
 ].join(', ')
 
 /**
- * The session row: the one Orca names when it can, else the newest conversation. `is_subagent = 0`
- * skips historian child sessions, which live in the same table but are not a conversation.
+ * The session row of the one session Orca named for this panel — and nothing else.
+ *
+ * The panel shows the Magic Context state of the agent the user is looking at, so a session is only
+ * ever the one the host identified. There is deliberately no "newest session" fallback: picking a
+ * row by `last_response_time` showed the most recently written conversation on the machine, which is
+ * a different conversation from the one on screen whenever another agent (or another project) wrote
+ * last — and nothing on the panel said so. Without an identification the answer is "no session",
+ * with the reason, which is a fact the caller can act on.
+ *
+ * `is_subagent = 0` would skip historian child sessions, but that filter belongs to any listing, not
+ * to a lookup by id: the id the host names is the whole answer.
  */
 function readSessionRow(db, sessionId, errors) {
   // A column Magic Context added after this database was created must not fail the whole read: an
@@ -98,24 +107,10 @@ function readSessionRow(db, sessionId, errors) {
       message: `this database has no ${missing.join(', ')} (older Magic Context schema)`
     })
   }
-  const select = columns.join(', ')
-  if (typeof sessionId === 'string' && sessionId.length > 0) {
-    const own = db.prepare(`select ${select} from session_meta where session_id = ?`).get(sessionId)
-    if (own) {
-      return { ...own, source: 'agent' }
-    }
-    // Orca named a session this database has never written: not an error, the agent is just new.
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return null
   }
-  // No signal from the host: follow the conversation, whichever harness wrote last. Preferring one
-  // harness pinned the panel to that harness's newest row even while another one was being written,
-  // which is how a stale pi session stayed on screen through every project switch.
-  const recent = db
-    .prepare(
-      `select ${select} from session_meta where coalesce(is_subagent, 0) = 0` +
-        ' order by last_response_time desc limit 1'
-    )
-    .get()
-  return recent ? { ...recent, source: 'recent' } : null
+  return db.prepare(`select ${columns.join(', ')} from session_meta where session_id = ?`).get(sessionId) ?? null
 }
 
 /**
@@ -390,9 +385,32 @@ export function readStatus(path, options = {}) {
   const errors = []
   try {
     db = openReadOnly(path)
+    const named = typeof options.sessionId === 'string' ? options.sessionId : ''
     const session = readSessionRow(db, options.sessionId, errors)
     if (!session) {
-      return { ok: true, dbPath: path, session: null, errors }
+      // Two different "no session", and the panel has to say which: nothing identified the agent in
+      // front of you, or the agent is identified but Magic Context has not written it yet. Neither is
+      // "the newest session on this machine", which is what the panel used to show instead.
+      const reason =
+        named === ''
+          ? {
+              code: 'no-session-signal',
+              message:
+                'Orca did not name the agent in this pane, so there is no session to show. The panel ' +
+                'reports the id it is given; it will not guess another session.'
+            }
+          : {
+              code: 'not-written-yet',
+              message: `Magic Context has no row for session ${named.slice(0, 8)} yet. It writes one when the agent answers.`
+            }
+      return {
+        ok: true,
+        dbPath: path,
+        session: null,
+        reason,
+        footprint: readFootprint(db, named, errors),
+        errors
+      }
     }
 
     const sessionId = session.session_id
@@ -417,7 +435,6 @@ export function readStatus(path, options = {}) {
       footprint: readFootprint(db, sessionId, errors),
       session: {
         sessionId,
-        source: session.source,
         harness: session.harness ?? '',
         lastResponseTime: session.last_response_time ?? 0,
         inputTokens: session.last_input_tokens ?? 0,

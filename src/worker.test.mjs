@@ -9,8 +9,21 @@ import { DatabaseSync } from 'node:sqlite'
 import activate, { deactivate } from '../worker/main.mjs'
 import { fixtureDb, SESSION, tempDir } from './mc/test-fixture.mjs'
 
-/** The smallest host the worker uses: settings, one status bar item, and panel handlers. */
-function fakeOrca({ settings = {}, statusBarEnabled = true, agents = null } = {}) {
+/** The agent the fixture's session belongs to, as `agents.list` reports it. */
+const defaultAgent = {
+  terminalId: 't1',
+  title: 'pi',
+  agent: 'pi',
+  state: 'working',
+  stateStartedAt: 10,
+  sessionId: SESSION
+}
+
+/**
+ * The host, with the fixture's own session named as the agent running in it — the state the plugin
+ * needs to show anything at all now that it only reports the session a host identifies.
+ */
+function fakeOrca({ settings = {}, statusBarEnabled = true, agents = [defaultAgent] } = {}) {
   // One array serves both sides: the worker calls `update`, the test reads what it recorded.
   const statusBarCalls = []
   statusBarCalls.update = async (item) => {
@@ -201,23 +214,29 @@ test('the focused agent decides which session shows, whatever its harness', asyn
     assert.equal(orca.statusBar.at(-1).text, 'mc: 4.2K (12%) · idle')
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(snapshot.session.harness, 'opencode')
-    assert.equal(snapshot.session.source, 'agent')
+    // The id the host named, not the newest row: this session is a year older than the fixture's own.
+    assert.equal(snapshot.session.shortId, 'oc-focus')
   } finally {
     await deactivate()
     cleanup()
   }
 })
 
-test('with no agent to ask, the newest session is shown and labelled as such', async (t) => {
+test('with no agent named, the panel shows no session instead of borrowing one', async (t) => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const orca = fakeOrca({ settings: { dbPath } })
+  // The host lists nothing, yet the database has a session. Showing that one would be the panel
+  // describing a conversation the user is not looking at.
+  const orca = fakeOrca({ settings: { dbPath }, agents: [] })
   try {
     await activate(orca)
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
-    assert.equal(snapshot.session.source, 'recent')
-    assert.equal(snapshot.session.harness, 'pi')
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.notice.code, 'no-session-signal')
+    assert.equal(snapshot.view, null)
+    assert.equal(orca.statusBar.at(-1).text, 'mc: -- (--) · no session')
   } finally {
     await deactivate()
     cleanup()
@@ -237,7 +256,7 @@ test('the worker says what it decided, where the plugin host is, and who it read
     assert.match(logs, /capabilities=\["settings:own","agent:read"\]/)
     assert.match(logs, /settings \{"statusBar":true,"pollSeconds":2,"dbPath":/)
     assert.match(logs, /context\.db readable \(/)
-    assert.match(logs, /read startup — session=01a25f8c source=recent agent=- errors=0 sections=7/)
+    assert.match(logs, /read startup — session=01a25f8c notice=- agent=01a25f8c errors=0 sections=7/)
     assert.match(logs, /status bar item shown — "mc: 90\.1K/)
   } finally {
     await deactivate()
@@ -339,7 +358,6 @@ test('the panel`s workspace decides which project`s session is read', async (t) 
       panelContext
     )
     assert.deepEqual(orca.agentCalls.at(-1), { workspaceId: 'ws-project-b' })
-    assert.equal(snapshot.session.source, 'agent')
     assert.equal(snapshot.session.shortId, '01a25f8c')
     // The hint is remembered, so the poll keeps following the same project.
     t.mock.timers.tick(2000)
@@ -370,7 +388,6 @@ test('the session an agent event named is used as-is, without asking the host ag
 
     assert.equal(orca.agentCalls.length, asked, 'an exact session needs no agents.list')
     assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
-    assert.equal(snapshot.session.source, 'agent')
     // The poll keeps following it, so the next read does not fall back to another conversation.
     t.mock.timers.tick(2000)
     await settle()
@@ -397,7 +414,9 @@ test('the agent listing is refused when it belongs to other panes, and the event
 
     // The panel's own panes are `t1`; the host answered about another workspace's pane.
     const snapshot = await orca.handlers.get('mc.refresh')({ terminalIds: ['t1'] }, panelContext)
-    assert.equal(snapshot.session.source, 'recent', 'another workspace`s agent must not be borrowed')
+    // Another workspace's agent must not be borrowed: with nothing identified, there is no session.
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.notice.code, 'no-session-signal')
     assert.match(
       orca.logs.join('\n'),
       /term=1 => none agents=1\/1\/0/,
@@ -410,7 +429,6 @@ test('the agent listing is refused when it belongs to other panes, and the event
       panelContext
     )
     assert.equal(own.session.shortId, SESSION.slice(0, 8))
-    assert.equal(own.session.source, 'agent')
   } finally {
     await deactivate()
     cleanup()

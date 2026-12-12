@@ -31,7 +31,7 @@ if (useFixture) {
   process.on('exit', () => fixture.cleanup())
   fixtureDb(fixture.dbPath)
   dbPath = fixture.dbPath
-  sessionId = sessionId ?? SESSION.agentSessionId ?? SESSION.piSessionId ?? null
+  sessionId = sessionId ?? SESSION
 } else {
   dbPath = resolveDbPath(dbPath ?? '')
 }
@@ -54,7 +54,11 @@ if (!snapshot.ok) {
 const text = await renderPanel({ initial: { snapshot } })
 
 console.log(`database: ${dbPath}`)
-console.log(`session:  ${snapshot.session.shortId} (${snapshot.session.harness}) source=${snapshot.session.source}`)
+console.log(
+  snapshot.session === null
+    ? `session:  none (${snapshot.notice?.code ?? '-'}) — pass --session <id> to read one`
+    : `session:  ${snapshot.session.shortId} (${snapshot.session.harness})`
+)
 console.log(
   `read:     ${elapsed.toFixed(1)} ms, ${snapshot.view?.sections.length ?? 0} sections, ${snapshot.errors.length} failed reads`
 )

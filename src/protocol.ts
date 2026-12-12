@@ -77,8 +77,6 @@ export type Snapshot = {
   tooltip: string
   session: {
     shortId: string
-    /** `agent`: the agent Orca has focused. `recent`: no agent to ask, so the newest session. */
-    source: 'agent' | 'recent'
     harness: string
     projectPath: string | null
     lastResponseAge: string
@@ -90,11 +88,27 @@ export type Snapshot = {
     historianLastError: string | null
     lastTransformError: string | null
   } | null
+  /**
+   * Why there is nothing to show, when `session` is null: `no-session-signal` (Orca named no agent
+   * for this pane) or `not-written-yet` (it did, and Magic Context has no row for that session).
+   */
+  notice: { code: string; message: string } | null
   /** The status view the panel draws; null when there is no session to describe. */
   view: View | null
 }
 
-export type SnapshotRequest = Record<string, never>
+/**
+ * What a panel knows about itself when it asks. All optional: a panel with none of it still gets an
+ * answer (and, with no `sessionId`, the notice saying why there is nothing to show).
+ */
+export type SnapshotRequest = {
+  /** The workspace's id, when Orca keeps one for it (path-free `identity:`/`folder:` forms only). */
+  workspaceId?: string
+  /** The agent's own session id, from `agent.status.changed`: the exact session to describe. */
+  sessionId?: string
+  /** The panes of the panel's workspace, used to check an `agents.list` answer against them. */
+  terminalIds?: string[]
+}
 
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface

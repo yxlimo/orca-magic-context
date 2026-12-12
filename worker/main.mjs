@@ -108,13 +108,10 @@ export default async function activate(orca) {
 
     // The panel reads as zeros here; say which of the two causes the totals point at.
     if (status.ok && footprint.session?.compartments === 0 && footprint.session?.tags === 0) {
-      const elsewhere = (footprint.newest ?? []).filter(
-        (row) => row.sessionId !== status.session.sessionId && row.compartments > 0
-      )
-      if ((footprint.compartments ?? 0) > 0 || elsewhere.length > 0) {
+      if ((footprint.compartments ?? 0) > 0) {
         log(
-          'mc: this session is empty in a database that is not — Magic Context has compartments for' +
-            ' other sessions, so check that the focused session is the one being shown'
+          'mc: this session is empty in a database that is not — the session on screen has no' +
+            ' compartments yet, which is normal before the first compaction'
         )
       } else if ((footprint.memories ?? 0) === 0 && (footprint.compartments ?? 0) === 0) {
         log(
@@ -203,7 +200,7 @@ export default async function activate(orca) {
     if (snapshot.ok) {
       log(
         `mc: read ${why} — session=${snapshot.session?.shortId ?? 'none'}` +
-          ` source=${snapshot.session?.source ?? '-'} agent=${agent?.sessionId?.slice(0, 8) ?? '-'}` +
+          ` notice=${snapshot.notice?.code ?? '-'} agent=${agent?.sessionId?.slice(0, 8) ?? '-'}` +
           ` errors=${snapshot.errors.length} sections=${snapshot.view?.sections.length ?? 0}` +
           ` bytes=${jsonBytes(snapshot)}`
       )

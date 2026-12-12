@@ -114,27 +114,40 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 
 ## 会话选择
 
-`session_meta` 是 pi / opencode2 / omp 共用的表，historian 子会话也写在这里，所以 harness 名字不足以说明
-哪一行是「你正在看的那个」。规则：
+面板显示的是**你正看着的那个 agent 的** Magic Context 状态。所以会话只有一个来源：宿主（Orca）指认的那个
+会话 id。没有第二条规则，也没有兜底——**不按时间挑、不按 harness 挑、不挑「最近写入的」**。
 
-1. **面板报告了 `sessionId`**（agent 事件给的）→ 直接精确查 `session_meta`，连 `agents.list` 都不问；
-2. 否则 `orca.agents.list({ workspaceId })`（需 `agent:read`）回答一个工作区的 agent：`sessionId`、种类、
-   `state`。给了 `terminalIds` 时只接受 `terminalId` 落在其中的行——面板会收到**所有**工作区的 agent 事件，
-   Orca 又只回答「聚焦工作区」，不校验就会把别的项目的 agent 当成自己的。取正在干活的（working / blocked /
-   waiting）优先，同档取 `stateStartedAt` 最新；
-3. 都没有（未授权、旧宿主、Orca 没跟踪该 pane 的会话、MC 还没写过该行）→ 退回 **`is_subagent = 0` 里
-   `last_response_time` 最新的那一行，不分 harness**。别再按 harness 挑：那样会把这个 harness 里最旧的活跃
-   会话钉死在屏幕上，而真正在写的是另一个 harness 的会话。面板据此标 `focused agent` 或 `newest session`。
+之前有一版按 `last_response_time` 取最新一行。它看起来能用，实际是把「这台机器上最后被写的会话」当成「你
+眼前的会话」：你切到 A 项目，B 项目的 agent 刚回过话，面板就显示 B 的数据，而且面板上没有任何东西说明这一
+点。这比空面板更糟，所以整条逻辑删掉了。
+
+宿主怎么给这个 id，按可用性依次：
+
+1. **`agent.status.changed` 事件里的 `sessionId`**（agent 自己的会话 id）。这是最准的，也是唯一不依赖
+   `agent:read` 的路径：面板把 id 交给 worker，worker 精确查 `session_meta`，连 `agents.list` 都不问。
+2. **`orca.agents.list({ workspaceId })`**（需 `agent:read`）：首读还没收到事件时用。面板给了 `terminalIds`
+   就只接受 `terminalId` 落在其中的行——面板会收到**所有**工作区的 agent 事件，而 Orca 只回答「聚焦工作区」，
+   不校验就会把别的项目的 agent 当成自己的。同一次答复里有多个（多开 pane）时，正在干活的
+   （working / blocked / waiting）优先，同档取 `stateStartedAt` 最新。
+
+两者都没有 → **没有会话**，面板显示原因，而不是别人的数字。两个原因含义相反，都要能区分：
+
+| notice | 含义 | 下一句 |
+| --- | --- | --- |
+| `no-session-signal` | 没有任何东西指认这个 pane 的 agent | 看 `mc: workspace` 日志的 `agents=a/b/c`（见下）；`b=0` 说明 Orca 不知道这些 pane 的会话 |
+| `not-written-yet` | 指认到了，但 MC 还没写这一行 | 正常：agent 回过一次话之后就有了。若长期如此，比对日志里的 `newest` id |
 
 `mc: workspace <workspaceId|-> term=<n> => <session 前 8 位|none> agents=<行数>/<有会话>/<匹配>`
 这行日志就是选择的结果：
 
 - `agents=0/0/0` → `agents.list` 没答（未授权或旧宿主）；
 - `agents=3/0/0` → 有 agent 行，但 Orca 不知道它们的会话（pane 是手动起的）；
-- `agents=3/3/0` → 有会话，但没有一个属于这个面板的 pane（面板在别的工作区，或 `terminalIds` 没送到）。
+- `agents=3/3/0` → 有会话，但没有一个属于这个面板的 pane（`terminalIds` 没送到，或面板在别的工作区）；
+- `(event)` 而不是 `agents=a/b/c` → 这次用的是事件里的 `sessionId`，没问 `agents.list`。
 
-`mc: db footprint` 那行带**年龄**（`now` / `12m` / `3h`）：最新一行如果是几小时前，说明当前对话根本没写进
-这个库（dbPath 指错、或 MC 没在这个宿主上装），这时任何选择规则都没用。
+`mc: db footprint` 那行是**诊断**，不参与选择：它带每行的**年龄**（`now` / `12m` / `3h`）。如果你眼前的
+会话在 `newest` 里根本没有，或最新一行是几小时前，那说明当前对话没写进这个库（`dbPath` 指错、或 MC 没在
+这个宿主上装）——这时面板显示 `not-written-yet` 是对的，不是 bug。
 
 ## 只读怎么保证
 
@@ -204,18 +217,20 @@ orca plugin shot <key>          # 截图
 | 13 | 面板不是「死的」：注册上的面板每个轮询都收到推送 | ✅ `src/worker.test.mjs`「a poll pushes to the panel that asked」；把 `subscribe` 退回按字符串判会立刻变红 |
 | 14 | 按 Orca 真实载荷解析事件：`workspace.changed` 是 `{ context }`（剥掉 id，留 terminals），agent 事件带 `sessionId` | ✅ `src/panel/events.test.mjs`（8 例，真实载荷形状）；把 `{ context }` 退回平铺解构 4 例立刻变红 |
 | 15 | 事件给的 `sessionId` 直接生效，不再问 `agents.list`；`agents.list` 的答案必须属于本面板的 pane | ✅ `src/host.test.mjs`（9 例）+ `src/worker.test.mjs` 两例；去掉 sessionId 短路、去掉 terminalId 过滤各变红 2–3 例 |
-| 16 | 无宿主信号时按全库 `last_response_time` 跟随，不按 harness 挑 | ✅ `src/mc/read.test.mjs`「the conversation that moved last wins whatever harness wrote it」；改回 `order by (harness='pi') desc` 立刻变红 |
+| 16 | 会话只来自宿主指认；没有指认就没有会话，且面板说明是哪种原因 | ✅ `src/mc/read.test.mjs` 两例（按 id 取、无 id 与未写入各自的 `reason`）、`src/worker.test.mjs`「with no agent named, the panel shows no session instead of borrowing one」；把 `readSessionRow` 的任何兜底查询加回去，这两处立刻变红 |
+| 17 | 面板渲染「没有会话」而不是别人的数字 | ✅ `src/panel/render.test.mjs`（空状态 + notice 文案）与 `src/worker.test.mjs`（`snapshot.session === null`、状态栏 `mc: -- (--) · no session`） |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
 `/home/shay/opt/resources/plugins/declarative/orca-test-register.mjs`，orca 自带的示例插件同样报错。
 属环境缺口，需要在有插件服务的 orca 桌面版上跑。
 
-第 3 条的实际输出（`node scripts/render-panel.mjs`，本会话，2026-12-11）：
+第 3 条的实际输出（`node scripts/render-panel.mjs --session <完整 id>`，本会话，2026-12-12；脚本不再自己挑会话，
+不给 `--session` 时会打印 `session: none (no-session-signal)` 并渲染空状态面板）：
 
 ```
 database: /home/shay/.local/share/cortexkit/magic-context/context.db
-session:  01a25f8c (pi) source=recent
+session:  01a25f8c (pi)
 read:     18.0 ms, 7 sections, 0 failed reads
 json:     3347 bytes
 
@@ -260,7 +275,7 @@ Memory
 Active  553
 Injected  22
 A background maintenance task keeps failing on its schedule. Check the Magic Context log.
-session 01a25f8c (pi) · newest session · read-only  [button:refresh] Refresh
+session 01a25f8c (pi) · read-only  [button:refresh] Refresh
 ```
 
 上面为节省行数把板块标题和行并在一起，脚本原始输出每个板块之间有分隔线、每行一项。
@@ -280,8 +295,9 @@ session 01a25f8c (pi) · newest session · read-only  [button:refresh] Refresh
   形态下保留，别把它当通用字段。
 - **`agent.status.changed` 自带 `sessionId` 和 `terminalId`**，且不被路径剥离；但它会发给所有订阅了的面板，
   必须用 `terminalId` 过滤，否则会把别的项目的 agent 当成自己的。
-- **不要按 harness 挑最新会话**。MC 的库里多个 harness 混写，按 harness 挑会把这个 harness 的旧会话钉死，
-  而真正在写的是另一个。按 `last_response_time` 全库取最新才对。
+- **永远不要在没有宿主指认时挑一个会话显示**。任何「取最新一行」的规则（按时间、按 harness、按项目）都是
+  在赌「机器上最后被写的会话 = 你眼前的会话」，而这两件事在切换项目、别的 agent 刚回过话、多个 harness 混写
+  时立刻分叉。面板对此的正确答案是「没有会话」加原因，不是另一个会话的数字。
 - `events.subscribe` 只有 panel / editor 能调（worker 没有），worker 要事件得写 `contributes.events`。
   本插件不用后者：面板订阅事件、再 `plugin.request('mc.refresh')` 让 worker 重读，路径更短。
 - 新增能力（这次加了 `workspace:read`）要重新批准插件：已安装的插件仍是旧 manifest 的授权集，
