@@ -13,13 +13,14 @@ src/mc/              ── 数据层：照抄 Magic Context 的读库代码，�
   m0.mjs             cached_m0/m1 里各块的分块 token 归属
   config.mjs         读 MC 自己的 magic-context.jsonc（阈值、history budget、cache TTL）
   text.mjs           状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
-  snapshot.mjs       把上面两层接起来，出面板要的 JSON
+  snapshot.mjs       把上面两层接起来，出面板要的 JSON；`buildChoices` 出会话列表
   test-fixture.mjs   造一个同形状的临时库
 src/panel/           ── 渲染层：orca 侧 ──
   panel.mjs          面板 UI（orca components + `h()`），只画 view，不认识 SQLite
   render.mjs         真渲染器：把 `orca` 解析成替身模块，直接执行 panel.mjs，输出文本（无转译）
-src/host.mjs         问 orca「聚焦的 agent 是哪个」（agents.list → sessionId，harness 无关）
+src/host.mjs         问 orca 这个工作区有哪些 agent（agents.list → 每个的 sessionId）
 src/event-scope.mjs  判一个 agent 事件是不是本工作区的（workspaceListId 比对，三值）
+src/host-session.mjs 把宿主给的 session id 归一化成库里那个键（pi 报的是转录文件路径）
 src/protocol.ts      面板 ↔ worker 的消息类型（含 MC 视图的 View 形状）
 scripts/render-panel.mjs  拿真实库把面板画一遍（验收用）
 ```
@@ -125,12 +126,17 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 
 宿主怎么给这个 id，按可用性依次：
 
-1. **`agent.status.changed` 事件里的 `sessionId`**（agent 自己的会话 id）。这是最准的，也是唯一不依赖
-   `agent:read` 的路径：面板把 id 交给 worker，worker 精确查 `session_meta`，连 `agents.list` 都不问。
-2. **`orca.agents.list({ workspaceId })`**（需 `agent:read`）：首读还没收到事件时用。面板给了 `terminalIds`
-   就只接受 `terminalId` 落在其中的行——面板会收到**所有**工作区的 agent 事件，而 Orca 只回答「聚焦工作区」，
-   不校验就会把别的项目的 agent 当成自己的。同一次答复里有多个（多开 pane）时，正在干活的
-   （working / blocked / waiting）优先，同档取 `stateStartedAt` 最新。
+1. **你点的那一个**：工作区里有多个会话时面板列出它们，选中后按工作区的 id 记住（见下节「一个工作区多个
+   会话」）。这是唯一能与「你正看着哪个」对齐的来源，因为宿主 API 答不出焦点。
+2. **`agent.status.changed` 事件里的 `sessionId`**（agent 自己的会话 id）。面板把 id 交给 worker，worker 用它
+   精确查 `session_meta`。
+3. **`orca.agents.list({ workspaceId })`**（需 `agent:read`）的自动答复：正在干活的（working / blocked /
+   waiting）优先，同档取 `stateStartedAt` 最新。面板给了 `terminalIds` 就只接受 `terminalId` 落在其中的行
+   ——面板会收到**所有**工作区的 agent 事件，而 Orca 只回答「聚焦工作区」，不校验就会把别的项目的 agent 当成
+   自己的。
+
+`agents.list` **每次读都问**，即使事件已经给了 id：会话列表要用它，而「选中的会话是否还在这个工作区」也只有
+它答得出（一次本地调用，不读库）。
 
 拿到 id 之后还有一步，否则上面两条都白做：**宿主说的 `sessionId` 不是这张表的键**。Orca 文档里
 `agent.status.changed.sessionId` 是「`agent.resume` 取的 id」，而 pi 的这条 id 是会话转录文件的**完整路径**：
@@ -163,7 +169,42 @@ C:\Users\shay\.pi\agent\sessions\--C--Users-shay--\2026-12-12T13-00-32-205Z_01a2
 - `agents=0/0/0` → `agents.list` 没答（未授权或旧宿主）；
 - `agents=3/0/0` → 有 agent 行，但 Orca 不知道它们的会话（pane 是手动起的）；
 - `agents=3/3/0` → 有会话，但没有一个属于这个面板的 pane（`terminalIds` 没送到，或面板在别的工作区）；
-- `(event)` 而不是 `agents=a/b/c` → 这次用的是事件里的 `sessionId`，没问 `agents.list`。
+- 结尾还有 `picked=<短 id>` 时，这次显示的是你选的会话，不是自动答复。
+
+### 一个工作区多个会话：显式选择
+
+宿主 API 缺一样东西：**「你正看着哪个会话」**。核过的现状（orca 1.4.295）：
+
+| 想问的 | 现状 |
+| --- | --- |
+| `events.subscribe` 有哪些事件 | 只有 `workspace.created` / `workspace.removed` / `agent.status.changed` / `workspace.changed` / `editor.typography.changed`，没有焦点事件 |
+| `PanelContext` 里有没有本 pane/本会话 | 只有 `{ subscriptions, signal, visible, panel: { id } }` |
+| `agents.list` 的行有没有 focused 标记 | 每行是 `terminalId / title / agent / state / stateStartedAt / sessionId / task`，没有 |
+
+所以同一个工作区里挂两个会话时，自动规则只能在「正在跑的 / 起得最晚的」里挑。切到一个空闲会话不产生任何
+信号——面板只能继续显示另一个的数字，或者空着说「没有会话」。这不是实现没写对，是这套 API 答不出这个问题。
+
+上游已有同症状的 issue：stablyai/orca#55425（`agents.focused()` + `agent.focused` 事件 + 挂在
+`workspace.changed` 上的 `context.focusedAgent`）。在它落地之前，插件把选择权交回给人：
+
+- **出现条件**：`agents.list` 里这个工作区有**多于一个**带会话的 agent。只有一个时不显示——按它和不按它
+  结果一样，多一次点击没有意义。
+- **形状**（`buildChoices`，`src/mc/snapshot.mjs`）：`{ selected, automatic, current, rows[] }`，每行是
+  `{ id, shortId, title, agent, state, written }`。`written` 三态：`true` 有行、`false` 没有、
+  `null` 库读不到——「读不到」不许说成「没有」。
+- **`[current]` 只有一处**：`current` 是**正在显示**的会话（`status.session.sessionId`，不是想查的那个 id），
+  所以有选择时标记落在被选行，没有选择时落在自动答复那一行。`Automatic` 行只在什么都没有显示时才带标记。
+- **记住**：`storage:own`，键 `session-choice/<workspaceListId>`，值是 `{ sessionId }`。按**列出的**工作区 id
+  记（`folder:…` / `identity:…`），不按带路径的原始 id：后者在每个 checkout 上都不一样，等于不记。同一个面板
+  切到另一个项目不会带走上一个项目的选择，切回来还是原来那个。
+- **结束条件只有两个**：那个会话从 `agents.list` 里消失（pane 关了），或者点了 `Automatic`。事件到达**不**结束
+  它——否则就退回「谁最后说话谁赢」，而那正是这次要修的东西。判断「消失」时要求 `agents.list` 真的答过
+  （`answered: true`）：一次失败的调用不构成「这个会话没了」。
+- 选择按 `sessionId` 的归一化形态存（`src/host-session.mjs` 的第 1 条候选），与查库用的键同一个，所以选择
+  与「查得到这一行」不会各说各话。
+
+`mc.select` 请求（`{ workspaceId?, sessionId: string | null }`）同时做三件事：记下来、把这个 panel 的工作区
+与「不再跟随事件」告诉 worker、立刻重读一次。这就是为什么点一下会立即切换，而不是等下一次轮询。
 
 ### 事件属于哪个工作区（`src/event-scope.mjs`）
 
@@ -296,6 +337,11 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 26 | 同一个宿主方法连续失败只记一行，恢复时再记一行 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」（4 次轮询 1 行、换错误 1 行、恢复 1 行）；把 `logHostTrouble` 的去重判断删掉立刻变红 |
 | 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 98/98；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
 | 28 | 数据库默认路径的用例在 Windows 上也成立（期望值不再写死 `/`） | ✅ `src/mc/read.test.mjs`：期望值改用 `join()`，并加一条 `home` 带尾分隔符不得出现 `//` 的断言；把实现改成手写 `${home}/${rel}` → 在 Linux 上也立刻变红（`/home/x//.local/…`）。另用 win32 版 `join` 跑 probe 复核：实现与期望都得到 `C:\Users\shay\.local\share\…`，而旧写法得到 `C:\Users\shay/.local/share/…`，正是 Windows 上那条失败 |
+| 29 | 一个工作区两个会话时出现会话列表；只有一个时不出现 | ✅ `src/mc/snapshot.test.mjs`「the session list appears only when there is more than one session to choose」、`src/panel/choices.test.mjs`「one session is not a choice…」、`src/worker.test.mjs` 两例；把 `buildChoices` 的条件放宽到 `rows.length > 0` → 单元测试红 |
+| 30 | 选中的会话压过自动答复，也压过事件 | ✅ `src/worker.test.mjs`「a pick beats the automatic answer」（选中后再发一个指向另一会话的事件，面板不换）；把 `agent` 的三元改成就用 `hint.sessionId` → 2 例红 |
+| 31 | 选择只在会话消失或点 Automatic 时结束，且每个工作区各记各的 | ✅ `src/worker.test.mjs`「a choice ends when that session leaves the workspace, and only then」「a choice belongs to the workspace it was made in」；去掉消失判断 → 1 例红，把存储键写成常量 → 3 例红 |
+| 32 | 重启后选择还在（按 `workspaceListId` 存在 `storage:own` 里） | ✅ `src/worker.test.mjs`「a remembered choice is read back when the worker starts again」（换一个 fake 宿主，只带上一个的存储）；同一用例也断言存的就是 `session-choice/folder:w1` |
+| 33 | 面板列表：只有一处 `[current]`、点行发出的是该会话的库 id、点 Automatic 发 `null`、库读不到标 `could not check` 而不是 `not in Magic Context yet` | ✅ `src/panel/choices.test.mjs` 五例 + `src/mc/snapshot.test.mjs` 的 `written` 三态例；把 `Automatic` 行的 `current` 改回 `selected === null` → 出现两个标记，用例红；把 `selectSession(row.id)` 改成 `row.shortId` → 用例红。真实库跑过一遍渲染：3 个真会话、`written` 全为 `true`、标记落在被选行 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -413,6 +459,11 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   而不是 1400，写用例时别按净字数断言。
 - `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
   按工程路径去查会查不到、误报版本 0。
+- **「当前」这种标记，一行只能有一个**。会话列表最初把 `Automatic` 行标为 `selected === null` 时也加
+  `current`，而没选中时自动答复**本身就是一个会话行**——于是两行都带着「就是这一个」的标记，人看不出下面的
+  数字属于谁。渲染测试第一次跑就抓到了（断言 `[item] Automatic —` 匹配不上，实际输出里是
+  `[item] [current] Automatic —`）。规则改成：`current` 指向**正在显示的会话**，`Automatic` 行只在什么都没
+  有显示时才带标记。
 - **测试里别自己拼路径**。`resolveDbPath` 用 `join()`，用例的期望值却写成 `` `${home}/${rel}` ``：Linux 上两边
   都是 `/`，全绿；Windows 上实现给反斜杠、期望给正斜杠，必挂。规则：期望值用**和实现同一个函数**算
   （`join(home, DB_RELATIVE_PATH)`），再补一条「`home` 带尾分隔符时不得出现 `//`」——后者在 POSIX 上也有牙齿，

@@ -20,6 +20,14 @@
 /** A state that means the agent is doing something now, so it outranks an idle sibling. */
 const LIVE_STATES = new Set(['working', 'blocked', 'waiting'])
 
+/** One `agents.list` row reduced to what the panel shows and Magic Context can be asked about. */
+const shape = (row) => ({
+  sessionId: row.sessionId,
+  agent: typeof row.agent === 'string' ? row.agent : null,
+  state: typeof row.state === 'string' ? row.state : null,
+  title: typeof row.title === 'string' ? row.title : null
+})
+
 /**
  * The agent of one workspace, preferring one that is working over one that is done, then the one
  * that started last. `null` when the host cannot say.
@@ -36,7 +44,12 @@ export async function focusedAgent(call, { workspaceId = null, terminalIds = nul
   if (answer === undefined) {
     // The caller's `call` already logged why (no such method, not granted, or it threw): the panel
     // still works from the agent events, so this only changes the diagnostic line.
-    return { agent: null, diagnostics: { rows: 0, withSession: 0, matched: 0, error: 'agents.list did not answer' } }
+    return {
+      agent: null,
+      own: [],
+      answered: false,
+      diagnostics: { rows: 0, withSession: 0, matched: 0, error: 'agents.list did not answer' }
+    }
   }
   const usable = agents.filter(
     (agent) => typeof agent?.sessionId === 'string' && agent.sessionId.length > 0
@@ -51,7 +64,7 @@ export async function focusedAgent(call, { workspaceId = null, terminalIds = nul
     matched: own.length
   }
   if (own.length === 0) {
-    return { agent: null, diagnostics }
+    return { agent: null, own, answered: true, diagnostics }
   }
   const live = own.filter((agent) => LIVE_STATES.has(agent.state))
   const pool = live.length > 0 ? live : own
@@ -59,12 +72,12 @@ export async function focusedAgent(call, { workspaceId = null, terminalIds = nul
     (agent.stateStartedAt ?? 0) > (best.stateStartedAt ?? 0) ? agent : best
   )
   return {
-    agent: {
-      sessionId: newest.sessionId,
-      agent: typeof newest.agent === 'string' ? newest.agent : null,
-      state: typeof newest.state === 'string' ? newest.state : null,
-      title: typeof newest.title === 'string' ? newest.title : null
-    },
+    agent: shape(newest),
+    // Every agent of this workspace with a session, so the panel can offer the ones the heuristic
+    // did not pick. The heuristic is only a default; which of them the person is looking at is not
+    // something this Orca can say (agents.list carries no focus).
+    own: own.map(shape),
+    answered: true,
     diagnostics
   }
 }

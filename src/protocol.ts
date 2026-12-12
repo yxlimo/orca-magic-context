@@ -95,6 +95,36 @@ export type Snapshot = {
   notice: { code: string; message: string } | null
   /** The status view the panel draws; null when there is no session to describe. */
   view: View | null
+  /**
+   * The sessions of this workspace, when the person has to pick one; null when there is nothing to
+   * choose. Orca's plugin API cannot say which session is focused (`agents.list` has no focus flag
+   * and events only name whatever changed), so a workspace holding several sessions has no correct
+   * automatic answer — the list puts that choice where it belongs.
+   */
+  choices: Choices | null
+}
+
+/** One session the panel can switch to. */
+export type Choice = {
+  /** Magic Context's id for the session, the one the database is keyed by. */
+  id: string
+  shortId: string
+  /** The pane's title, as Orca shows it; null when Orca has no title for it. */
+  title: string | null
+  agent: string | null
+  state: string | null
+  /** Whether Magic Context has a row for this session; null when the database could not be asked. */
+  written: boolean | null
+}
+
+export type Choices = {
+  /** The id the person picked, or null while the automatic answer stands. */
+  selected: string | null
+  /** What the automatic rule picks: the agent that is working, else the newest one. */
+  automatic: string | null
+  /** The session being shown now. */
+  current: string | null
+  rows: Choice[]
 }
 
 /**
@@ -110,6 +140,12 @@ export type SnapshotRequest = {
   terminalIds?: string[]
 }
 
+/** The person picking a session in the panel. `sessionId: null` goes back to the automatic answer. */
+export type SelectRequest = {
+  /** The workspace the choice belongs to; the worker falls back to the one it already knows. */
+  workspaceId?: string
+  sessionId: string | null
+}
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginRequests {
@@ -117,6 +153,11 @@ declare module 'orca' {
     'mc.snapshot': { input: SnapshotRequest; output: Snapshot }
     /** Reads the database again now, answers with the new snapshot and pushes it to every panel. */
     'mc.refresh': { input: SnapshotRequest; output: Snapshot }
+    /**
+     * Picks the session to show (`sessionId: null` goes back to the automatic answer). Outranks both
+     * the automatic rule and incoming events, and is remembered per workspace.
+     */
+    'mc.select': { input: SelectRequest; output: Snapshot }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginPanelEvents {

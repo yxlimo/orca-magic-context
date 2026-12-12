@@ -18,6 +18,8 @@ import {
   // The classic element factory: this file is plain ESM, so JSX (which Orca compiles to `jsx`/`jsxs`
   // imports from `orca`) is not available — `h` is the same factory, called directly.
   h,
+  List,
+  ListItem,
   on,
   plugin,
   Progress,
@@ -36,6 +38,14 @@ import { agentEventScope } from '../event-scope.mjs'
 const snapshot = atom('snapshot')
 /** Set only when the worker could not be reached at all, which is not the same as a bad read. */
 const requestError = atom('requestError')
+
+/**
+ * What this panel knows about itself: its workspace, its terminals, and the session an event named.
+ *
+ * It lives at module scope because the component reads the workspace id to send a choice with it;
+ * `setup` is the only writer.
+ */
+let hint = {}
 
 /**
  * Asks the worker for a snapshot, telling it what this panel is looking at.
@@ -65,6 +75,30 @@ async function load(name, hint = {}) {
       input.terminalIds = hint.terminalIds
     }
     set(snapshot, await plugin.request(name, input))
+    set(requestError, null)
+  } catch (error) {
+    set(requestError, error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * Picks the session the panel shows, or goes back to the automatic answer with `null`.
+ *
+ * A pick is kept by the worker, per workspace, and outranks the agent events: this panel cannot
+ * tell which session the person is looking at (Orca gives a frame neither its workspace nor its
+ * pane), so the only trustworthy answer is the one the person gave. It also drops the session id
+ * an event had named, so going back to automatic really is automatic.
+ */
+async function selectSession(sessionId) {
+  const input = { sessionId: sessionId ?? null }
+  if (typeof hint.workspaceId === 'string') {
+    input.workspaceId = hint.workspaceId
+  }
+  if (sessionId === null) {
+    hint = { ...hint, sessionId: undefined }
+  }
+  try {
+    set(snapshot, await plugin.request('mc.select', input))
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
@@ -105,8 +139,8 @@ export function setup(ctx) {
   void load('mc.snapshot')
   ctx.subscriptions.push(plugin.on('mc.snapshot', (next) => set(snapshot, next)))
 
-  // What this panel knows: its workspace and, from the agent events, the session id itself.
-  let hint = {}
+  // `hint` (module scope) is what this panel knows: its workspace and, from the agent events, the
+  // session id itself.
 
   // The workspace this panel lives in, and every move to another one. Orca delivers the current
   // answer as soon as this subscription exists — `{ context }`, where the raw workspace id has been
@@ -234,6 +268,58 @@ function breakdown(rows) {
   )
 }
 
+/** What a row says under its title: the id this database uses, its state, and whether it is there. */
+function choiceDescription(row) {
+  const parts = [row.shortId]
+  if (row.state !== null) {
+    parts.push(row.state)
+  }
+  // `null` is "could not ask", which must not read like "Magic Context has no such session".
+  if (row.written === false) {
+    parts.push('not in Magic Context yet')
+  } else if (row.written === null) {
+    parts.push('could not check')
+  }
+  return parts.join(' · ')
+}
+
+/**
+ * The session list, when this workspace holds more than one session.
+ *
+ * Orca cannot say which one the person is looking at, so with several of them the panel would
+ * otherwise have to guess — and a guess that silently changes to whoever ran last is worse than
+ * asking. Choosing is therefore the person's job, and "Automatic" is its own row so the choice can
+ * be undone without waiting for the picked session to disappear.
+ */
+function choicesBlock(choices) {
+  const automaticRow = h(ListItem, {
+    title: 'Automatic',
+    description:
+      choices.automatic === null
+        ? 'the agent that is working, else the newest one'
+        : `follow the agent that is working (${choices.automatic.slice(0, 8)})`,
+    // Only one row may carry the marker: it says which session the numbers below describe. With no
+    // pick that is a session row (the automatic answer), so marking this one too would point at two.
+    current: choices.current === null,
+    onPress: () => void selectSession(null)
+  })
+  return h(Stack, { gap: 'xs' }, [
+    h(Text, { muted: true, size: 'xs', weight: 'medium' }, ['Sessions in this workspace']),
+    h(List, { label: 'Sessions' }, [
+      automaticRow,
+      ...choices.rows.map((row) =>
+        h(ListItem, {
+          key: row.id,
+          title: row.title ?? row.shortId,
+          description: choiceDescription(row),
+          current: row.id === choices.current,
+          onPress: () => void selectSession(row.id)
+        })
+      )
+    ])
+  ])
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const failure = read(requestError)
@@ -282,6 +368,9 @@ export default function Panel() {
     const notice = data.notice
     return h(Stack, { gap: 'md' }, [
       header,
+      // The list belongs here most of all: this is the state where the automatic answer found
+      // nothing, and the workspace may still hold the session the person wants.
+      data.choices === null ? null : choicesBlock(data.choices),
       h(EmptyState, {
         icon: 'info',
         title:
@@ -297,6 +386,9 @@ export default function Panel() {
   const view = data.view
   return h(Stack, { gap: 'md' }, [
     header,
+    // When this workspace holds several sessions, which one these numbers describe is the person's
+    // call: the list sits above them so it is obvious the numbers below belong to the marked row.
+    data.choices === null ? null : choicesBlock(data.choices),
     h(Stack, { gap: 'xs' }, [
       h(Row, { justify: 'between', align: 'center' }, [
         h(Text, { size: 'sm', tone: panelTone(view.headline.left.tone), weight: 'medium' }, [

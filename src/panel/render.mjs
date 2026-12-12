@@ -101,6 +101,8 @@ export const Button = (props) => node('Button', props, ...(props.children ?? [])
 export const IconButton = (props) => node('IconButton', props)
 export const Stack = (props) => node('Stack', props, ...(props.children ?? []))
 export const Row = (props) => node('Row', props, ...(props.children ?? []))
+export const List = (props) => node('List', props, ...(props.children ?? []))
+export const ListItem = (props) => node('ListItem', props, ...(props.children ?? []))
 `
 
 /**
@@ -191,6 +193,20 @@ function renderNode(node, depth, out) {
       }
       return
     }
+    case 'List':
+      for (const child of children) {
+        renderNode(child, depth, out)
+      }
+      return
+    case 'ListItem': {
+      // `current` is Orca's marker for the selected row; the text keeps it so a test can tell which
+      // session the panel thinks it is showing, and `onPress` stays in the tree for `press()`.
+      const marker = props.current === true ? '[current] ' : ''
+      const line = `${marker}${props.title ?? ''}`
+      const detail = typeof props.description === 'string' ? ` — ${props.description}` : ''
+      out.push(`${'  '.repeat(depth)}[item] ${line}${detail}`)
+      return
+    }
     case 'Stack':
       for (const child of children) {
         renderNode(child, depth, out)
@@ -206,6 +222,26 @@ function renderNode(node, depth, out) {
         renderNode(child, depth, out)
       }
   }
+}
+
+/** The first `ListItem` with this title, anywhere in the tree; null when there is none. */
+function findItem(tree, title) {
+  if (tree === null || tree === undefined || typeof tree !== 'object') {
+    return null
+  }
+  if (Array.isArray(tree)) {
+    for (const child of tree) {
+      const found = findItem(child, title)
+      if (found !== null) {
+        return found
+      }
+    }
+    return null
+  }
+  if (tree.type === 'ListItem' && tree.props?.title === title) {
+    return tree
+  }
+  return findItem(tree.children ?? [], title)
 }
 
 /** Turns whatever the panel's component returned into the lines a person would read. */
@@ -248,6 +284,20 @@ export async function mountPanel({ initial = {}, requestHandler = null, setup = 
   }
   return {
     render: () => renderToText(panel.default()),
+    /** The component tree itself, for tests that need a control rather than the text it draws. */
+    tree: () => panel.default(),
+    /**
+     * Presses the `ListItem` whose title is `title`, the way a person would click it. A missing row
+     * throws instead of doing nothing: a selector that stopped rendering must fail the test that
+     * relies on it.
+     */
+    press: (title) => {
+      const found = findItem(panel.default(), title)
+      if (found === null) {
+        throw new Error(`no session row titled ${JSON.stringify(title)} in the panel`)
+      }
+      return found.props.onPress()
+    },
     emit: shim.emit,
     requests: shim.requests,
     subscriptions,

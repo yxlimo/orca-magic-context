@@ -66,6 +66,9 @@
     },
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
     }
   ]
 }

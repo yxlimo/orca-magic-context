@@ -12,9 +12,9 @@
 
 import { focusedAgent } from '../src/host.mjs'
 import { sessionIdsFor } from '../src/host-session.mjs'
-import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
+import { readStatus, resolveDbPath, writtenSessions } from '../src/mc/read.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
-import { buildSnapshot } from '../src/mc/snapshot.mjs'
+import { buildChoices, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
 
 /** The status bar item this worker updates; it matches `contributes.statusBarItems[0].id`. */
@@ -206,6 +206,62 @@ export default async function activate(orca) {
 
 
   /**
+   * The session a person picked for a workspace, or null while the automatic answer stands.
+   *
+   * Orca's plugin API cannot say which session the person is looking at — `agents.list` carries no
+   * focus, and `agent.status.changed` only names whatever moved last — so a workspace with several
+   * sessions has no correct automatic answer. The choice is kept per workspace, keyed by the id
+   * Orca lists (`folder:…`/`identity:…`, never the raw path-bearing id), and only an explicit pick
+   * or a workspace move changes it: an incoming agent event must not, which is what "whoever spoke
+   * last wins" looked like.
+   *
+   * Kept in memory as well as in the store, so a missing `storage:own` grant costs persistence but
+   * not the feature, and a database read never waits on a store round-trip.
+   */
+  const selections = new Map()
+  const selectionsLoaded = new Set()
+  const selectionKey = (workspaceId) => `session-choice/${workspaceId}`
+
+  async function selectionFor(workspaceId) {
+    const key = workspaceId ?? ''
+    if (!selectionsLoaded.has(key)) {
+      selectionsLoaded.add(key)
+      const answer = workspaceId === null ? undefined : await hostCall('storage.get', { key: selectionKey(workspaceId) })
+      const stored = answer?.value?.sessionId
+      selections.set(key, typeof stored === 'string' && stored !== '' ? stored : null)
+    }
+    return selections.get(key) ?? null
+  }
+
+  /** Records a choice (or clears it) and persists it when the workspace has an id to persist under. */
+  async function choose(workspaceId, sessionId, why) {
+    const key = workspaceId ?? ''
+    selections.set(key, sessionId)
+    selectionsLoaded.add(key)
+    if (workspaceId === null) {
+      // Nothing to key the choice by: it holds for this process, and the log says so rather than
+      // pretending the choice will survive a restart.
+      log(
+        `mc: session choice ${sessionId === null ? 'cleared' : `= ${sessionId.slice(0, 8)}`} for no` +
+          ` named workspace (${why}); Orca did not name one, so it is not remembered`
+      )
+      return sessionId
+    }
+    await hostCall('storage.set', {
+      key: selectionKey(workspaceId),
+      value: sessionId === null ? null : { sessionId }
+    })
+    log(
+      `mc: session choice ${sessionId === null ? 'cleared' : `= ${sessionId.slice(0, 8)}`}` +
+        ` for ${workspaceId} (${why})`
+    )
+    return sessionId
+  }
+
+  /** The id the automatic rule picked, in the form this database uses; null when it picked nothing. */
+  const automaticId = (listed) => sessionIdsFor(listed?.agent?.sessionId)[0] ?? null
+
+  /**
    * One read, never throwing: a missing or unreadable database becomes a snapshot with `ok: false`.
    * The connection is opened and closed per read, so a database Magic Context renames or replaces
    * shows up as a failed read on the next poll instead of a handle onto the old file.
@@ -215,11 +271,36 @@ export default async function activate(orca) {
    */
   async function read(why) {
     const dbPath = resolveDbPath(settings.dbPath)
-    // The panel's own agent event is the exact answer; `agents.list` is the fallback, and the
-    // diagnostics say why it had nothing — an untracked pane and a denied call look the same there.
-    const listed = hint.sessionId === null ? await focusedAgent(hostCall, hint) : null
-    const agent = hint.sessionId === null ? listed?.agent ?? null : { sessionId: hint.sessionId }
+    // Always asked, even when an event already named the session: this answer is what the session
+    // list is built from, and it is how a choice that left the workspace gets noticed. It is a call
+    // on this machine, not a database read.
+    const listed = await focusedAgent(hostCall, hint)
     const found = listed?.diagnostics ?? null
+    // Magic Context keys on its own id, and Orca may name a session by a transcript path (pi does).
+    // Every row is reduced to the id this database uses, so a choice, a row and a lookup agree.
+    const own = []
+    for (const row of listed?.own ?? []) {
+      const id = sessionIdsFor(row.sessionId)[0] ?? null
+      if (id !== null && !own.some((seen) => seen.sessionId === id)) {
+        own.push({ ...row, sessionId: id })
+      }
+    }
+    let selection = await selectionFor(hint.workspaceId)
+    // A choice ends when its session leaves the workspace — not when an event says something else.
+    // Only an answer that actually listed the workspace can end it: a failed call proves nothing.
+    if (
+      selection !== null &&
+      listed?.answered === true &&
+      !own.some((row) => row.sessionId.toLowerCase() === selection.toLowerCase())
+    ) {
+      selection = await choose(hint.workspaceId, null, 'that session is no longer in this workspace')
+    }
+    const agent =
+      selection !== null
+        ? { sessionId: selection }
+        : hint.sessionId !== null
+          ? { sessionId: hint.sessionId }
+          : (listed?.agent ?? null)
     // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
     // file's path), so the lookup gets every form of the one id the host named.
     const ids = sessionIdsFor(agent?.sessionId)
@@ -236,15 +317,31 @@ export default async function activate(orca) {
       `${hint.workspaceId === '-' ? '-' : (hint.workspaceId ?? '-')}` +
       ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
       ` => ${agentLabel}` +
-      (found === null ? ' (event)' : ` agents=${found.rows}/${found.withSession}/${found.matched}`) +
-      (found?.error === undefined ? '' : ` ${found.error}`)
+      ` agents=${found?.rows}/${found?.withSession}/${found?.matched}` +
+      (found?.error === undefined ? '' : ` ${found.error}`) +
+      (selection === null ? '' : ` picked=${selection.slice(0, 8)}`)
     if (agentLineNow !== agentLine) {
       agentLine = agentLineNow
       log(`mc: workspace ${agentLineNow}`)
     }
-    const status = readStatus(dbPath, { sessionId: ids[0] ?? null, aliases: ids.slice(1) })
+    const asked = ids[0] ?? null
+    const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
+    // The list exists only when there is something to choose, and `current` is the session actually
+    // on screen — not the id that was asked for, which may have no row yet. Asking the database
+    // which rows exist is a second read, so it waits until a list exists at all.
+    const choosing = { rows: own, selected: selection, automatic: automaticId(listed) }
+    const resolved = status.ok ? (status.session?.sessionId ?? null) : null
+    let choices = buildChoices({ ...choosing, resolved })
+    if (choices !== null) {
+      choices = buildChoices({
+        ...choosing,
+        resolved,
+        written: writtenSessions(dbPath, own.map((row) => row.sessionId))
+      })
+    }
     snapshot = buildSnapshot(status, Date.now(), {
-      version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+      version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
+      choices
     })
 
     const line = snapshot.ok ? null : snapshot.error
@@ -448,6 +545,39 @@ export default async function activate(orca) {
     }
     schedule()
     log(`mc: mc.refresh answered panel=${panelLabel(context)}`)
+    return snapshot
+  })
+
+  /**
+   * The person picked a session in the panel (or asked for the automatic answer again, with null).
+   *
+   * A pick is not a hint: it outranks both the automatic rule and any event, and it outlives the
+   * request. Reading again here is what makes the panel switch immediately instead of on the next
+   * poll.
+   */
+  orca.panels.handle('mc.select', async (input, context) => {
+    subscribe(context)
+    await refreshSettings()
+    const workspaceId =
+      typeof input?.workspaceId === 'string' && input.workspaceId !== ''
+        ? input.workspaceId
+        : hint.workspaceId
+    const asked = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
+    // The panel sends the id this database uses; normalising again costs nothing and keeps a
+    // hand-sent path-shaped id from becoming a choice that never matches.
+    const sessionId = asked === '' ? null : (sessionIdsFor(asked)[0] ?? asked)
+    // A pick also says which workspace this panel is in, and that it is no longer following the
+    // session an event named: without the first, the choice would be stored under one workspace and
+    // looked up under another; without the second, going back to automatic would stay pinned.
+    hint = { workspaceId: workspaceId ?? hint.workspaceId, sessionId: null, terminalIds: hint.terminalIds }
+    await choose(workspaceId, sessionId, 'picked in the panel')
+    await read('mc.select')
+    await publishStatusBar()
+    if (panels.size > 0) {
+      orca.panels.post('mc.snapshot', snapshot)
+    }
+    schedule()
+    log(`mc: mc.select answered panel=${panelLabel(context)} choice=${sessionId ?? 'automatic'}`)
     return snapshot
   })
 

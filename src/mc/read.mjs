@@ -509,3 +509,39 @@ export function readStatus(path, options = {}) {
     }
   }
 }
+
+/**
+ * Which of these sessions Magic Context has a row for, so the panel can mark the ones it has not
+ * written yet instead of offering a choice that shows nothing.
+ *
+ * Separate from `readStatus` because it answers about sessions other than the one on screen: the
+ * panel's session picker lists what Orca knows, and only this database can say which of those are
+ * real here. Ids are compared case-insensitively, the way `readSessionRow` matches them, and a
+ * database that cannot be opened answers `null` — "cannot tell", which the panel draws as no marks
+ * at all rather than as "none of them exist".
+ */
+export function writtenSessions(path, sessionIds) {
+  const ids = (Array.isArray(sessionIds) ? sessionIds : []).filter(
+    (id) => typeof id === 'string' && id.length > 0
+  )
+  if (ids.length === 0) {
+    return new Set()
+  }
+  let db = null
+  try {
+    db = openReadOnly(path)
+    const placeholders = ids.map(() => '?').join(', ')
+    const rows = db
+      .prepare(`select session_id from session_meta where session_id in (${placeholders}) collate nocase`)
+      .all(...ids)
+    return new Set(rows.map((row) => String(row.session_id).toLowerCase()))
+  } catch {
+    return null
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // The connection is going out of scope either way.
+    }
+  }
+}
