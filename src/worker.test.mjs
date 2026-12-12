@@ -744,6 +744,83 @@ test('a choice ends when that session leaves the workspace, and only then', asyn
     cleanup()
   }
 })
+test('a failed agent list neither ends a choice nor blanks the list', async () => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  const agents = twoSessionWorkspace(dbPath)
+  const failing = { methods: ['agents.list'], message: 'no workspace has this id', now: false }
+  const orca = fakeOrca({ settings: { dbPath }, agents, failing })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.select')({ workspaceId: 'folder:w1', sessionId: SESSION }, panelContext)
+    const before = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] },
+      panelContext
+    )
+    assert.equal(before.choices.selected, SESSION)
+    assert.equal(before.choices.rows.length, 2)
+
+    // The agent list stops answering. It proves nothing about where that session went, so nothing
+    // may be concluded from it — and the rows a person is about to press must not disappear.
+    failing.now = true
+    for (let poll = 0; poll < 3; poll += 1) {
+      const during = await orca.handlers.get('mc.refresh')(
+        { workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] },
+        panelContext
+      )
+      assert.equal(during.choices.selected, SESSION, 'a failed call is not evidence the session left')
+      assert.equal(during.choices.rows.length, 2, 'the last answer it did give still stands')
+      assert.equal(during.session.shortId, SESSION.slice(0, 8))
+    }
+    assert.equal(orca.store.get('session-choice/folder:w1').sessionId, SESSION)
+    // Point 1 of the hand-over: always asking must not turn a lasting failure into log spam. The
+    // `picked=` segment lives in the workspace line, and that line is change-detected as a whole —
+    // so it may say a new thing once (the answer stopped coming) and then hold still.
+    assert.equal(orca.logs.filter((line) => line.includes('agents.list failed')).length, 1)
+    const workspaceLines = () => orca.logs.filter((line) => line.startsWith('mc: workspace')).length
+    const settled = workspaceLines()
+    for (let poll = 0; poll < 3; poll += 1) {
+      await orca.handlers.get('mc.refresh')({ workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] }, panelContext)
+    }
+    assert.equal(workspaceLines(), settled, 'a steady failure is not a new line every poll')
+
+    // Once it answers again and the session really is gone, the choice ends.
+    failing.now = false
+    agents.splice(0, 1)
+    const after = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:w1', terminalIds: ['t2'] },
+      panelContext
+    )
+    assert.equal(after.choices, null)
+    assert.equal(orca.store.get('session-choice/folder:w1'), null)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a choice made without a workspace is not ended by a list about some other workspace', async () => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  const agents = twoSessionWorkspace(dbPath)
+  // A third pane, so that dropping the first still leaves a list to check the choice against.
+  agents.push({ terminalId: 't3', title: 'third pane', agent: 'pi', state: 'done', sessionId: 'third-session' })
+  const orca = fakeOrca({ settings: { dbPath }, agents })
+  try {
+    await activate(orca)
+    // No workspace was ever named (the host never sent `workspace.changed`), so a choice can only be
+    // kept in memory and cannot be checked against an answer whose workspace is equally unknown:
+    // `agents.list` with no workspace answers about the focused one, which may be another project.
+    await orca.handlers.get('mc.select')({ sessionId: SESSION }, panelContext)
+    agents.splice(0, 1)
+    const after = await orca.handlers.get('mc.refresh')({}, panelContext)
+    assert.equal(after.choices.selected, SESSION, 'an unnamed list cannot prove the session left')
+    assert.equal(orca.store.has('session-choice/'), false, 'nothing is remembered without a workspace')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
 
 test('one session in the workspace is not a question, so there is no list', async () => {
   const { dbPath, cleanup } = tempDir()

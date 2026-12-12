@@ -221,6 +221,9 @@ export default async function activate(orca) {
   const selections = new Map()
   const selectionsLoaded = new Set()
   const selectionKey = (workspaceId) => `session-choice/${workspaceId}`
+  // Last answer that actually listed a workspace, kept per workspace so a failed call neither blanks
+  // the list nor borrows another workspace's rows.
+  let lastOwn = { workspaceId: null, rows: [] }
 
   async function selectionFor(workspaceId) {
     const key = workspaceId ?? ''
@@ -287,14 +290,21 @@ export default async function activate(orca) {
     }
     let selection = await selectionFor(hint.workspaceId)
     // A choice ends when its session leaves the workspace — not when an event says something else.
-    // Only an answer that actually listed the workspace can end it: a failed call proves nothing.
+    // Three guards, each one a way to not end it: a failed call proves nothing (`answered`), and an
+    // unnamed workspace means the answer may be about a different workspace than the choice's.
     if (
       selection !== null &&
       listed?.answered === true &&
+      hint.workspaceId !== null &&
       !own.some((row) => row.sessionId.toLowerCase() === selection.toLowerCase())
     ) {
       selection = await choose(hint.workspaceId, null, 'that session is no longer in this workspace')
     }
+    // The list outlives a failed call: one unanswered `agents.list` should not blank the row a person
+    // is about to press, and a failure is no reason to forget what the workspace held a moment ago.
+    if (listed?.answered === true) lastOwn = { workspaceId: hint.workspaceId, rows: own }
+    const rowsForList =
+      listed?.answered === true || lastOwn.workspaceId !== hint.workspaceId ? own : lastOwn.rows
     const agent =
       selection !== null
         ? { sessionId: selection }
@@ -329,14 +339,14 @@ export default async function activate(orca) {
     // The list exists only when there is something to choose, and `current` is the session actually
     // on screen — not the id that was asked for, which may have no row yet. Asking the database
     // which rows exist is a second read, so it waits until a list exists at all.
-    const choosing = { rows: own, selected: selection, automatic: automaticId(listed) }
+    const choosing = { rows: rowsForList, selected: selection, automatic: automaticId(listed) }
     const resolved = status.ok ? (status.session?.sessionId ?? null) : null
     let choices = buildChoices({ ...choosing, resolved })
     if (choices !== null) {
       choices = buildChoices({
         ...choosing,
         resolved,
-        written: writtenSessions(dbPath, own.map((row) => row.sessionId))
+        written: writtenSessions(dbPath, rowsForList.map((row) => row.sessionId))
       })
     }
     snapshot = buildSnapshot(status, Date.now(), {
