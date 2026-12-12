@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { readStatus } from './read.mjs'
-import { buildSnapshot } from './snapshot.mjs'
+import { buildChoices, buildSnapshot } from './snapshot.mjs'
 import { fixtureDb, PROJECT, SESSION, tempDir } from './test-fixture.mjs'
 
 const NOW = 1_700_000_180_000
@@ -260,4 +260,38 @@ test('a compacted session swaps to Magic Context`s knowledge view', (t) => {
     'Dreamer: last 5d ago',
     'Dreamer failing: curate'
   ])
+})
+
+test('the session list appears only when there is more than one session to choose', () => {
+  const one = [{ sessionId: SESSION, title: 'pi', agent: 'pi', state: 'working' }]
+  const two = [...one, { sessionId: 'other', title: 'oc', agent: 'opencode', state: 'done' }]
+
+  // One session, shown or not, needs no list: pressing the only row would change nothing.
+  assert.equal(buildChoices({ rows: one, resolved: SESSION }), null)
+  assert.equal(buildChoices({ rows: one, resolved: null }), null)
+  assert.equal(buildChoices({ rows: [], resolved: null }), null)
+
+  const twoRows = buildChoices({ rows: two, resolved: SESSION })
+  assert.equal(twoRows.rows.length, 2)
+  assert.equal(twoRows.current, SESSION)
+})
+
+test('a session the database could not be asked about is marked unknown, not missing', () => {
+  const rows = [
+    { sessionId: SESSION, title: 'pi', agent: 'pi', state: 'working' },
+    { sessionId: 'unwritten', title: 'oc', agent: 'opencode', state: 'done' }
+  ]
+
+  // `null` (could not read the database) and `false` (no row for it) are different sentences, and
+  // the panel must not turn one into the other.
+  const unknown = buildChoices({ rows, written: null, resolved: SESSION })
+  assert.deepEqual(
+    unknown.rows.map((row) => row.written),
+    [null, null]
+  )
+  const known = buildChoices({ rows, written: new Set([SESSION.toLowerCase()]), resolved: SESSION })
+  assert.deepEqual(
+    known.rows.map((row) => row.written),
+    [true, false]
+  )
 })

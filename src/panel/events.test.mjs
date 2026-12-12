@@ -1,8 +1,10 @@
 // The panel follows the conversation and the project it sits in.
 //
-// These drive the shipping `panel.tsx` through the `orca` stand-in: a test emits the events Orca
-// delivers and reads the requests the panel made. The bug this pins is that the panel used to read
-// once when it mounted and then never again, so every number on it froze.
+// These drive the shipping `panel.mjs` through the `orca` stand-in: a test emits the events Orca
+// delivers and reads the requests the panel made, using Orca's real payload shapes. Both shapes
+// matter — `workspace.changed` is `{ context }` with the raw workspace id stripped (it encodes the
+// path), and `agent.status.changed` carries the agent's own `sessionId`. A panel written against
+// guessed shapes reads nothing, shows one session forever, and looks like it is "not following".
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
@@ -30,74 +32,192 @@ function mount(requests = []) {
   })
 }
 
-test('the panel subscribes to the workspace and the agent it is showing', async () => {
-  const panel = await mount([])
-  const events = panel.subscriptions.length
-  assert.equal(events, 3, 'one plugin.on for pushes plus one per event')
+const workspace = (terminals, workspaceId) => ({
+  workspaceId,
+  branch: 'main',
+  displayName: 'project',
+  terminals: terminals.map((id) => ({ id }))
 })
 
-test('moving to another project asks the worker for that project`s session', async () => {
+const agentEvent = (overrides) => ({
+  workspaceId: null,
+  workspaceListId: null,
+  paneKey: 'pane-1',
+  state: 'working',
+  receivedAt: 1,
+  ...overrides
+})
+
+test('the panel subscribes to the workspace it is in, the agents in it, and the worker`s pushes', async () => {
+  const panel = await mount([])
+  assert.equal(panel.subscriptions.length, 3)
+})
+
+test('the workspace it is in arrives at once, as `{ context }` with terminals but no raw id', async () => {
   const requests = []
   const panel = await mount(requests)
   await panel.settle()
   requests.length = 0
 
-  await panel.emit('workspace.changed', {
-    workspaceId: 'ws-b',
-    branch: 'main',
-    displayName: 'project-b',
-    terminals: []
-  })
+  await panel.emit('workspace.changed', { context: workspace(['t-1', 't-2']) })
   await panel.settle()
 
-  assert.deepEqual(requests, [{ name: 'mc.refresh', input: { workspaceId: 'ws-b' } }])
+  assert.deepEqual(requests, [
+    { name: 'mc.refresh', input: { terminalIds: ['t-1', 't-2'] } }
+  ])
+})
+
+test('a workspace that does keep its id passes it on', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  requests.length = 0
+
+  // `identity:` and `folder:` workspaces are path-free, so Orca does not strip their id.
+  await panel.emit('workspace.changed', { context: workspace(['t-1'], 'folder:work') })
+  await panel.settle()
+
+  assert.deepEqual(requests, [
+    { name: 'mc.refresh', input: { workspaceId: 'folder:work', terminalIds: ['t-1'] } }
+  ])
 })
 
 test('the same workspace twice does not read twice', async () => {
   const requests = []
   const panel = await mount(requests)
   await panel.settle()
-  await panel.emit('workspace.changed', { workspaceId: 'ws-a', branch: 'main', displayName: 'a', terminals: [] })
+  await panel.emit('workspace.changed', { context: workspace(['t-1']) })
   await panel.settle()
   requests.length = 0
 
-  await panel.emit('workspace.changed', { workspaceId: 'ws-a', branch: 'main', displayName: 'a', terminals: [] })
+  await panel.emit('workspace.changed', { context: workspace(['t-1']) })
   await panel.settle()
 
   assert.deepEqual(requests, [])
 })
 
-test('an agent changing state makes the panel read again', async () => {
+test('an agent step in this workspace sends its session id down', async () => {
   const requests = []
   const panel = await mount(requests)
   await panel.settle()
-  await panel.emit('workspace.changed', { workspaceId: 'ws-a', branch: 'main', displayName: 'a', terminals: [] })
+  await panel.emit('workspace.changed', { context: workspace(['t-1']) })
   await panel.settle()
   requests.length = 0
 
-  await panel.emit('agent.status.changed', { workspaceId: 'ws-a', paneKey: 'p', state: 'working', receivedAt: 1 })
+  await panel.emit('agent.status.changed', agentEvent({ terminalId: 't-1', sessionId: '01a11101-c' }))
   await panel.settle()
 
-  assert.deepEqual(requests, [{ name: 'mc.refresh', input: { workspaceId: 'ws-a' } }])
+  assert.deepEqual(requests, [
+    { name: 'mc.refresh', input: { terminalIds: ['t-1'], sessionId: '01a11101-c' } }
+  ])
 })
 
-test('a burst of agent events collapses into one read, and keeps the workspace', async () => {
+test('an agent step in another workspace is ignored, not borrowed', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  await panel.emit('workspace.changed', { context: workspace(['t-1']) })
+  await panel.settle()
+  requests.length = 0
+
+  // Orca delivers agent events for every workspace's panes to a subscribed panel.
+  await panel.emit('agent.status.changed', agentEvent({ terminalId: 't-elsewhere', sessionId: 'theirs' }))
+  await panel.settle()
+
+  assert.deepEqual(requests, [])
+})
+
+test('a burst of agent events collapses into one read that still carries the session id', async () => {
   const requests = []
   const panel = await mount(requests)
   await panel.settle()
   requests.length = 0
 
-  // No workspace event yet: the agent event is the first thing that names one.
   for (const state of ['working', 'working', 'done']) {
-    await panel.emit('agent.status.changed', { workspaceId: 'ws-c', paneKey: 'p', state, receivedAt: 1 })
+    await panel.emit('agent.status.changed', agentEvent({ state, sessionId: '01a11101-c' }))
   }
   await panel.settle()
 
   assert.equal(requests.length, 1, 'three events must not mean three reads')
-  assert.deepEqual(requests[0], { name: 'mc.refresh', input: { workspaceId: 'ws-c' } })
+  assert.deepEqual(requests[0], { name: 'mc.refresh', input: { sessionId: '01a11101-c' } })
 })
 
-test('the first read names no workspace, so the worker answers for the focused one', async () => {
+test('an event whose `workspaceListId` is another workspace is dropped, whatever the pane says', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  // The panel is in `folder:c65c…` and knows its own id — this is the observed case: another
+  // workspace's agent answered ten seconds later and the panel showed that session's numbers.
+  await panel.emit('workspace.changed', { context: workspace(['t-1'], 'folder:c65ca09c-mine') })
+  await panel.settle()
+  requests.length = 0
+
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({
+      workspaceId: 'folder:c7167772-theirs',
+      workspaceListId: 'folder:c7167772-theirs',
+      // A pane id this panel has never heard of, and empty terminals is exactly how the bug looked.
+      terminalId: undefined,
+      sessionId: '01a26a57-3e4b-727c-805b-cac56780cf2c'
+    })
+  )
+  await panel.settle()
+
+  assert.deepEqual(requests, [], 'another workspace`s event must not reach the worker at all')
+})
+
+test('an identified workspace that cannot be compared drops the session, not the refresh', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  // A git workspace: Orca gives the panel `identity:<key>`, and this event carries no
+  // `workspaceListId`, so the raw id (a path) cannot be compared with it.
+  await panel.emit('workspace.changed', { context: workspace([], 'identity:repo-abc') })
+  await panel.settle()
+  requests.length = 0
+
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({
+      workspaceId: '/home/shay/other',
+      workspaceListId: undefined,
+      terminalId: undefined,
+      sessionId: 'someone-elses-session'
+    })
+  )
+  await panel.settle()
+
+  assert.deepEqual(requests, [
+    {
+      name: 'mc.refresh',
+      input: { workspaceId: 'identity:repo-abc', terminalIds: [], sessionId: null }
+    }
+  ])
+})
+
+test('a workspace move forgets the session that belonged to the old one', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  await panel.emit('workspace.changed', { context: workspace([], 'folder:one') })
+  await panel.settle()
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({ workspaceListId: 'folder:one', workspaceId: 'folder:one', sessionId: 'session-one' })
+  )
+  await panel.settle()
+  requests.length = 0
+
+  await panel.emit('workspace.changed', { context: workspace([], 'folder:two') })
+  await panel.settle()
+
+  assert.deepEqual(requests, [
+    { name: 'mc.refresh', input: { workspaceId: 'folder:two', terminalIds: [] } }
+  ])
+})
+
+test('the first read names nothing, so the worker answers for the focused workspace', async () => {
   const requests = []
   const panel = await mount(requests)
   await panel.settle()

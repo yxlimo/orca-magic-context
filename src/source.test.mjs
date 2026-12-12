@@ -46,3 +46,90 @@ test('the worker never opens the database itself: it goes through the read modul
   // The copied Magic Context layer is the only thing that touches the database.
   assert.match(worker, /from '\.\.\/src\/mc\/read\.mjs'/)
 })
+
+test('the worker only reaches the orca members the worker API actually has', () => {
+  // `orca` in a worker is `PluginWorkerOrcaApi` (orca/src/shared/plugins/workers/plugin-worker-orca-api.ts):
+  // there is no `statusBar` and no `agents` member — host *methods* like `statusBar.update` and
+  // `agents.list` travel through `orca.host.call(name, params)`. Reaching for a member that does not
+  // exist is silent (optional chaining short-circuits; a missing method throws into a `catch`), which
+  // is how the status bar item kept its manifest text and `agents.list` never ran at all.
+  const members = new Set([
+    'api',
+    'commands',
+    'events',
+    'hooks',
+    'host',
+    'panels',
+    'storage',
+    'settings',
+    'secrets',
+    'grantedCapabilities',
+    'log'
+  ])
+  const worker = readFileSync(join(here, '..', 'worker', 'main.mjs'), 'utf8')
+    // Comments describe the bug this pins; they are not code.
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+  const used = new Set([...worker.matchAll(/\borca\.([A-Za-z_$][\w$]*)/g)].map((match) => match[1]))
+  assert.ok(used.size > 0, 'the scan found no `orca.` member at all, so it proves nothing')
+  for (const member of used) {
+    assert.ok(members.has(member), `worker/main.mjs uses orca.${member}, which the worker API does not have`)
+  }
+})
+
+/**
+ * A plugin loads without a bundler: Orca refuses any import that is not `orca`, a `node:` builtin or
+ * a relative file — including in the plugin's own tests, which run inside this same tree. A dev-only
+ * dependency (`esbuild`, used once to compile the panel) made every test fail when the plugin was
+ * installed, and nothing in the repo noticed because the repo had `node_modules`. This scan is that
+ * notice: the tree must be runnable exactly as it ships.
+ */
+test('every module imports only orca, node builtins and relative files', () => {
+  const files = [
+    'mc/read.mjs',
+    'mc/text.mjs',
+    'mc/snapshot.mjs',
+    'mc/source.mjs',
+    'mc/view.mjs',
+    'mc/m0.mjs',
+    'mc/config.mjs',
+    'mc/test-fixture.mjs',
+    'settings.mjs',
+    'host.mjs',
+    'host-session.mjs',
+    'event-scope.mjs',
+    'panel/panel.mjs',
+    'panel/render.mjs',
+    'panel/render.test.mjs',
+    'panel/events.test.mjs',
+    // This scan's own file is left out: it holds import-looking text as regex source, which the
+    // parser below cannot tell from a real import. Orca's own loader rules on it dynamically.
+    'worker.test.mjs',
+    'host.test.mjs',
+    'host-session.test.mjs',
+    'event-scope.test.mjs',
+    '../worker/main.mjs',
+    '../scripts/render-panel.mjs'
+  ]
+  const allowed = (specifier) =>
+    specifier === 'orca' ||
+    specifier.startsWith('orca/') ||
+    specifier.startsWith('node:') ||
+    specifier.startsWith('./') ||
+    specifier.startsWith('../') ||
+    specifier.startsWith('/')
+  for (const name of files) {
+    const source = read(name).replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '')
+    const specifiers = [
+      ...[...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((match) => match[1]),
+      ...[...source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)].map((match) => match[1]),
+      ...[...source.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)].map((match) => match[1])
+    ]
+    for (const specifier of specifiers) {
+      assert.ok(
+        allowed(specifier),
+        `${name} imports "${specifier}", which Orca refuses: a plugin loads without a bundler`
+      )
+    }
+  }
+})
