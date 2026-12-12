@@ -124,6 +124,11 @@ export type Choices = {
   automatic: string | null
   /** The session being shown now. */
   current: string | null
+  /**
+   * When the agent list could not be asked, the time of the answer these rows came from; `null` while
+   * the rows are fresh. The panel says the time out loud rather than passing old rows for the present.
+   */
+  staleAt: number | null
   rows: Choice[]
 }
 

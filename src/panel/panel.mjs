@@ -268,6 +268,13 @@ function breakdown(rows) {
   )
 }
 
+/** A wall-clock time, because "12 seconds ago" in a 5-second poll just reads as noise. */
+function clockTime(at) {
+  const when = new Date(at)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${pad(when.getHours())}:${pad(when.getMinutes())}:${pad(when.getSeconds())}`
+}
+
 /** What a row says under its title: the id this database uses, its state, and whether it is there. */
 function choiceDescription(row) {
   const parts = [row.shortId]
@@ -305,6 +312,13 @@ function choicesBlock(choices) {
   })
   return h(Stack, { gap: 'xs' }, [
     h(Text, { muted: true, size: 'xs', weight: 'medium' }, ['Sessions in this workspace']),
+    // A failed `agents.list` falls back to the last answer it gave. Saying so is the point: a row that
+    // was true a minute ago is not a row that is true now, and only the label can tell them apart.
+    choices.staleAt === null
+      ? null
+      : h(Text, { size: 'xs', tone: 'warning' }, [
+          `Agent list unavailable — these rows are from ${clockTime(choices.staleAt)}`
+        ]),
     h(List, { label: 'Sessions' }, [
       automaticRow,
       ...choices.rows.map((row) =>

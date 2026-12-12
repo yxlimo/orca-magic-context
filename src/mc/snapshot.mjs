@@ -66,7 +66,14 @@ function withoutUndefined(value) {
  * `written` is what the database answered about each id: `true`, `false`, or `null` when the database
  * could not be read (a mark that says "unknown" is not the same as "not written yet").
  */
-export function buildChoices({ rows = [], written = null, selected = null, automatic = null, resolved = null } = {}) {
+export function buildChoices({
+  rows = [],
+  written = null,
+  selected = null,
+  automatic = null,
+  resolved = null,
+  staleAt = null
+} = {}) {
   // Only a real choice is worth a click. One session needs no list: pressing it would show exactly
   // what is already on screen (or, when nothing is identified, exactly the same nothing).
   const choosable = rows.length > 1
@@ -80,6 +87,12 @@ export function buildChoices({ rows = [], written = null, selected = null, autom
     automatic,
     /** The session being shown now, so the list can mark it instead of guessing. */
     current: resolved,
+    /**
+     * When the agent list could not be asked, the time of the answer these rows come from. Using the
+     * last answer is right; letting it read as the present one would be the same lie this plugin keeps
+     * removing — a person cannot tell a stale row from a fresh one by looking.
+     */
+    staleAt,
     rows: rows.map((row) => ({
       id: row.sessionId,
       shortId: row.sessionId.slice(0, 8),

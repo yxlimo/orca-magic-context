@@ -222,8 +222,9 @@ export default async function activate(orca) {
   const selectionsLoaded = new Set()
   const selectionKey = (workspaceId) => `session-choice/${workspaceId}`
   // Last answer that actually listed a workspace, kept per workspace so a failed call neither blanks
-  // the list nor borrows another workspace's rows.
-  let lastOwn = { workspaceId: null, rows: [] }
+  // the list nor borrows another workspace's rows. `at` is when that answer arrived: while a call is
+  // failing the panel says how old the rows are instead of letting them pass for the present.
+  let lastOwn = { workspaceId: null, rows: [], at: null }
 
   async function selectionFor(workspaceId) {
     const key = workspaceId ?? ''
@@ -302,9 +303,10 @@ export default async function activate(orca) {
     }
     // The list outlives a failed call: one unanswered `agents.list` should not blank the row a person
     // is about to press, and a failure is no reason to forget what the workspace held a moment ago.
-    if (listed?.answered === true) lastOwn = { workspaceId: hint.workspaceId, rows: own }
-    const rowsForList =
-      listed?.answered === true || lastOwn.workspaceId !== hint.workspaceId ? own : lastOwn.rows
+    if (listed?.answered === true) lastOwn = { workspaceId: hint.workspaceId, rows: own, at: Date.now() }
+    const fresh = listed?.answered === true || lastOwn.workspaceId !== hint.workspaceId
+    const rowsForList = fresh ? own : lastOwn.rows
+    const staleAt = fresh ? null : lastOwn.at
     const agent =
       selection !== null
         ? { sessionId: selection }
@@ -339,7 +341,7 @@ export default async function activate(orca) {
     // The list exists only when there is something to choose, and `current` is the session actually
     // on screen — not the id that was asked for, which may have no row yet. Asking the database
     // which rows exist is a second read, so it waits until a list exists at all.
-    const choosing = { rows: rowsForList, selected: selection, automatic: automaticId(listed) }
+    const choosing = { rows: rowsForList, selected: selection, automatic: automaticId(listed), staleAt }
     const resolved = status.ok ? (status.session?.sessionId ?? null) : null
     let choices = buildChoices({ ...choosing, resolved })
     if (choices !== null) {

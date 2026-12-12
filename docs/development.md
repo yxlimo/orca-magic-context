@@ -206,8 +206,11 @@ C:\Users\shay\.pi\agent\sessions\--C--Users-shay--\2026-12-12T13-00-32-205Z_01a2
      自己也不知道自己在哪个工作区（宿主没发过 `workspace.changed`），这份答复未必是这个工作区的，拿它清选择
      等于按别人的名单删自己的人。代价：这种情形下的选择只能活在内存里（也因为没名字而无法持久化，键是空串），
      直到 worker 重启。
-- **列表比一次失败更长命**：`agents.list` 没答时用上一次的答复画列表（按工作区存，换了工作区就不用）。
-  否则一次瞬时失败会把人要按的那一行抹掉——列表在最需要它的时候消失。
+- **列表比一次失败更长命，但必须自称是旧的**：`agents.list` 没答时用上一次的答复画列表（按工作区存，换了
+  工作区就不用），同时把那次答复的时间放进 `choices.staleAt`，面板在列表上方画一行
+  `Agent list unavailable — these rows are from 14:32:07`。否则一次瞬时失败会把人要按的那一行抹掉（列表在最
+  需要它的时候消失），而悄悄拿旧行冒充现在，正是这个插件一路在删的那类谎。用**钟表时间**而不是「12 秒前」：
+  5 秒轮询下，相对时间只会让步数跳来跳去，钟表时间才能让人对上「我在 14:32 之后就没动过这个工作区」。
 - 选择按 `sessionId` 的归一化形态存（`src/host-session.mjs` 的第 1 条候选），与查库用的键同一个，所以选择
   与「查得到这一行」不会各说各话。
 
@@ -352,6 +355,7 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 33 | 面板列表：只有一处 `[current]`、点行发出的是该会话的库 id、点 Automatic 发 `null`、库读不到标 `could not check` 而不是 `not in Magic Context yet` | ✅ `src/panel/choices.test.mjs` 五例 + `src/mc/snapshot.test.mjs` 的 `written` 三态例；把 `Automatic` 行的 `current` 改回 `selected === null` → 出现两个标记，用例红；把 `selectSession(row.id)` 改成 `row.shortId` → 用例红。真实库跑过一遍渲染：3 个真会话、`written` 全为 `true`、标记落在被选行 |
 | 34 | `agents.list` 一直失败时：不清选择、不抹列表、不刷日志 | ✅ `src/worker.test.mjs`「a failed agent list neither ends a choice nor blanks the list」：连续三次失败里 `selected` 与两行都在、`agents.list failed` 只有一行、`mc: workspace` 行稳定后不再增长；恢复后且会话真的不在了才清。变异：把 `rowsForList` 改成恒为 `own` → 用例红（列表被抹掉）；删掉 `answered` 闸门 → 同一用例红 |
 | 35 | 面板不知道自己在哪个工作区时，不拿别人的答复清自己的选择 | ✅ `src/worker.test.mjs`「a choice made without a workspace is not ended by a list about some other workspace」（三个 pane，删掉一个仍留两行可对照）；变异：删掉 `hint.workspaceId !== null` 闸门 → 用例红（选择被清） |
+| 36 | `agents.list` 失败时列表自称是旧的，且带上是哪一刻的答复 | ✅ `src/worker.test.mjs`：新鲜答复 `staleAt` 为 `null`，失败期间是数字；`src/panel/choices.test.mjs`「rows that came from an earlier answer say so, with the time of that answer」断言 `Agent list unavailable — these rows are from <钟表时间>`，并断言行仍在；「a fresh answer carries no such note」断言新鲜时不出现。变异：面板把条件改成恒真 → 新鲜那条红；worker 把 `staleAt` 恒为 `null` → worker 那条红 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺

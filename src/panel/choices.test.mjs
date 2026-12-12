@@ -109,6 +109,31 @@ test('pressing Automatic clears the pick instead of naming a session', async (t)
   assert.deepEqual(select.input, { sessionId: null })
 })
 
+test('rows that came from an earlier answer say so, with the time of that answer', async (t) => {
+  const stale = snapshotWith({ ...twoSessions(), staleAt: NOW })
+  t.after(stale.cleanup)
+  const panel = await mount(stale.snapshot)
+
+  const text = renderToText(panel.tree())
+  // The time is the local wall clock, so the assertion is derived the same way the panel derives it.
+  const when = new Date(NOW)
+  const clock = [when.getHours(), when.getMinutes(), when.getSeconds()]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':')
+  assert.match(text, new RegExp(`Agent list unavailable — these rows are from ${clock}`))
+  // The rows are still there: a stale list beats no list, as long as it is labelled.
+  assert.match(text, /\[item\] (\[current\] )?pi pane/)
+  assert.match(text, /\[item\] Automatic/)
+})
+
+test('a fresh answer carries no such note', async (t) => {
+  const fresh = snapshotWith(twoSessions())
+  t.after(fresh.cleanup)
+  const panel = await mount(fresh.snapshot)
+
+  assert.doesNotMatch(renderToText(panel.tree()), /Agent list unavailable/)
+})
+
 test('one session is not a choice, so the panel draws no list', async (t) => {
   const single = snapshotWith(null)
   t.after(single.cleanup)

@@ -759,6 +759,7 @@ test('a failed agent list neither ends a choice nor blanks the list', async () =
     )
     assert.equal(before.choices.selected, SESSION)
     assert.equal(before.choices.rows.length, 2)
+    assert.equal(before.choices.staleAt, null, 'a fresh answer is not labelled stale')
 
     // The agent list stops answering. It proves nothing about where that session went, so nothing
     // may be concluded from it — and the rows a person is about to press must not disappear.
@@ -771,6 +772,8 @@ test('a failed agent list neither ends a choice nor blanks the list', async () =
       assert.equal(during.choices.selected, SESSION, 'a failed call is not evidence the session left')
       assert.equal(during.choices.rows.length, 2, 'the last answer it did give still stands')
       assert.equal(during.session.shortId, SESSION.slice(0, 8))
+      // Stale rows must be labelled as stale: the time says how old this answer is.
+      assert.equal(typeof during.choices.staleAt, 'number')
     }
     assert.equal(orca.store.get('session-choice/folder:w1').sessionId, SESSION)
     // Point 1 of the hand-over: always asking must not turn a lasting failure into log spam. The
