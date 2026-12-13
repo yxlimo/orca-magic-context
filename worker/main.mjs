@@ -50,7 +50,7 @@ export default async function activate(orca) {
    * workspace id from what frames see — so the terminal list is the usable half: it names the panes
    * of the panel's own workspace and lets `agents.list` answers be checked against them.
    */
-  let hint = { workspaceId: null, sessionId: null, terminalIds: null }
+  let hint = { workspaceId: null, sessionId: null, terminalIds: null, orcaSessionId: null }
   /** What the last `agents.list` answer looked like, logged once so a wrong session is traceable. */
   let agentLine = null
   /** `undefined` until the first read, so the startup read reports whether the database is there. */
@@ -409,10 +409,15 @@ export default async function activate(orca) {
       answer?.answered === true
         ? `${diag?.rows}/${diag?.withSession}/${diag?.matched}`
         : hostReason('agents.list', scope)
+    // Orca's id is reported only when the session on screen is the one the event named. That invariant
+    // is held by `noteHint` (it stores the id only alongside a session from an event, and clears it
+    // when the session comes from a choice or the workspace moves), so there is nothing to re-check
+    // here — a second guard would be a branch no test could ever make differ.
+    const orcaShown = hint.orcaSessionId === '' ? null : (hint.orcaSessionId ?? null)
     const agentLineNow =
       `${hint.workspaceId === '-' ? '-' : (hint.workspaceId ?? '-')}` +
       ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
-      ` => ${agentLabel}` +
+      ` => ${agentLabel} orca=${orcaShown === null ? '-' : orcaShown.slice(0, 8)}` +
       ` from=${sessionSource ?? 'none'}` +
       ` context=${namesWorkspace ? metrics(contextList, found, 'context') : '-'}` +
       ` focused=${metrics(focusedList, focusedFound, 'focused')}` +
@@ -451,7 +456,10 @@ export default async function activate(orca) {
       choices,
       // Where the session id came from: a panel should be able to say "this is the focused agent's
       // session because Orca does not know my workspace" rather than implying Orca named it.
-      sessionSource
+      sessionSource,
+      // Orca's own id for that same conversation, when the event that named the session carried it.
+      // Null otherwise — `agents.list` rows do not carry a `paneKey`, and guessing is not an option.
+      orcaSessionId: orcaShown
     })
 
     const line = snapshot.ok ? null : snapshot.error
@@ -611,15 +619,24 @@ export default async function activate(orca) {
       : sessionCleared || workspaceMoved
         ? null
         : hint.sessionId
+    // Orca's own id for the conversation rides on the event that named the session, so it is only
+    // meaningful while that event's session is the one on screen. Once the session comes from
+    // anywhere else (a choice, `agents.list`, a workspace move) there is no Orca id to report — the
+    // panel writes a dash rather than leaving a stale one that describes a different conversation.
+    const orcaSessionId = sessionGiven && typeof input?.orcaSessionId === 'string' ? input.orcaSessionId : null
+    // It is explained by the same answer as the session id, so a change in it means the displayed
+    // explanation is out of date even when the session itself did not move.
     const changed =
       workspaceMoved ||
       (sessionGiven && input.sessionId !== hint.sessionId) ||
       (sessionCleared && hint.sessionId !== null) ||
-      terminalsChanged
+      terminalsChanged ||
+      orcaSessionId !== hint.orcaSessionId
     hint = {
       workspaceId: askedWorkspace ?? hint.workspaceId,
       sessionId,
-      terminalIds: askedTerminals ?? hint.terminalIds
+      terminalIds: askedTerminals ?? hint.terminalIds,
+      orcaSessionId
     }
     return changed
   }
@@ -679,7 +696,12 @@ export default async function activate(orca) {
     // A pick also says which workspace this panel is in, and that it is no longer following the
     // session an event named: without the first, the choice would be stored under one workspace and
     // looked up under another; without the second, going back to automatic would stay pinned.
-    hint = { workspaceId: workspaceId ?? hint.workspaceId, sessionId: null, terminalIds: hint.terminalIds }
+    hint = {
+      workspaceId: workspaceId ?? hint.workspaceId,
+      sessionId: null,
+      terminalIds: hint.terminalIds,
+      orcaSessionId: null
+    }
     await choose(workspaceId, sessionId, 'picked in the panel')
     await read('mc.select')
     await publishStatusBar()

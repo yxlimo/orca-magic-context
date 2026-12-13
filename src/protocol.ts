@@ -108,6 +108,11 @@ export type Snapshot = {
    * id so a session the host never named does not pass for one it did.
    */
   sessionSource: SessionSource | null
+  /**
+   * Orca's own id for the same conversation (what Orca's tab reference shows), when the event that
+   * named the session carried a `paneKey`. `null` means Orca did not say — not that there is none.
+   */
+  orcaSessionId: string | null
 }
 
 /** Where a session id came from. `focused` is the one that is not the host naming this panel's agent. */
@@ -152,6 +157,12 @@ export type SnapshotRequest = {
   sessionId?: string
   /** The panes of the panel's workspace, used to check an `agents.list` answer against them. */
   terminalIds?: string[]
+  /**
+   * Orca's own id for the same conversation, parsed out of the event's `paneKey`. `agents.list` rows
+   * carry no `paneKey`, so this is absent whenever the session did not come from an event — the panel
+   * then says `Orca —` instead of guessing.
+   */
+  orcaSessionId?: string | null
 }
 
 /** The person picking a session in the panel. `sessionId: null` goes back to the automatic answer. */

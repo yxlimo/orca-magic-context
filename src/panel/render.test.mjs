@@ -26,28 +26,40 @@ function withFixture(options = {}) {
   return temp
 }
 
-function snapshotOf(dbPath, config = { execute_threshold_percentage: 30 }, sessionSource = null) {
+function snapshotOf(
+  dbPath,
+  config = { execute_threshold_percentage: 30 },
+  sessionSource = null,
+  orcaSessionId = null
+) {
   // A host names the session; the panel never picks one itself.
   return buildSnapshot(readStatus(dbPath, { sessionId: SESSION, now: NOW, config }), NOW, {
     version: '0.49.132',
-    sessionSource
+    sessionSource,
+    orcaSessionId
   })
 }
 
-test('the panel says which session it is showing, and when the host did not name it', async (t) => {
+test('the panel says which session it is showing, in both id vocabularies', async (t) => {
   const { dbPath, cleanup } = withFixture()
   t.after(cleanup)
 
-  // The id is on screen, not only in the log: "no row for this session" and "this is the wrong
-  // conversation" look identical unless the panel says which session the numbers belong to.
+  // Two ids, two vocabularies: Magic Context's own key and Orca's conversation id look alike, so each
+  // is labelled. Without this line "empty" and "someone else's conversation" look identical too.
   const plain = await render(snapshotOf(dbPath))
-  assert.match(plain, new RegExp(`session ${SESSION.slice(0, 8)} · pi`))
+  assert.match(plain, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca —`))
   assert.doesNotMatch(plain, /from the focused agent/)
+
+  // An agent event carries Orca's id (`paneKey`); it is shown, short, beside Magic Context's.
+  const withOrca = await render(
+    snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'event', '2d3f7393-7385-4ed4-978d-493e18681605')
+  )
+  assert.match(withOrca, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca 2d3f7393`))
 
   // When the panel's own workspace is unknown to this Orca and the answer came from the focused
   // agent, that has to be visible too — an id the host never named must not pass for one it did.
   const focused = await render(snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'focused'))
-  assert.match(focused, new RegExp(`session ${SESSION.slice(0, 8)} · pi · from the focused agent`))
+  assert.match(focused, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca — · from the focused agent`))
 })
 
 test('the panel draws Magic Context`s status view, section by section', async (t) => {

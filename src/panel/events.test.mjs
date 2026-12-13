@@ -108,7 +108,8 @@ test('an agent step in this workspace sends its session id down', async () => {
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { terminalIds: ['t-1'], sessionId: '01a11101-c' } }
+    // `orcaSessionId: null` because `pane-1` is not a chat pane key, so Orca said no conversation id.
+    { name: 'mc.refresh', input: { terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: null } }
   ])
 })
 
@@ -139,7 +140,10 @@ test('a burst of agent events collapses into one read that still carries the ses
   await panel.settle()
 
   assert.equal(requests.length, 1, 'three events must not mean three reads')
-  assert.deepEqual(requests[0], { name: 'mc.refresh', input: { sessionId: '01a11101-c' } })
+  assert.deepEqual(requests[0], {
+    name: 'mc.refresh',
+    input: { sessionId: '01a11101-c', orcaSessionId: null }
+  })
 })
 
 test('an event whose `workspaceListId` is another workspace is dropped, whatever the pane says', async () => {
@@ -191,7 +195,7 @@ test('an identified workspace that cannot be compared drops the session, not the
   assert.deepEqual(requests, [
     {
       name: 'mc.refresh',
-      input: { workspaceId: 'identity:repo-abc', terminalIds: [], sessionId: null }
+      input: { workspaceId: 'identity:repo-abc', terminalIds: [], sessionId: null, orcaSessionId: null }
     }
   ])
 })
@@ -223,4 +227,56 @@ test('the first read names nothing, so the worker answers for the focused worksp
   await panel.settle()
 
   assert.deepEqual(requests[0], { name: 'mc.snapshot', input: {} })
+})
+
+// Orca's own conversation id exists in one place only: the `paneKey` of an agent event, shaped
+// `structured-agent-session-<sessionId>:<leaf>`. The panel passes it down so it can be shown beside
+// Magic Context's id — the two look alike and a person cannot tell which is which without labels.
+const CHAT_SESSION = '2d3f7393-7385-4ed4-978d-493e18681605'
+const CHAT_PANE_KEY = `structured-agent-session-${CHAT_SESSION}:1257a0f8-a9f6-440a-a731-db3e9f84ddd5`
+
+test('a chat pane carries Orca`s own session id down with the agent event', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  await panel.emit('workspace.changed', { context: workspace(['t-1']) })
+  await panel.settle()
+  requests.length = 0
+
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({ terminalId: 't-1', sessionId: '01a11101-c', paneKey: CHAT_PANE_KEY })
+  )
+  await panel.settle()
+
+  assert.deepEqual(requests, [
+    {
+      name: 'mc.refresh',
+      input: { terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: CHAT_SESSION }
+    }
+  ])
+})
+
+test('another workspace`s chat pane does not donate its Orca id to this panel', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  await panel.emit('workspace.changed', { context: workspace(['t-1'], 'folder:mine') })
+  await panel.settle()
+  requests.length = 0
+
+  // Same shape as an event this panel would accept, but addressed to a different workspace.
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({
+      workspaceListId: 'folder:theirs',
+      workspaceId: 'folder:theirs',
+      terminalId: 't-1',
+      sessionId: '01a11101-c',
+      paneKey: CHAT_PANE_KEY
+    })
+  )
+  await panel.settle()
+
+  assert.deepEqual(requests, [], 'no refresh, so certainly no Orca id from another workspace')
 })

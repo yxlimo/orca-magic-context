@@ -182,13 +182,32 @@ C:\Users\shay\.pi\agent\sessions\--C--Users-shay--\2026-12-12T13-00-32-205Z_01a2
 | `no-session-signal` | 没有任何东西指认这个 pane 的 agent | 看 `mc: workspace` 日志的 `agents=a/b/c`（见下）；`b=0` 说明 Orca 不知道这些 pane 的会话 |
 | `not-written-yet` | 指认到了，但 MC 还没写这一行 | 正常：agent 回过一次话之后就有了。若长期如此，比对日志里的 `newest` id |
 
-`mc: workspace <workspaceId|-> term=<n> => <session 前 8 位|none> agents=<行数>/<有会话>/<匹配>`
+`mc: workspace <workspaceId|-> term=<n> => <MC 短 id|none> orca=<Orca 短 id|-> from=<来源> context=<行/有会话/匹配> focused=<同前>`
 这行日志就是选择的结果：
 
-- `agents=0/0/0` → `agents.list` 没答（未授权或旧宿主）；
-- `agents=3/0/0` → 有 agent 行，但 Orca 不知道它们的会话（pane 是手动起的）；
-- `agents=3/3/0` → 有会话，但没有一个属于这个面板的 pane（`terminalIds` 没送到，或面板在别的工作区）；
+- `agents.list` 的那两格：`0/0/0` 形态表示「有行但没匹配」（或写着失败原因，例如 `selector_not_found`）；
+- `context=-` → 面板还不知道自己的 workspace，只问了一次（聚焦那份）；
+- `orca=-` → 这次显示的不是事件指认的会话，所以没有 Orca 的 id 可报（见下节）；
 - 结尾还有 `picked=<短 id>` 时，这次显示的是你选的会话，不是自动答复。
+
+### 两套会话 id：MC 的键 与 Orca 的会话 id
+
+面板头部同时写两个，并且都带标签：`MC 01a26e10 · pi · Orca 2d3f7393`。
+
+| | 是什么 | 从哪来 |
+| --- | --- | --- |
+| `MC` | `session_meta.session_id`，Magic Context 的库键 | 宿主给的 `sessionId` 归一化后的形态 |
+| `Orca` | Orca 自己的会话 id，即 tab 引用 `structured-agent-session-<id>` 里那段 | **只有** agent 事件的 `paneKey` |
+
+`paneKey` 的形状是 `structured-agent-session-<sessionId>:<leaf>`，`leaf` 是 sha256(sessionId) 前 16 字节拼成的
+uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `chatPaneKeySessionId`（`shared/agent-session/view/chat-pane-address.ts`）：
+去前缀、按**最后一个** `:` 切、再把 leaf 重算一遍与原文比对，不一致就返回 null。重算这一步不是装饰——没有它，
+一个 `tab:leaf` 形态的普通终端 `paneKey` 或被人改过的 key 会解析出一个看起来很像的假 id。实测：真机给的
+`structured-agent-session-2d3f7393-…:1257a0f8-a9f6-440a-a731-db3e9f84ddd5` 重算 leaf 完全吻合，这条写进了用例。
+
+`agents.list` 的行里**没有** `paneKey`（Orca 内部用它换 `terminalId`，而结构化 chat 的 `terminalId` 是 null），
+所以会话来自列表或你手动选的那一个时，面板写 `Orca —`，不从 pid、路径、转录文件名里猜。同一条也作为
+stablyai/orca#55425 的具体诉求提给了上游（行里带 `paneKey` 或 `orcaSessionId`）。
 
 ### 一个工作区多个会话：显式选择
 
@@ -309,7 +328,7 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 118 例，零依赖，不用先 install
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 124 例，零依赖，不用先 install
 npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
@@ -380,6 +399,9 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 39 | 面板上写着显示的是哪个会话，来源不是本工作区时明说 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, and when the host did not name it」：普通渲染出现 `session 01a25f8c · pi` 且无来源注记；`sessionSource: 'focused'` 时出现 `· from the focused agent`。变异：`sessionLine(data)` 改成 `null` → 用例红 |
 | 40 | 同一个方法问两次时，失败日志不因一份失败一份成功而每次读都抖 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」：两份都失败 → 各一行（`(context)` / `(focused)` 结尾），连续三次轮询不再增长；消息变了才再写；恢复时各一行后不再写。去重状态按 `方法:scope` 分键，否则一份失败一份成功会每次读都写 `failed` + `answers again` |
 | 41 | 面板还不知道自己 workspace 时只问一次，且不把自己的答复冒充成本工作区的 | ✅ `src/worker.test.mjs`「the panel`s workspace decides which project`s session is read」：首读 `agentCalls` 恰好一条 `{}`、日志 `term=- … from=focused context=-`；「the agent listing is refused…」同断言。变异：`namesWorkspace` 恒 `true`（等于照旧问两次）→ 两条用例同时红 |
+| 42 | `paneKey` 解析：真 key 解析出 Orca 会话 id、假 key 解析出 null | ✅ `src/panel/orca-ids.test.mjs` 三例，其中真 key 取自真机（`…:1257a0f8-a9f6-440a-a731-db3e9f84ddd5`），leaf 重算必须吻合；被改过的 leaf、普通终端 `tab:leaf`、只有前缀没有尾段、非字符串 → 全 `null`。变异：去掉 leaf 重算校验 → 被改过 leaf 的那条红 |
+| 43 | Orca 会话 id 随事件下传、且只属于事件指认的那个会话 | ✅ `src/panel/events.test.mjs`：chat `paneKey` → 请求带 `orcaSessionId`（完整 uuid）；另一工作区的 chat 事件 → 不刷新（更不会捐出 id）；非 chat `paneKey` → `orcaSessionId: null`。`src/worker.test.mjs`：事件带 id → 快照与日志 `orca=2d3f7393 from=event`；同一会话再报一次不带 id → 变回 `null` 与 `orca=-`（快照缓存不会留住旧 id）；`mc.select` 选中后 → `picked` + `null`。变异：面板不转发（`load` 白名单去掉 `orcaSessionId`）→ events 四条红；面板把 Orca id 从头部去掉 → 渲染用例红 |
+| 44 | 面板头部两套 id 都带标签，取不到就写破折号 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, in both id vocabularies」：`MC 01a25f8c · pi · Orca —`、带 id 时 `Orca 2d3f7393`、`focused` 时追加来源注记。真实库跑 `scripts/render-panel.mjs --session <真 id>` 得到 `MC 01a25f8c · pi · Orca —` |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -452,6 +474,9 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   `term=0` 时不覆盖列表已解析的答案。
 - **同一个方法在一轮里问两次时，去重键不能只有方法名**：一份失败一份成功会让日志每次读都写一遍
   `failed` + `answers again`，正好是去重要消除的刷屏。键要用 `方法:scope`，消息里也带上 scope。
+- **`paneKey` 有两个词汇**：普通终端是 `tabId:leafId`，结构化 chat 是 `structured-agent-session-<id>:<leaf>`。
+  只按「前缀对了就切」解析，会把上一行的 `tab:leaf` 也当成会话（或把一个不合法的 key 解析出一个像真的 id）。
+  上游的做法是重算 leaf 再比对，照抄这一条；重算还顺带证了我们的公式与上游一致（真机 key 吻合）。
 - **`context.panel` 是对象**（`{ id, surface, contributionId }`），不是字符串。按字符串判会让面板永远注册
   不上，轮询就从不推给面板——面板看起来是「死的」。用例里用 `panel: 'p1'` 这种字符串会掩盖它，所以要按
   真实形状写夹具。

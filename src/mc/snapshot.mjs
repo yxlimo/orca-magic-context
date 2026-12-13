@@ -119,7 +119,7 @@ export function buildChoices({
 export function buildSnapshot(
   status,
   now = Date.now(),
-  { version = '', choices = null, sessionSource = null } = {}
+  { version = '', choices = null, sessionSource = null, orcaSessionId = null } = {}
 ) {
   const session = status.ok ? status.session : null
   const base = {
@@ -140,7 +140,13 @@ export function buildSnapshot(
      * it), `context` (this panel's workspace), `focused` (the focused workspace — the panel's own
      * workspace is unknown to this Orca). Null when there is no session to explain.
      */
-    sessionSource
+    sessionSource,
+    /**
+     * Orca's own id for the same conversation — the one Orca's tab reference shows. Only an agent
+     * event carries it (`paneKey`); `agents.list` rows do not, so `null` here means "Orca did not say"
+     * rather than "there is none".
+     */
+    orcaSessionId
   }
   if (!session) {
     // No session is a fact the panel shows, with its cause: the panel only ever reports the agent the

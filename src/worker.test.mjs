@@ -428,7 +428,7 @@ test('the panel`s workspace decides which project`s session is read', async (t) 
     // The first read has no workspace to name yet, so the two questions would be the same one: it is
     // asked once, and nothing claims to have asked this panel's workspace.
     assert.deepEqual(orca.agentCalls, [{}])
-    assert.match(orca.logs.join('\n'), /term=- => \S+ from=focused context=- focused=1\/1\/1/)
+    assert.match(orca.logs.join('\n'), /term=- => \S+ orca=- from=focused context=- focused=1\/1\/1/)
 
     const snapshot = await orca.handlers.get('mc.refresh')(
       { workspaceId: 'ws-project-b' },
@@ -565,7 +565,7 @@ test('the agent listing is refused when it belongs to other panes, and the event
     // With no workspace named there is one question, so one answer — and it must say what it saw.
     assert.match(
       orca.logs.join('\n'),
-      /term=1 => none from=none context=- focused=1\/1\/0/,
+      /term=1 => none orca=- from=none context=- focused=1\/1\/0/,
       'the log has to say the listing was there but belonged to other panes'
     )
 
@@ -987,6 +987,48 @@ test('the panel`s own workspace outranks the focused one, so two open workspaces
     )
     assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
     assert.equal(snapshot.sessionSource, 'context')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+const ORCA_SESSION = '2d3f7393-7385-4ed4-978d-493e18681605'
+
+test('Orca`s own session id is reported for the session an event named, and only then', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  const agents = twoSessionWorkspace(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath }, agents })
+  try {
+    await activate(orca)
+    // An agent event names both ids: its own session and Orca's conversation (`paneKey`, parsed by
+    // the panel). Both reach the snapshot, because a person reading one of them needs to know which.
+    const named = await orca.handlers.get('mc.refresh')(
+      { sessionId: SESSION, terminalIds: ['t1'], orcaSessionId: ORCA_SESSION },
+      panelContext
+    )
+    assert.equal(named.sessionSource, 'event')
+    assert.equal(named.orcaSessionId, ORCA_SESSION)
+    assert.match(orca.logs.join('\n'), /orca=2d3f7393 from=event/)
+
+    // The same session without an Orca id must not keep the old one on screen: the id is about the
+    // event that carried it, and an id describing a conversation nobody is looking at is a lie.
+    const sameSession = await orca.handlers.get('mc.refresh')(
+      { sessionId: SESSION, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(sameSession.session.shortId, SESSION.slice(0, 8))
+    assert.equal(sameSession.orcaSessionId, null)
+    assert.match(orca.logs.join('\n'), /orca=- from=event/)
+
+    // Choosing a session drops it as well: the id belonged to the event, not to the choice, and
+    // `agents.list` rows (what a choice is made from) carry no `paneKey` at all.
+    await orca.handlers.get('mc.select')({ workspaceId: 'folder:w1', sessionId: SESSION }, panelContext)
+    const picked = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(picked.sessionSource, 'picked')
+    assert.equal(picked.orcaSessionId, null)
   } finally {
     await deactivate()
     cleanup()

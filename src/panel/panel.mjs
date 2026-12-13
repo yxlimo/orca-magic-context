@@ -33,6 +33,7 @@ import {
   ui
 } from 'orca'
 import { agentEventScope } from '../event-scope.mjs'
+import { orcaSessionIdFromPaneKey } from './orca-ids.mjs'
 
 /** The last snapshot the worker sent, or null before the first answer. */
 const snapshot = atom('snapshot')
@@ -73,6 +74,11 @@ async function load(name, hint = {}) {
     }
     if (hint.terminalIds !== undefined) {
       input.terminalIds = hint.terminalIds
+    }
+    // `null` is meaningful here ("this event named no Orca id I can vouch for"), so it is passed on
+    // while an absent key stays absent: the worker must be able to tell "no news" from "forget it".
+    if (hint.orcaSessionId !== undefined) {
+      input.orcaSessionId = hint.orcaSessionId
     }
     set(snapshot, await plugin.request(name, input))
     set(requestError, null)
@@ -196,8 +202,21 @@ export function setup(ctx) {
         // Only a session this panel can vouch for is passed down; otherwise the refresh says "no
         // session" and the worker answers from `agents.list` for this workspace.
         const sessionId = named !== null && (scope === 'mine' || !knowsItself) ? named : null
-        hint = { ...hint, sessionId: sessionId ?? undefined }
-        refreshOnEvent({ ...hint, ...(sessionId === null ? { sessionId: null } : {}) })
+        // Orca's own id for that same conversation is in the event's `paneKey` and nowhere else. It
+        // travels only with a session this panel can vouch for: an id that describes a conversation
+        // the panel is *not* showing would be worse than a dash.
+        const orcaSessionId =
+          sessionId === null ? null : orcaSessionIdFromPaneKey(event?.paneKey)
+        hint = {
+          ...hint,
+          sessionId: sessionId ?? undefined,
+          orcaSessionId: orcaSessionId ?? undefined
+        }
+        refreshOnEvent(
+          sessionId === null
+            ? { ...hint, sessionId: null, orcaSessionId: null }
+            : { ...hint, ...(orcaSessionId === null ? { orcaSessionId: null } : {}) }
+        )
       })
     )
   } catch {
@@ -306,19 +325,27 @@ function choiceDescription(row) {
 const QUIET_SOURCES = new Set(['event', 'context', 'picked'])
 
 /**
- * The session these numbers describe, plus the caveat when the id was not this workspace's own.
- * Without this line "empty" and "someone else's conversation" are indistinguishable, which is how the
- * panel looked while it was reading the wrong workspace.
+ * The session these numbers describe — labelled by *whose* id it is, because there are two and they
+ * look alike. `MC` is Magic Context's own key (what its database and its TUI use); `Orca` is the
+ * conversation id Orca's tab reference shows (`structured-agent-session-<id>`). A person reading
+ * "session 2d3f7393" has no way to know which one it is, which is what brought this line here.
+ *
+ * `Orca —` is not a gap to fill in: `agents.list` rows do not carry a `paneKey`, so for every session
+ * that came from the list rather than an event there is nothing to show. Nor is the caveat: the id
+ * came from the focused workspace, i.e. from a panel that does not know its own workspace.
  */
 function sessionLine(data) {
   const shortId = data.session?.shortId
   if (shortId === undefined || shortId === null) {
     return null
   }
-  const detail = data.session?.harness ? ` · ${data.session.harness}` : ''
+  const harness = data.session?.harness ? ` · ${data.session.harness}` : ''
+  const orca = typeof data.orcaSessionId === 'string' ? data.orcaSessionId.slice(0, 8) : null
   const source = data.sessionSource ?? null
   const caveat = source === null || QUIET_SOURCES.has(source) ? '' : ' · from the focused agent'
-  return h(Text, { muted: true, size: 'xs', truncate: true }, [`session ${shortId}${detail}${caveat}`])
+  return h(Text, { muted: true, size: 'xs', truncate: true }, [
+    `MC ${shortId}${harness} · Orca ${orca ?? '—'}${caveat}`
+  ])
 }
 
 function choicesBlock(choices) {
