@@ -477,6 +477,13 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
 - **`paneKey` 有两个词汇**：普通终端是 `tabId:leafId`，结构化 chat 是 `structured-agent-session-<id>:<leaf>`。
   只按「前缀对了就切」解析，会把上一行的 `tab:leaf` 也当成会话（或把一个不合法的 key 解析出一个像真的 id）。
   上游的做法是重算 leaf 再比对，照抄这一条；重算还顺带证了我们的公式与上游一致（真机 key 吻合）。
+- **升级插件后，已经打开的面板还是旧 frame**。宿主实测：换过一次内容目录之后，开着的面板报
+  `Failed to fetch dynamically imported module: orca-plugin-frame://c904885a895c091b/src/panel/panel.mjs`，
+  `orca plugin open` 与 `disable`+`enable` 都没让它重建，关掉标签再打开才拿到新代码。**排错时别把 URL 里那段
+  和内容目录哈希对比**：frame key 是 `sha256("<publisher>.<id>")` 的前 16 位（`pluginFrameKey`），按插件身份
+  算、跨版本恒定——`sha256("yxlimo.magic-context")[0:16]` 正是 `c904885a895c091b`；而 `8e64ecad…`／`d3537e69…`
+  是内容目录的树哈希，两个命名空间本来就不可能相等。所以「frame key 谁都不是」不构成证据，只能说明你看的是
+  我们的面板。要判断是不是真的没换：关标签重开（换过就好），或看面板报的错是否消失。
 - **`context.panel` 是对象**（`{ id, surface, contributionId }`），不是字符串。按字符串判会让面板永远注册
   不上，轮询就从不推给面板——面板看起来是「死的」。用例里用 `panel: 'p1'` 这种字符串会掩盖它，所以要按
   真实形状写夹具。

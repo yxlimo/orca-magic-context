@@ -100,6 +100,10 @@ orca plugin update yxlimo/orca-magic-context
 - 数据库不在默认位置时，在插件设置里填 `dbPath`。
 - 想看它读到什么：`orca plugin inspect .`、`orca plugin logs local.magic-context`。
 
+**更新插件之后，把面板标签关掉再打开一次。** 已经打开的面板是一个还活着的旧 frame，插件换了它不一定跟着换，
+表现是面板报 `Failed to fetch dynamically imported module: orca-plugin-frame://…/panel.mjs` 或者干脆空白。
+这是 Orca 那边的 frame 生命周期，不是面板渲染的问题；关掉标签重开就会拿到新代码。
+
 ### 面板和 worker 不在同一台机器上时
 
 worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也就是 orca server 那台；面板只是那个 host 给你的
