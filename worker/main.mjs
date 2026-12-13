@@ -83,38 +83,59 @@ export default async function activate(orca) {
    * line is written when the trouble starts and again only when it changes or clears.
    */
   const hostTrouble = new Map()
-  const logHostTrouble = (method, message) => {
-    if (hostTrouble.get(method) === message) {
+  const logHostTrouble = (key, message) => {
+    if (hostTrouble.get(key) === message) {
       return
     }
-    hostTrouble.set(method, message)
+    hostTrouble.set(key, message)
     log(message)
   }
-  const logHostRecovered = (method) => {
-    if (!hostTrouble.delete(method)) {
+  const logHostRecovered = (key, method) => {
+    if (!hostTrouble.delete(key)) {
       return
     }
-    log(`mc: ${method} answers again`)
+    // The scope belongs in the line: when one question about a method fails and the other answers, an
+    // unqualified "answers again" would contradict the "failed" line right above it.
+    log(`mc: ${method} answers again${key === method ? '' : ` (${key.slice(method.length + 1)})`}`)
   }
 
-  const hostCall = async (method, params) => {
+  /**
+   * One host method call, scoped by `scope` when the same method is asked more than once per read.
+   *
+   * `agents.list` is asked twice — about this panel's workspace and about the focused one — and one of
+   * those can fail while the other answers. With a per-method state that pair would log `failed` and
+   * `answers again` on every single read, which is the log spam the dedupe exists to prevent. So the
+   * state, and the remembered error, are keyed by method *and* scope.
+   */
+  const hostErrors = new Map()
+  const hostKey = (method, scope) => (scope === '' ? method : `${method}:${scope}`)
+  const hostCall = async (method, params, scope = '') => {
+    const key = hostKey(method, scope)
     if (typeof orca.host?.call !== 'function') {
-      logHostTrouble(method, `mc: this Orca gives workers no orca.host.call, so ${method} is unavailable`)
+      logHostTrouble(key, `mc: this Orca gives workers no orca.host.call, so ${method} is unavailable`)
+      hostErrors.set(key, 'no orca.host.call')
       return undefined
     }
     if (orca.host.has?.(method) === false) {
-      logHostTrouble(method, `mc: this Orca's worker host does not implement ${method}`)
+      logHostTrouble(key, `mc: this Orca's worker host does not implement ${method}`)
+      hostErrors.set(key, 'not implemented')
       return undefined
     }
+    const where = scope === '' ? '' : ` (${scope})`
     try {
       const answer = await orca.host.call(method, params)
-      logHostRecovered(method)
+      logHostRecovered(key, method)
+      hostErrors.delete(key)
       return answer
     } catch (error) {
-      logHostTrouble(method, `mc: ${method} failed — ${error?.message ?? String(error)}`)
+      const reason = error?.message ?? String(error)
+      logHostTrouble(key, `mc: ${method} failed — ${reason}${where}`)
+      hostErrors.set(key, reason)
       return undefined
     }
   }
+  /** Why a method did not answer in this read, for the one diagnostic line that carries both answers. */
+  const hostReason = (method, scope) => hostErrors.get(hostKey(method, scope)) ?? 'did not answer'
 
   const jsonBytes = (value) => {
     try {
@@ -275,42 +296,94 @@ export default async function activate(orca) {
    */
   async function read(why) {
     const dbPath = resolveDbPath(settings.dbPath)
-    // Always asked, even when an event already named the session: this answer is what the session
-    // list is built from, and it is how a choice that left the workspace gets noticed. It is a call
-    // on this machine, not a database read.
-    const listed = await focusedAgent(hostCall, hint)
-    const found = listed?.diagnostics ?? null
+    // Two questions, because either one can be the one that works:
+    //  - `hint` asks about the workspace this panel sits in. It is authoritative whenever Orca knows
+    //    that workspace — a panel must not describe another workspace's agent.
+    //  - `{ workspaceId: null }` asks about the **focused** workspace, which is what the person is
+    //    looking at. It is the answer that survives a panel whose workspace id does not resolve here
+    //    (a chat tab pinned to a workspace this machine never had: `selector_not_found`, every read).
+    // Both are local calls, not database reads.
+    const [contextList, focusedList] = await Promise.all([
+      focusedAgent((method, params) => hostCall(method, params, 'context'), hint),
+      focusedAgent((method, params) => hostCall(method, params, 'focused'), {
+        ...hint,
+        workspaceId: null
+      })
+    ])
+    const found = contextList?.diagnostics ?? null
+    const focusedFound = focusedList?.diagnostics ?? null
     // Magic Context keys on its own id, and Orca may name a session by a transcript path (pi does).
     // Every row is reduced to the id this database uses, so a choice, a row and a lookup agree.
-    const own = []
-    for (const row of listed?.own ?? []) {
-      const id = sessionIdsFor(row.sessionId)[0] ?? null
-      if (id !== null && !own.some((seen) => seen.sessionId === id)) {
-        own.push({ ...row, sessionId: id })
+    const normalise = (rows) => {
+      const out = []
+      for (const row of rows ?? []) {
+        const id = sessionIdsFor(row.sessionId)[0] ?? null
+        if (id !== null && !out.some((seen) => seen.sessionId === id)) {
+          out.push({ ...row, sessionId: id })
+        }
       }
+      return out
     }
+    const ownOfContext = normalise(contextList?.own)
+    const ownOfFocused = normalise(focusedList?.own)
+    // The panel's own workspace wins when Orca can name it: that is the workspace-correct answer. The
+    // focused one is only the answer when the panel's workspace is unknown to this Orca, because with
+    // two workspaces open side by side the focused agent belongs to the other panel's workspace.
+    // The panel's own workspace wins when Orca can name an agent in it: that is the workspace-correct
+    // answer. The focused one is only used when the panel's workspace is unknown to this Orca (or has
+    // no agent), because with two workspaces open side by side the focused agent may belong to the
+    // other panel's workspace — and showing that one is the lie this plugin keeps having to delete.
+    const fromContext = contextList?.agent != null
+    const listed = fromContext ? contextList : (focusedList ?? contextList)
+    const own = fromContext ? ownOfContext : ownOfFocused
+    // An event can be trusted only when the panel could tie it to its own panes (`terminalIds`), which
+    // is what makes it this panel's event rather than any workspace's. Without that, the panel accepts
+    // events by the concession "both sides unknown" — and then an event from a *different* workspace
+    // can arrive four seconds after the right one and steal the panel, which is exactly what happened
+    // to the owner's chat tab. In that state the focused answer is the better evidence.
+    const trustEvent = hint.terminalIds !== null && hint.terminalIds.size > 0
     let selection = await selectionFor(hint.workspaceId)
     // A choice ends when its session leaves the workspace — not when an event says something else.
-    // Three guards, each one a way to not end it: a failed call proves nothing (`answered`), and an
-    // unnamed workspace means the answer may be about a different workspace than the choice's.
+    // Three guards, each one a way to not end it: a failed call proves nothing (`answered`), an
+    // unnamed workspace means the answer may be about a different workspace than the choice's, and
+    // only the *panel's own* workspace may judge it — the focused answer is another workspace's list.
     if (
       selection !== null &&
-      listed?.answered === true &&
+      contextList?.answered === true &&
       hint.workspaceId !== null &&
-      !own.some((row) => row.sessionId.toLowerCase() === selection.toLowerCase())
+      !ownOfContext.some((row) => row.sessionId.toLowerCase() === selection.toLowerCase())
     ) {
       selection = await choose(hint.workspaceId, null, 'that session is no longer in this workspace')
     }
     // The list outlives a failed call: one unanswered `agents.list` should not blank the row a person
     // is about to press, and a failure is no reason to forget what the workspace held a moment ago.
-    if (listed?.answered === true) lastOwn = { workspaceId: hint.workspaceId, rows: own, at: Date.now() }
-    const fresh = listed?.answered === true || lastOwn.workspaceId !== hint.workspaceId
-    const rowsForList = fresh ? own : lastOwn.rows
+    // Only the panel's own workspace is cached: the focused rows belong to whichever workspace has
+    // focus, which is not necessarily this one.
+    if (contextList?.answered === true) {
+      lastOwn = { workspaceId: hint.workspaceId, rows: ownOfContext, at: Date.now() }
+    }
+    const fresh = contextList?.answered === true || lastOwn.workspaceId !== hint.workspaceId
+    const contextRows = fresh ? ownOfContext : lastOwn.rows
     const staleAt = fresh ? null : lastOwn.at
+    // Which answer is being described, so the panel can say where the session came from rather than
+    // presenting a guess as a fact.
+    const anyListAnswered = contextList?.answered === true || focusedList?.answered === true
+    const sessionSource =
+      selection !== null
+        ? 'picked'
+        : hint.sessionId !== null && (trustEvent || !anyListAnswered)
+          ? 'event'
+          : fromContext
+            ? 'context'
+            : listed?.agent != null
+              ? 'focused'
+              : hint.sessionId !== null
+                ? 'event'
+                : null
     const agent =
       selection !== null
         ? { sessionId: selection }
-        : hint.sessionId !== null
+        : hint.sessionId !== null && sessionSource === 'event'
           ? { sessionId: hint.sessionId }
           : (listed?.agent ?? null)
     // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
@@ -325,12 +398,19 @@ export default async function activate(orca) {
         : ids[0] === rawId
           ? ids[0].slice(0, 8)
           : `${ids[0].slice(0, 8)} raw=…${rawId.slice(-40)}`
+    // Both answers are in the line, each with its own rows/withSession/matched, plus which one was
+    // used: "no session" and "I asked the wrong workspace" must not look the same in a log.
+    const metrics = (answer, diag, scope) =>
+      answer?.answered === true
+        ? `${diag?.rows}/${diag?.withSession}/${diag?.matched}`
+        : hostReason('agents.list', scope)
     const agentLineNow =
       `${hint.workspaceId === '-' ? '-' : (hint.workspaceId ?? '-')}` +
       ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
       ` => ${agentLabel}` +
-      ` agents=${found?.rows}/${found?.withSession}/${found?.matched}` +
-      (found?.error === undefined ? '' : ` ${found.error}`) +
+      ` from=${sessionSource ?? 'none'}` +
+      ` context=${metrics(contextList, found, 'context')}` +
+      ` focused=${metrics(focusedList, focusedFound, 'focused')}` +
       (selection === null ? '' : ` picked=${selection.slice(0, 8)}`)
     if (agentLineNow !== agentLine) {
       agentLine = agentLineNow
@@ -341,19 +421,32 @@ export default async function activate(orca) {
     // The list exists only when there is something to choose, and `current` is the session actually
     // on screen — not the id that was asked for, which may have no row yet. Asking the database
     // which rows exist is a second read, so it waits until a list exists at all.
-    const choosing = { rows: rowsForList, selected: selection, automatic: automaticId(listed), staleAt }
+    // The rows are the list of the answer being described: the panel's own workspace when Orca knows
+    // it, else the focused one — never a mix, since the two may be different workspaces. When neither
+    // answers, the panel's own last answer stands, labelled with its time.
+    const useFocusedRows = !fromContext && focusedList?.answered === true
+    const choiceRows = fromContext ? contextRows : useFocusedRows ? ownOfFocused : lastOwn.rows
+    const choosing = {
+      rows: choiceRows,
+      selected: selection,
+      automatic: automaticId(listed),
+      staleAt: fromContext ? staleAt : useFocusedRows ? null : lastOwn.at
+    }
     const resolved = status.ok ? (status.session?.sessionId ?? null) : null
     let choices = buildChoices({ ...choosing, resolved })
     if (choices !== null) {
       choices = buildChoices({
         ...choosing,
         resolved,
-        written: writtenSessions(dbPath, rowsForList.map((row) => row.sessionId))
+        written: writtenSessions(dbPath, choiceRows.map((row) => row.sessionId))
       })
     }
     snapshot = buildSnapshot(status, Date.now(), {
       version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
-      choices
+      choices,
+      // Where the session id came from: a panel should be able to say "this is the focused agent's
+      // session because Orca does not know my workspace" rather than implying Orca named it.
+      sessionSource
     })
 
     const line = snapshot.ok ? null : snapshot.error

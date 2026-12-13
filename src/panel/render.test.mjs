@@ -26,12 +26,29 @@ function withFixture(options = {}) {
   return temp
 }
 
-function snapshotOf(dbPath, config = { execute_threshold_percentage: 30 }) {
+function snapshotOf(dbPath, config = { execute_threshold_percentage: 30 }, sessionSource = null) {
   // A host names the session; the panel never picks one itself.
   return buildSnapshot(readStatus(dbPath, { sessionId: SESSION, now: NOW, config }), NOW, {
-    version: '0.49.132'
+    version: '0.49.132',
+    sessionSource
   })
 }
+
+test('the panel says which session it is showing, and when the host did not name it', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  // The id is on screen, not only in the log: "no row for this session" and "this is the wrong
+  // conversation" look identical unless the panel says which session the numbers belong to.
+  const plain = await render(snapshotOf(dbPath))
+  assert.match(plain, new RegExp(`session ${SESSION.slice(0, 8)} · pi`))
+  assert.doesNotMatch(plain, /from the focused agent/)
+
+  // When the panel's own workspace is unknown to this Orca and the answer came from the focused
+  // agent, that has to be visible too — an id the host never named must not pass for one it did.
+  const focused = await render(snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'focused'))
+  assert.match(focused, new RegExp(`session ${SESSION.slice(0, 8)} · pi · from the focused agent`))
+})
 
 test('the panel draws Magic Context`s status view, section by section', async (t) => {
   const { dbPath, cleanup } = withFixture()

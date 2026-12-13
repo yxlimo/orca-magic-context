@@ -78,11 +78,18 @@ function fakeOrca({
           throw new Error(`this Orca has no handler for ${method}`)
         }
         // A host that answers, then starts refusing, then answers again: the log must not repeat.
-        if (failing !== null && failing.methods.includes(method) && failing.now) {
+        // `workspaces` narrows a failure to some workspace ids — the observed `selector_not_found`
+        // happens for one workspace while `agents.list()` (no workspace: the focused one) still works.
+        const only = failing?.workspaces
+        const narrowed = only === undefined || (params?.workspaceId !== undefined && only.includes(params.workspaceId))
+        if (failing !== null && failing.methods.includes(method) && failing.now && narrowed) {
           throw new Error(failing.message)
         }
         if (method === 'agents.list') {
-          return { agents: agents ?? [] }
+          // A function of the params, so a test can make the panel's workspace and the focused one
+          // answer differently — which is the whole reason both are asked.
+          const rows = typeof agents === 'function' ? agents(params ?? {}) : (agents ?? [])
+          return { agents: rows }
         }
         if (method === 'storage.get') {
           return { value: store.has(params.key) ? store.get(params.key) : null }
@@ -418,19 +425,23 @@ test('the panel`s workspace decides which project`s session is read', async (t) 
   try {
     await activate(orca)
     await orca.handlers.get('mc.snapshot')(undefined, panelContext)
-    // The first read has no workspace to name yet.
+    // The first read has no workspace to name yet. Both questions go out every read, so the last
+    // call is the focused one and the second-to-last carries the workspace.
     assert.deepEqual(orca.agentCalls.at(-1), {})
+    assert.deepEqual(orca.agentCalls.at(-2), {})
 
     const snapshot = await orca.handlers.get('mc.refresh')(
       { workspaceId: 'ws-project-b' },
       panelContext
     )
-    assert.deepEqual(orca.agentCalls.at(-1), { workspaceId: 'ws-project-b' })
+    // The panel's own workspace is asked about, and the focused one as the answer that survives a
+    // workspace this Orca does not know. Same pair on every read.
+    assert.deepEqual(orca.agentCalls.slice(-2), [{ workspaceId: 'ws-project-b' }, {}])
     assert.equal(snapshot.session.shortId, '01a25f8c')
     // The hint is remembered, so the poll keeps following the same project.
     t.mock.timers.tick(2000)
     await settle()
-    assert.deepEqual(orca.agentCalls.at(-1), { workspaceId: 'ws-project-b' })
+    assert.deepEqual(orca.agentCalls.slice(-2), [{ workspaceId: 'ws-project-b' }, {}])
   } finally {
     await deactivate()
     cleanup()
@@ -551,9 +562,10 @@ test('the agent listing is refused when it belongs to other panes, and the event
     // Another workspace's agent must not be borrowed: with nothing identified, there is no session.
     assert.equal(snapshot.session, null)
     assert.equal(snapshot.notice.code, 'no-session-signal')
+    // Both answers are in the line: each saw one row with a session, and neither matched this panel.
     assert.match(
       orca.logs.join('\n'),
-      /term=1 => none agents=1\/1\/0/,
+      /term=1 => none from=none (context|focused)=1\/1\/0/,
       'the log has to say the listing was there but belonged to other panes'
     )
 
@@ -588,29 +600,35 @@ test('a host method that keeps failing is logged once, and once more when it cle
   try {
     await activate(orca)
     const failedLines = () => orca.logs.filter((line) => line.includes('agents.list failed'))
-    assert.equal(failedLines().length, 1, 'the first failure is worth a line')
+    // One line per question asked: this panel's workspace and the focused one are separate calls, so a
+    // host that refuses both is two facts, not one — each named so the pair is not read as a duplicate.
+    assert.equal(failedLines().length, 2, 'the first failure of each call is worth a line')
+    assert.match(failedLines()[0], /\(context\)$/)
+    assert.match(failedLines()[1], /\(focused\)$/)
 
     for (let poll = 0; poll < 3; poll += 1) {
       t.mock.timers.tick(2000)
       await settle()
     }
-    assert.equal(failedLines().length, 1, 'the same failure repeated is the same line')
+    assert.equal(failedLines().length, 2, 'the same failure repeated is the same line')
 
     // A different failure is news again.
     failing.message = 'permission denied'
     t.mock.timers.tick(2000)
     await settle()
-    assert.equal(failedLines().length, 2)
-    assert.match(orca.logs.filter((line) => line.includes('agents.list failed')).at(-1), /permission denied/)
+    assert.equal(failedLines().length, 4)
+    assert.match(failedLines().at(-1), /permission denied/)
 
-    // And recovering says so, once.
+    // And recovering says so, once per call.
+    const recoveredLines = () => orca.logs.filter((line) => line.includes('agents.list answers again'))
     failing.now = false
     t.mock.timers.tick(2000)
     await settle()
-    assert.equal(orca.logs.filter((line) => line.includes('agents.list answers again')).length, 1)
+    assert.equal(recoveredLines().length, 2)
+    assert.match(recoveredLines()[0], /\(context\)$/)
     t.mock.timers.tick(2000)
     await settle()
-    assert.equal(orca.logs.filter((line) => line.includes('agents.list answers again')).length, 1)
+    assert.equal(recoveredLines().length, 2, 'recovery is not said again on every later poll')
   } finally {
     await deactivate()
     cleanup()
@@ -776,10 +794,11 @@ test('a failed agent list neither ends a choice nor blanks the list', async () =
       assert.equal(typeof during.choices.staleAt, 'number')
     }
     assert.equal(orca.store.get('session-choice/folder:w1').sessionId, SESSION)
-    // Point 1 of the hand-over: always asking must not turn a lasting failure into log spam. The
-    // `picked=` segment lives in the workspace line, and that line is change-detected as a whole —
-    // so it may say a new thing once (the answer stopped coming) and then hold still.
-    assert.equal(orca.logs.filter((line) => line.includes('agents.list failed')).length, 1)
+    // Point 1 of the hand-over: always asking must not turn a lasting failure into log spam. Both
+    // questions fail here, so each says so once — and neither line repeats on the polls that follow.
+    // The `picked=` segment lives in the workspace line, change-detected as a whole, so it may say a
+    // new thing once (the answer stopped coming) and then hold still.
+    assert.equal(orca.logs.filter((line) => line.includes('agents.list failed')).length, 2)
     const workspaceLines = () => orca.logs.filter((line) => line.startsWith('mc: workspace')).length
     const settled = workspaceLines()
     for (let poll = 0; poll < 3; poll += 1) {
@@ -886,6 +905,88 @@ test('a choice belongs to the workspace it was made in, not to the panel', async
     )
     assert.equal(back.choices.selected, SESSION)
     assert.equal(back.session.shortId, SESSION.slice(0, 8))
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a workspace this Orca does not know falls back to the focused agent, and no event can steal it', async () => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  // The reported case: the panel is pinned to a chat tab whose workspace id belongs to another machine
+  // (`selector_not_found` on every read), while `agents.list()` — the focused workspace — answers.
+  const failing = {
+    methods: ['agents.list'],
+    workspaces: ['folder:a74526bd'],
+    message: 'selector_not_found',
+    now: true
+  }
+  const orca = fakeOrca({
+    settings: { dbPath },
+    failing,
+    agents: (params) =>
+      params.workspaceId === undefined
+        ? [{ terminalId: 't-chat', agent: 'pi', state: 'working', stateStartedAt: 7, sessionId: SESSION }]
+        : []
+  })
+  try {
+    await activate(orca)
+    const first = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:a74526bd', terminalIds: [] },
+      panelContext
+    )
+    assert.equal(first.session.shortId, SESSION.slice(0, 8), 'the focused agent is the answer')
+    assert.equal(first.sessionSource, 'focused')
+    assert.match(
+      orca.logs.join('\n'),
+      /from=focused context=selector_not_found focused=1\/1\//,
+      'the log says which answer was used and why the other one was not'
+    )
+
+    // Four seconds later an agent from *another* workspace moves. With no terminals of its own the
+    // panel cannot vouch for an event, so the focused answer stands instead of being replaced — the
+    // flap the owner saw. (Before this, `mine` was true for every event and whoever spoke last won.)
+    const afterEvent = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:a74526bd', terminalIds: [], sessionId: 'another-workspace-session' },
+      panelContext
+    )
+    assert.equal(afterEvent.session.shortId, SESSION.slice(0, 8))
+    assert.equal(afterEvent.sessionSource, 'focused')
+
+    // Once the panel knows its own panes, an event it can tie to them is trusted again.
+    const scoped = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:a74526bd', terminalIds: ['t-chat'], sessionId: 'another-workspace-session' },
+      panelContext
+    )
+    assert.equal(scoped.sessionSource, 'event')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('the panel`s own workspace outranks the focused one, so two open workspaces do not mix', async () => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  // Two workspaces open side by side: the panel belongs to the one holding SESSION, while focus (and
+  // therefore `agents.list()`) is on another workspace's agent. Mixing them would show one project's
+  // numbers under the other project's panel, which is the bug this file exists to keep out.
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: (params) =>
+      params.workspaceId === 'ws-mine'
+        ? [{ terminalId: 't1', agent: 'pi', state: 'done', stateStartedAt: 5, sessionId: SESSION }]
+        : [{ terminalId: 't9', agent: 'pi', state: 'working', stateStartedAt: 99, sessionId: 'other-workspace-session' }]
+  })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'ws-mine', terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.sessionSource, 'context')
   } finally {
     await deactivate()
     cleanup()

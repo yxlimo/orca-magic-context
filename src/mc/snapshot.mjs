@@ -116,7 +116,11 @@ export function buildChoices({
  * `choices` is the session list when the panel has to let a person pick one (see `buildChoices`);
  * null means there was nothing to choose, and the panel shows no list at all.
  */
-export function buildSnapshot(status, now = Date.now(), { version = '', choices = null } = {}) {
+export function buildSnapshot(
+  status,
+  now = Date.now(),
+  { version = '', choices = null, sessionSource = null } = {}
+) {
   const session = status.ok ? status.session : null
   const base = {
     ok: status.ok,
@@ -130,7 +134,13 @@ export function buildSnapshot(status, now = Date.now(), { version = '', choices 
     session: null,
     view: null,
     /** The session list, when picking one is the person's job; null otherwise. */
-    choices
+    choices,
+    /**
+     * How the session id was obtained: `picked` (the person chose it), `event` (an agent event named
+     * it), `context` (this panel's workspace), `focused` (the focused workspace — the panel's own
+     * workspace is unknown to this Orca). Null when there is no session to explain.
+     */
+    sessionSource
   }
   if (!session) {
     // No session is a fact the panel shows, with its cause: the panel only ever reports the agent the

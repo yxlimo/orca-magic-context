@@ -130,13 +130,28 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
    会话」）。这是唯一能与「你正看着哪个」对齐的来源，因为宿主 API 答不出焦点。
 2. **`agent.status.changed` 事件里的 `sessionId`**（agent 自己的会话 id）。面板把 id 交给 worker，worker 用它
    精确查 `session_meta`。
-3. **`orca.agents.list({ workspaceId })`**（需 `agent:read`）的自动答复：正在干活的（working / blocked /
-   waiting）优先，同档取 `stateStartedAt` 最新。面板给了 `terminalIds` 就只接受 `terminalId` 落在其中的行
-   ——面板会收到**所有**工作区的 agent 事件，而 Orca 只回答「聚焦工作区」，不校验就会把别的项目的 agent 当成
-   自己的。
+3. **`orca.agents.list(...)`**（需 `agent:read`）的自动答复：正在干活的（working / blocked / waiting）优先，
+   同档取 `stateStartedAt` 最新。面板给了 `terminalIds` 就只接受 `terminalId` 落在其中的行——面板会收到**所有**
+   工作区的 agent 事件，而 Orca 只回答「聚焦工作区」，不校验就会把别的项目的 agent 当成自己的。
 
-`agents.list` **每次读都问**，即使事件已经给了 id：会话列表要用它，而「选中的会话是否还在这个工作区」也只有
-它答得出（一次本地调用，不读库）。
+`agents.list` **每次读都问两次**，即使事件已经给了 id（都是本地调用，不读库）：
+
+| 问法 | 答的是 | 什么时候用 |
+| --- | --- | --- |
+| `agents.list({ workspaceId })` | 面板**自己**所在的工区 | 能答就用它：两个工作区并排打开时，面板不能描述另一个工作区的 agent |
+| `agents.list()` | **聚焦**工作区，也就是人正看着的那个 | 上一条答不出时用它（`selector_not_found`：chat 标签页钉在一个本机没有的 workspace id 上） |
+
+日志一行带两份答复和用哪一份：`mc: workspace <id> term=<n> => <session> from=context|focused|event|none
+context=<rows/with/匹配> focused=<rows/with/匹配>`。失败的那份写的是原因（`selector_not_found`），不是 `0/0/0`
+——「没有」和「问不到」不许长得一样。
+
+由此派生的两条规则：
+
+- **事件可信度看 `term`**。面板知道自己的 pane（`terminalIds` 非空）才分得出事件来自哪个工作区；`term=0` 时它靠
+  「两边都不知道就算我的」这条让步收事件，于是别的工作区的 agent 一动，事件就到了——现场就是这样：正确的
+  `01a26e10` 进来 4 秒后被另一个 chat 的 `01a26a57` 顶掉。所以 `term=0` 时事件不覆盖已经由列表解析出来的会话。
+- **清理/缓存只认本工作区的答复**。选中的会话是否还在、失败时用哪份旧行，都只由 `context` 那份决定：聚焦那份属于
+  「当前聚焦的工作区」，未必是面板这个。
 
 拿到 id 之后还有一步，否则上面两条都白做：**宿主说的 `sessionId` 不是这张表的键**。Orca 文档里
 `agent.status.changed.sessionId` 是「`agent.resume` 取的 id」，而 pi 的这条 id 是会话转录文件的**完整路径**：
@@ -290,7 +305,7 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 97 例，零依赖，不用先 install
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 118 例，零依赖，不用先 install
 npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
@@ -356,6 +371,10 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 34 | `agents.list` 一直失败时：不清选择、不抹列表、不刷日志 | ✅ `src/worker.test.mjs`「a failed agent list neither ends a choice nor blanks the list」：连续三次失败里 `selected` 与两行都在、`agents.list failed` 只有一行、`mc: workspace` 行稳定后不再增长；恢复后且会话真的不在了才清。变异：把 `rowsForList` 改成恒为 `own` → 用例红（列表被抹掉）；删掉 `answered` 闸门 → 同一用例红 |
 | 35 | 面板不知道自己在哪个工作区时，不拿别人的答复清自己的选择 | ✅ `src/worker.test.mjs`「a choice made without a workspace is not ended by a list about some other workspace」（三个 pane，删掉一个仍留两行可对照）；变异：删掉 `hint.workspaceId !== null` 闸门 → 用例红（选择被清） |
 | 36 | `agents.list` 失败时列表自称是旧的，且带上是哪一刻的答复 | ✅ `src/worker.test.mjs`：新鲜答复 `staleAt` 为 `null`，失败期间是数字；`src/panel/choices.test.mjs`「rows that came from an earlier answer say so, with the time of that answer」断言 `Agent list unavailable — these rows are from <钟表时间>`，并断言行仍在；「a fresh answer carries no such note」断言新鲜时不出现。变异：面板把条件改成恒真 → 新鲜那条红；worker 把 `staleAt` 恒为 `null` → worker 那条红 |
+| 37 | 面板工作区认不出时用聚焦那份答复，且工作区能认出时不串 | ✅ `src/worker.test.mjs`「a workspace this Orca does not know falls back to the focused agent…」：`folder:a74526bd` 每次 `selector_not_found`、`agents.list()` 答得出一行 → 显示该会话且 `sessionSource === 'focused'`，日志 `from=focused context=selector_not_found focused=1/1/…`；「the panel`s own workspace outranks the focused one」：两个工作区各给自己的一份答复 → 显示本工作区的 `SESSION`、`sessionSource === 'context'`。变异：`fromContext` 恒 `false` → 后者红；`trustEvent` 恒 `true` → 前者红 |
+| 38 | 面板不知道自己 pane 时，别的工作区的事件不顶掉已解析的会话 | ✅ 同一例：`term=0` 时再发一条带 `sessionId: 'another-workspace-session'` 的 refresh，`sessionSource` 仍是 `focused`、会话不变；一旦 `terminalIds: ['t-chat']`，同一条事件即为 `sessionSource === 'event'`。变异：`trustEvent` 恒 `true`（等于退回「谁最后响谁赢」）→ 用例红 |
+| 39 | 面板上写着显示的是哪个会话，来源不是本工作区时明说 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, and when the host did not name it」：普通渲染出现 `session 01a25f8c · pi` 且无来源注记；`sessionSource: 'focused'` 时出现 `· from the focused agent`。变异：`sessionLine(data)` 改成 `null` → 用例红 |
+| 40 | 同一个方法问两次时，失败日志不因一份失败一份成功而每次读都抖 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」：两份都失败 → 各一行（`(context)` / `(focused)` 结尾），连续三次轮询不再增长；消息变了才再写；恢复时各一行后不再写。去重状态按 `方法:scope` 分键，否则一份失败一份成功会每次读都写 `failed` + `answers again` |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -421,6 +440,13 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
 
 ## 坑（文档里没有，踩过）
 
+- **面板的 workspace id 可能是脏的**。chat 标签页会把面板钉在一个本机不存在的 workspace id 上（现场是
+  nas-1 上的 bot home），于是 `agents.list({ workspaceId })` 每次 `selector_not_found`，而 `agents.list()`
+  好好的。只问一次就等于只看事件，而 `term=0` 时「两边都不知道就算我的」，别的工作区的事件会把面板顶走
+  ——现场是正确会话进来 4 秒后被另一个 chat 顶掉。修法就是两边都问、认不出来才用聚焦那份，并让事件在
+  `term=0` 时不覆盖列表已解析的答案。
+- **同一个方法在一轮里问两次时，去重键不能只有方法名**：一份失败一份成功会让日志每次读都写一遍
+  `failed` + `answers again`，正好是去重要消除的刷屏。键要用 `方法:scope`，消息里也带上 scope。
 - **`context.panel` 是对象**（`{ id, surface, contributionId }`），不是字符串。按字符串判会让面板永远注册
   不上，轮询就从不推给面板——面板看起来是「死的」。用例里用 `panel: 'p1'` 这种字符串会掩盖它，所以要按
   真实形状写夹具。

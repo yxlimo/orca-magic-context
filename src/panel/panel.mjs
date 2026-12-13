@@ -298,6 +298,29 @@ function choiceDescription(row) {
  * asking. Choosing is therefore the person's job, and "Automatic" is its own row so the choice can
  * be undone without waiting for the picked session to disappear.
  */
+/**
+ * The one source worth naming: the panel borrowed the focused agent's session because Orca does not
+ * know this panel's workspace. `event`, `context` and `picked` all describe an agent of *this*
+ * workspace, so labelling them on every read would be noise; this one is a caveat, not a channel.
+ */
+const QUIET_SOURCES = new Set(['event', 'context', 'picked'])
+
+/**
+ * The session these numbers describe, plus the caveat when the id was not this workspace's own.
+ * Without this line "empty" and "someone else's conversation" are indistinguishable, which is how the
+ * panel looked while it was reading the wrong workspace.
+ */
+function sessionLine(data) {
+  const shortId = data.session?.shortId
+  if (shortId === undefined || shortId === null) {
+    return null
+  }
+  const detail = data.session?.harness ? ` · ${data.session.harness}` : ''
+  const source = data.sessionSource ?? null
+  const caveat = source === null || QUIET_SOURCES.has(source) ? '' : ' · from the focused agent'
+  return h(Text, { muted: true, size: 'xs', truncate: true }, [`session ${shortId}${detail}${caveat}`])
+}
+
 function choicesBlock(choices) {
   const automaticRow = h(ListItem, {
     title: 'Automatic',
@@ -400,6 +423,9 @@ export default function Panel() {
   const view = data.view
   return h(Stack, { gap: 'md' }, [
     header,
+    // Which session these numbers are, said out loud: "nothing here" and "the wrong conversation"
+    // look the same unless the id is on screen. The source says when the host did not name it itself.
+    sessionLine(data),
     // When this workspace holds several sessions, which one these numbers describe is the person's
     // call: the list sits above them so it is obvious the numbers below belong to the marked row.
     data.choices === null ? null : choicesBlock(data.choices),

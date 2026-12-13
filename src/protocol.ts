@@ -102,7 +102,16 @@ export type Snapshot = {
    * automatic answer — the list puts that choice where it belongs.
    */
   choices: Choices | null
+  /**
+   * How the session id was obtained — `picked`, `event`, `context` (this panel's workspace) or
+   * `focused` (the focused workspace, used when Orca does not know this panel's). Shown next to the
+   * id so a session the host never named does not pass for one it did.
+   */
+  sessionSource: SessionSource | null
 }
+
+/** Where a session id came from. `focused` is the one that is not the host naming this panel's agent. */
+export type SessionSource = 'picked' | 'event' | 'context' | 'focused'
 
 /** One session the panel can switch to. */
 export type Choice = {
