@@ -425,10 +425,10 @@ test('the panel`s workspace decides which project`s session is read', async (t) 
   try {
     await activate(orca)
     await orca.handlers.get('mc.snapshot')(undefined, panelContext)
-    // The first read has no workspace to name yet. Both questions go out every read, so the last
-    // call is the focused one and the second-to-last carries the workspace.
-    assert.deepEqual(orca.agentCalls.at(-1), {})
-    assert.deepEqual(orca.agentCalls.at(-2), {})
+    // The first read has no workspace to name yet, so the two questions would be the same one: it is
+    // asked once, and nothing claims to have asked this panel's workspace.
+    assert.deepEqual(orca.agentCalls, [{}])
+    assert.match(orca.logs.join('\n'), /term=- => \S+ from=focused context=- focused=1\/1\/1/)
 
     const snapshot = await orca.handlers.get('mc.refresh')(
       { workspaceId: 'ws-project-b' },
@@ -562,10 +562,10 @@ test('the agent listing is refused when it belongs to other panes, and the event
     // Another workspace's agent must not be borrowed: with nothing identified, there is no session.
     assert.equal(snapshot.session, null)
     assert.equal(snapshot.notice.code, 'no-session-signal')
-    // Both answers are in the line: each saw one row with a session, and neither matched this panel.
+    // With no workspace named there is one question, so one answer — and it must say what it saw.
     assert.match(
       orca.logs.join('\n'),
-      /term=1 => none from=none (context|focused)=1\/1\/0/,
+      /term=1 => none from=none context=- focused=1\/1\/0/,
       'the log has to say the listing was there but belonged to other panes'
     )
 
@@ -599,12 +599,12 @@ test('a host method that keeps failing is logged once, and once more when it cle
   const orca = fakeOrca({ settings: { dbPath }, agents: [], failing })
   try {
     await activate(orca)
+    // Two questions go out only once the panel knows its workspace, so the second one is asked here:
+    // a host that refuses both is two facts, not one — each named so the pair is not read as a repeat.
+    await orca.handlers.get('mc.refresh')({ workspaceId: 'ws-1' }, panelContext)
     const failedLines = () => orca.logs.filter((line) => line.includes('agents.list failed'))
-    // One line per question asked: this panel's workspace and the focused one are separate calls, so a
-    // host that refuses both is two facts, not one — each named so the pair is not read as a duplicate.
-    assert.equal(failedLines().length, 2, 'the first failure of each call is worth a line')
-    assert.match(failedLines()[0], /\(context\)$/)
-    assert.match(failedLines()[1], /\(focused\)$/)
+    const scopes = () => failedLines().map((line) => line.match(/\((context|focused)\)$/)?.[1] ?? 'none')
+    assert.deepEqual([...scopes()].sort(), ['context', 'focused'], 'each failing call gets its own line')
 
     for (let poll = 0; poll < 3; poll += 1) {
       t.mock.timers.tick(2000)

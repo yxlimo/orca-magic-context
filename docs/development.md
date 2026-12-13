@@ -145,6 +145,10 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 context=<rows/with/匹配> focused=<rows/with/匹配>`。失败的那份写的是原因（`selector_not_found`），不是 `0/0/0`
 ——「没有」和「问不到」不许长得一样。
 
+面板还不知道自己的 workspace 时（`workspace.changed` 还没到），这两问会变成同一个问题，所以**只问一次**，日志写
+`context=-`、来源写 `from=focused`：这时候没有「本工作区的答复」这回事，写成 `from=context` 是把一份答复说成两份，
+而两个相同的数字看起来像两次独立的同意。
+
 由此派生的两条规则：
 
 - **事件可信度看 `term`**。面板知道自己的 pane（`terminalIds` 非空）才分得出事件来自哪个工作区；`term=0` 时它靠
@@ -375,6 +379,7 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 38 | 面板不知道自己 pane 时，别的工作区的事件不顶掉已解析的会话 | ✅ 同一例：`term=0` 时再发一条带 `sessionId: 'another-workspace-session'` 的 refresh，`sessionSource` 仍是 `focused`、会话不变；一旦 `terminalIds: ['t-chat']`，同一条事件即为 `sessionSource === 'event'`。变异：`trustEvent` 恒 `true`（等于退回「谁最后响谁赢」）→ 用例红 |
 | 39 | 面板上写着显示的是哪个会话，来源不是本工作区时明说 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, and when the host did not name it」：普通渲染出现 `session 01a25f8c · pi` 且无来源注记；`sessionSource: 'focused'` 时出现 `· from the focused agent`。变异：`sessionLine(data)` 改成 `null` → 用例红 |
 | 40 | 同一个方法问两次时，失败日志不因一份失败一份成功而每次读都抖 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」：两份都失败 → 各一行（`(context)` / `(focused)` 结尾），连续三次轮询不再增长；消息变了才再写；恢复时各一行后不再写。去重状态按 `方法:scope` 分键，否则一份失败一份成功会每次读都写 `failed` + `answers again` |
+| 41 | 面板还不知道自己 workspace 时只问一次，且不把自己的答复冒充成本工作区的 | ✅ `src/worker.test.mjs`「the panel`s workspace decides which project`s session is read」：首读 `agentCalls` 恰好一条 `{}`、日志 `term=- … from=focused context=-`；「the agent listing is refused…」同断言。变异：`namesWorkspace` 恒 `true`（等于照旧问两次）→ 两条用例同时红 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺

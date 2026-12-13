@@ -302,9 +302,14 @@ export default async function activate(orca) {
     //  - `{ workspaceId: null }` asks about the **focused** workspace, which is what the person is
     //    looking at. It is the answer that survives a panel whose workspace id does not resolve here
     //    (a chat tab pinned to a workspace this machine never had: `selector_not_found`, every read).
-    // Both are local calls, not database reads.
+    // With no workspace to name yet (before `workspace.changed` arrives) those are the same question,
+    // so it is asked once and reported as `focused` — calling it `context` would claim a source that
+    // does not exist, and two identical numbers would look like two answers that agreed.
+    const namesWorkspace = hint.workspaceId !== null
     const [contextList, focusedList] = await Promise.all([
-      focusedAgent((method, params) => hostCall(method, params, 'context'), hint),
+      namesWorkspace
+        ? focusedAgent((method, params) => hostCall(method, params, 'context'), hint)
+        : Promise.resolve(null),
       focusedAgent((method, params) => hostCall(method, params, 'focused'), {
         ...hint,
         workspaceId: null
@@ -409,7 +414,7 @@ export default async function activate(orca) {
       ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
       ` => ${agentLabel}` +
       ` from=${sessionSource ?? 'none'}` +
-      ` context=${metrics(contextList, found, 'context')}` +
+      ` context=${namesWorkspace ? metrics(contextList, found, 'context') : '-'}` +
       ` focused=${metrics(focusedList, focusedFound, 'focused')}` +
       (selection === null ? '' : ` picked=${selection.slice(0, 8)}`)
     if (agentLineNow !== agentLine) {
