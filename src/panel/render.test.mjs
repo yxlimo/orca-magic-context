@@ -1,4 +1,4 @@
-// The panel, rendered for real: the shipping `panel.tsx` is transpiled and executed against a
+// The panel, rendered for real: the shipping `panel.mjs` is executed against a
 // stand-in for Orca's `orca` module (see render.mjs), fed by the shipping read layer reading an
 // actual SQLite database. What the assertions read is the text a person would see in the panel.
 import assert from 'node:assert/strict'
@@ -8,7 +8,7 @@ import { test } from 'node:test'
 
 import { readStatus } from '../mc/read.mjs'
 import { buildSnapshot } from '../mc/snapshot.mjs'
-import { fixtureDb, tempDir } from '../mc/test-fixture.mjs'
+import { SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
 import { renderPanel, renderToText } from './render.mjs'
 
 const NOW = 1_700_000_180_000
@@ -26,9 +26,41 @@ function withFixture(options = {}) {
   return temp
 }
 
-function snapshotOf(dbPath, config = { execute_threshold_percentage: 30 }) {
-  return buildSnapshot(readStatus(dbPath, { now: NOW, config }), NOW, { version: '0.49.132' })
+function snapshotOf(
+  dbPath,
+  config = { execute_threshold_percentage: 30 },
+  sessionSource = null,
+  orcaSessionId = null
+) {
+  // A host names the session; the panel never picks one itself.
+  return buildSnapshot(readStatus(dbPath, { sessionId: SESSION, now: NOW, config }), NOW, {
+    version: '0.49.132',
+    sessionSource,
+    orcaSessionId
+  })
 }
+
+test('the panel says which session it is showing, in both id vocabularies', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  // Two ids, two vocabularies: Magic Context's own key and Orca's conversation id look alike, so each
+  // is labelled. Without this line "empty" and "someone else's conversation" look identical too.
+  const plain = await render(snapshotOf(dbPath))
+  assert.match(plain, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca —`))
+  assert.doesNotMatch(plain, /from the focused agent/)
+
+  // An agent event carries Orca's id (`paneKey`); it is shown, short, beside Magic Context's.
+  const withOrca = await render(
+    snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'event', '2d3f7393-7385-4ed4-978d-493e18681605')
+  )
+  assert.match(withOrca, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca 2d3f7393`))
+
+  // When the panel's own workspace is unknown to this Orca and the answer came from the focused
+  // agent, that has to be visible too — an id the host never named must not pass for one it did.
+  const focused = await render(snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'focused'))
+  assert.match(focused, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca — · from the focused agent`))
+})
 
 test('the panel draws Magic Context`s status view, section by section', async (t) => {
   const { dbPath, cleanup } = withFixture()
@@ -110,6 +142,25 @@ test('an unreadable database says so instead of rendering an empty panel', async
   const text = await render(snapshot)
   assert.match(text, /\[card\] context\.db could not be read/)
   assert.doesNotMatch(text, /Context Details/, 'there is nothing to describe, so no sections are drawn')
+})
+
+test('no identified session draws the reason, never another session`s numbers', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  // The database has a session; nothing named one. The panel must not show that session.
+  const unnamed = await render(buildSnapshot(readStatus(dbPath, { now: NOW }), NOW))
+  assert.match(unnamed, /No session identified/)
+  assert.match(unnamed, /Orca did not name the agent in this pane/)
+  assert.doesNotMatch(unnamed, /Context used/, 'another conversation`s numbers must not appear')
+  assert.doesNotMatch(unnamed, /01a25f8c/)
+
+  // Identified but not written yet: the opposite case, with its own words.
+  const unwritten = await render(
+    buildSnapshot(readStatus(dbPath, { sessionId: 'never-written-at-all', now: NOW }), NOW)
+  )
+  assert.match(unwritten, /Magic Context has no row for this session/)
+  assert.match(unwritten, /never-wr/)
 })
 
 test('before the first answer the panel is a spinner, and a worker that never answers says so', async () => {

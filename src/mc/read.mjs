@@ -82,10 +82,19 @@ const SESSION_COLUMNS = [
 ].join(', ')
 
 /**
- * The session row: the one Orca names when it can, else the newest conversation. `is_subagent = 0`
- * skips historian child sessions, which live in the same table but are not a conversation.
+ * The session row of the one session Orca named for this panel — and nothing else.
+ *
+ * The panel shows the Magic Context state of the agent the user is looking at, so a session is only
+ * ever the one the host identified. There is deliberately no "newest session" fallback: picking a
+ * row by `last_response_time` showed the most recently written conversation on the machine, which is
+ * a different conversation from the one on screen whenever another agent (or another project) wrote
+ * last — and nothing on the panel said so. Without an identification the answer is "no session",
+ * with the reason, which is a fact the caller can act on.
+ *
+ * `is_subagent = 0` would skip historian child sessions, but that filter belongs to any listing, not
+ * to a lookup by id: the id the host names is the whole answer.
  */
-function readSessionRow(db, sessionId, errors) {
+function readSessionRow(db, candidates, errors) {
   // A column Magic Context added after this database was created must not fail the whole read: an
   // older schema is the normal case, and one missing column used to take the entire panel down.
   const present = new Set(db.prepare('pragma table_info(session_meta)').all().map((column) => column.name))
@@ -98,24 +107,21 @@ function readSessionRow(db, sessionId, errors) {
       message: `this database has no ${missing.join(', ')} (older Magic Context schema)`
     })
   }
-  const select = columns.join(', ')
-  if (typeof sessionId === 'string' && sessionId.length > 0) {
-    const own = db.prepare(`select ${select} from session_meta where session_id = ?`).get(sessionId)
-    if (own) {
-      return { ...own, source: 'agent' }
+  // Every candidate is a form of the one id the host reported (a transcript path, for pi). They are
+  // tried in order and the first row wins; an id that matches nothing still matches nothing.
+  const lookup = db.prepare(
+    `select ${columns.join(', ')} from session_meta where session_id = ? collate nocase`
+  )
+  for (const candidate of Array.isArray(candidates) ? candidates : [candidates]) {
+    if (typeof candidate !== 'string' || candidate.length === 0) {
+      continue
     }
-    // Orca named a session this database has never written: not an error, the agent is just new.
+    const row = lookup.get(candidate)
+    if (row !== undefined && row !== null) {
+      return row
+    }
   }
-  const forHarness = (harness) =>
-    db
-      .prepare(
-        `select ${select} from session_meta where coalesce(is_subagent, 0) = 0` +
-          `${harness === null ? '' : ' and harness = ?'}` +
-          ' order by last_response_time desc limit 1'
-      )
-      .get(...(harness === null ? [] : [harness]))
-  const recent = forHarness('pi') ?? forHarness(null)
-  return recent ? { ...recent, source: 'recent' } : null
+  return null
 }
 
 /**
@@ -383,16 +389,47 @@ function readCounts(db, sessionId, projectPath, errors) {
 /**
  * One read of the database as plain data: no formatting, no settings. A missing or unreadable
  * database returns `{ ok: false }` rather than throwing, because the panel shows the failure.
- * `options.sessionId` is the agent Orca has focused, if any; see `readSessionRow`.
+ * `options.sessionId` is the session the host identified, and `options.aliases` the other forms of
+ * that same id (pi reports a transcript path where this table stores the id inside the name); see
+ * `readSessionRow`.
  */
 export function readStatus(path, options = {}) {
   let db = null
   const errors = []
   try {
     db = openReadOnly(path)
-    const session = readSessionRow(db, options.sessionId, errors)
+    // Every form of the one id the host named, most specific first; the first row found wins.
+    const candidates = [options.sessionId, ...(Array.isArray(options.aliases) ? options.aliases : [])]
+      .filter((id) => typeof id === 'string' && id.length > 0)
+    const named = candidates[0] ?? ''
+    const session = readSessionRow(db, candidates, errors)
     if (!session) {
-      return { ok: true, dbPath: path, session: null, errors }
+      // Two different "no session", and the panel has to say which: nothing identified the agent in
+      // front of you, or the agent is identified but Magic Context has not written it yet. Neither is
+      // "the newest session on this machine", which is what the panel used to show instead.
+      const reason =
+        named === ''
+          ? {
+              code: 'no-session-signal',
+              message:
+                'Orca did not name the agent in this pane, so there is no session to show. The panel ' +
+                'reports the id it is given; it will not guess another session.'
+            }
+          : {
+              code: 'not-written-yet',
+              message:
+                `Magic Context has no row for session ${named.slice(0, 8)} yet. It writes one when ` +
+                'the agent answers the first turn. This is the id as Orca reports it, reduced to the ' +
+                'name inside a transcript path; check it against the ids in `mc: db footprint`.'
+            }
+      return {
+        ok: true,
+        dbPath: path,
+        session: null,
+        reason,
+        footprint: readFootprint(db, named, errors),
+        errors
+      }
     }
 
     const sessionId = session.session_id
@@ -417,7 +454,6 @@ export function readStatus(path, options = {}) {
       footprint: readFootprint(db, sessionId, errors),
       session: {
         sessionId,
-        source: session.source,
         harness: session.harness ?? '',
         lastResponseTime: session.last_response_time ?? 0,
         inputTokens: session.last_input_tokens ?? 0,
@@ -465,6 +501,42 @@ export function readStatus(path, options = {}) {
       errors,
       error: error instanceof Error ? error.message : String(error)
     }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // The connection is going out of scope either way.
+    }
+  }
+}
+
+/**
+ * Which of these sessions Magic Context has a row for, so the panel can mark the ones it has not
+ * written yet instead of offering a choice that shows nothing.
+ *
+ * Separate from `readStatus` because it answers about sessions other than the one on screen: the
+ * panel's session picker lists what Orca knows, and only this database can say which of those are
+ * real here. Ids are compared case-insensitively, the way `readSessionRow` matches them, and a
+ * database that cannot be opened answers `null` — "cannot tell", which the panel draws as no marks
+ * at all rather than as "none of them exist".
+ */
+export function writtenSessions(path, sessionIds) {
+  const ids = (Array.isArray(sessionIds) ? sessionIds : []).filter(
+    (id) => typeof id === 'string' && id.length > 0
+  )
+  if (ids.length === 0) {
+    return new Set()
+  }
+  let db = null
+  try {
+    db = openReadOnly(path)
+    const placeholders = ids.map(() => '?').join(', ')
+    const rows = db
+      .prepare(`select session_id from session_meta where session_id in (${placeholders}) collate nocase`)
+      .all(...ids)
+    return new Set(rows.map((row) => String(row.session_id).toLowerCase()))
+  } catch {
+    return null
   } finally {
     try {
       db?.close()

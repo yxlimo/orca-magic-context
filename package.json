@@ -8,8 +8,5 @@
     "test": "node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs",
     "render": "node scripts/render-panel.mjs",
     "validate": "orca plugin validate ."
-  },
-  "devDependencies": {
-    "esbuild": "^0.28.2"
   }
 }

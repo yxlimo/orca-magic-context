@@ -100,6 +100,10 @@ orca plugin update yxlimo/orca-magic-context
 - 数据库不在默认位置时，在插件设置里填 `dbPath`。
 - 想看它读到什么：`orca plugin inspect .`、`orca plugin logs local.magic-context`。
 
+**更新插件之后，把面板标签关掉再打开一次。** 已经打开的面板是一个还活着的旧 frame，插件换了它不一定跟着换，
+表现是面板报 `Failed to fetch dynamically imported module: orca-plugin-frame://…/panel.mjs` 或者干脆空白。
+这是 Orca 那边的 frame 生命周期，不是面板渲染的问题；关掉标签重开就会拿到新代码。
+
 ### 面板和 worker 不在同一台机器上时
 
 worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也就是 orca server 那台；面板只是那个 host 给你的
@@ -122,17 +126,82 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
 | `pollSeconds` | `5` | 刷新间隔。 |
 | `dbPath` | 空 | 留空用 `~/.local/share/cortexkit/magic-context/context.db`。 |
 
-权限：`settings:own`、`agent:read`、`workspace:read`。
+权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`。
 
-- `workspace:read` 只用来知道**这个面板挂在哪个工作区**，加上「切换到别的项目」事件。切项目时面板会跟着换
-  成那个项目的会话。
-- `agent:read` 只用来问 orca「这个工作区里哪个 agent 在跑、它对应哪个会话」。两者都拿不到时仍能用，只是退回
-  到「最近的一个会话」，面板底部会标 `newest session` 而不是 `focused agent`。
+- `workspace:read` 只用来接收「工作区变了」事件（切换项目、开新终端）：面板据此重读，切项目时就换成那个项目
+  的会话。
+- `agent:read` 用来问 orca 某个工作区里有哪些 agent。不只是兜底：事件只报「谁刚变了」，这个工作区里到底有几个
+  会话只有 `agents.list` 说得出，而会话列表要用它。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
+- `storage:own` 只存一样东西：每个工作区你选中的会话（见下面「会话列表」）。没有这个授权时选择只在本次运行
+  内有效，日志会说明。
 
-面板不是静态的：agent 每走一步（`agent.status.changed`）都会重读一次库，400 ms 内合并；切项目、开新终端这类
-工作区变化也会立刻重读。默认再叠一层 5 秒轮询兜底。
+面板显示的是**你正看着的那个 agent 的**状态：会话只来自 orca 指认的 id，或者你在会话列表里点的那一个。
+指认不到时面板显示「没有会话」并说明原因（`No session identified` 或 `Magic Context has no row for this
+session`），**不会**退而显示「最近写入的会话」——那是另一场对话的数字。这条是刻意的：宁可空着，也不显示不属于
+你的数据。
 
-升级到带 `workspace:read` 的版本后，orca 会再要一次批准：新增能力属于新的授权集。
+面板标题下面那行写着它显示的是哪个会话，两套 id 都带标签，因为这两套长得像、答的是两个问题：
+
+```
+MC 01a26e10 · pi · Orca 2d3f7393
+MC 01a26e10 · pi · Orca —
+```
+
+`MC` 是 Magic Context 自己的会话键（它的库和它自己的 TUI 用它）；`Orca` 是 Orca 那边的会话 id，就是你从 orca 的
+tab 引用里复制到的 `structured-agent-session-2d3f7393-…` 里那段。`Orca —` 不是缺数据待补：**这个 id 只随 agent
+事件（`paneKey`）来，而 `agents.list` 的行走不带给它**，所以会话来自列表时没有可显示的值——面板宁可写破折号，也不
+从 pid、路径或转录文件名里猜。有这一行，才能分清「这个会话还没有数据」和「显示的是另一场对话」。
+
+问 orca「这个工作区有哪些 agent」时会问两次：一次带面板自己的工作区 id，一次不带（不带就是「当前聚焦的工作区」）。
+**面板工作区能被 orca 认出来时用它**，两个工作区并排打开时不会串；**认不出来时（`selector_not_found`）才用聚焦
+那份**，这时那行会多写一句 `· from the focused agent`，因为 id 不是 orca 为这个面板指认的。日志把两次答复都
+打出来，并标出最后用了哪一份：
+
+```
+mc: workspace folder:a74526bd term=0 => 01a26e10 from=focused context=selector_not_found focused=2/1/1
+```
+
+还有一条：面板不知道自己的 pane（`term=0`）时，它分辨不出一个 agent 事件来自哪个工作区。这种时候事件不再
+覆盖已经解析出来的会话——否则另一个工作区的 agent 动一下就会把面板换走（现场就是这样：4 秒后被别的会话顶掉）。
+
+orca 给的那条 id 与库里的键不总是同一个形态：pi 报的是会话转录文件的路径（`…\2026-12-12T13-00-32-205Z_01a26a57-….jsonl`），
+库里存的是文件名里那段 id。插件会把它归一化再查（取最后一段、去扩展名、取 uuid / 时间戳之后那段），
+原始值也留作候选。所以「路径形态的 sessionId」不影响显示，日志里会连同两种形态一起打出来。
+
+面板不是静态的：agent 每走一步都会重读一次库（400 ms 内合并，不会一个 token 一次请求）；切项目、开新终端也会
+立刻重读。默认再叠一层 5 秒轮询兜底。
+
+### 一个工作区里有多个会话时：面板上的会话列表
+
+orca 的插件 API **答不出「你正看着哪个会话」**：`events.subscribe` 里没有焦点事件，`agents.list` 的每一行
+也没有 focused 标记，`PanelContext` 只有一个 panel id。所以一个工作区里挂着多个会话时（比如 bot home 里
+一个 Home 会话加一个正在跑的会话），自动规则只能猜：它挑「在跑的 > 起得最晚的」，切到空闲会话不会有任何信号。
+
+插件因此把这件事交回给你：**该工作区有多个带会话的 agent 时**，面板头部出现一行 `Sessions in this workspace`。
+
+```
+Sessions in this workspace
+  Automatic               — follow the agent that is working (01a25f8c)
+  pi pane                 — 01a25f8c · working
+  opencode pane           — b0b0b0b0 · done · not in Magic Context yet
+```
+
+- 每行是**面板所在工作区**的一个会话：pane 标题、归一化后的短 id、agent 状态；库里还没有这个会话时标
+  `not in Magic Context yet`，连库都读不到时标 `could not check`（两者不是一回事，不会混着说）。
+- `[current]` 标记只有一处，就是下面这些数字所属的那个会话。
+- 点一行 = 显式选择。**选择压过自动规则，也压过事件**：选中之后别的 agent 动起来不会把面板换走。只有两种情况
+  会结束这个选择——那个会话从 `agents.list` 里消失（关掉了那个 pane），或者你点了 `Automatic`。问不到
+  `agents.list` 时不算「消失」：一次失败不改变任何东西，列表也照旧用上一次的答复画，并在列表上方写明
+  `Agent list unavailable — these rows are from 14:32:07`。行是旧的，就得说它是旧的。
+- 选择按**工作区**记（`folder:…` / `identity:…`，不是带路径的原始 id），存进插件私有存储，重启 orca 后还在；
+  每个工作区各记各的，同一个面板切到另一个项目不会带走上一个项目的选择。
+- 只有一个会话时不显示这个列表：没有可选的，多点一下反而碍事。
+
+权限里因此多了 `storage:own`（只读写插件自己的键值存储，用来记住这个选择）。**升级到这一版后 orca 会再要一次
+批准**：新增能力属于新的授权集。
+
+上游对应 issue：stablyai/orca#55425（Plugin API 缺 focused session 与同工作区焦点变化事件）。
+拿到之后这个列表可以保留作为显式覆盖，自动答案则不再需要猜。
 
 ## 支持的版本
 
@@ -141,7 +210,7 @@ manifest 声明 `engines.orca: ">=1.4.248"`。这个下限来自 orca 文档的�
 | 用到的东西 | 文档要求 |
 | --- | --- |
 | `execution: "trusted-worker"` | 1.4.245 |
-| 面板 `ui: "components"`（含 `.tsx` entry 由 orca 转译） | 1.4.246 |
+| 面板 `ui: "components"`（entry 是 `.mjs`，不需要 orca 转译） | 1.4.246 |
 | `contributes.statusBarItems` + `statusBar.update` | 1.4.248 |
 | `workspace.changed` / `workspace.readContext` | 1.0 |
 | `agents.list({ workspaceId })`（按面板所在工作区选会话） | host API 1.10；更早的宿主退回「聚焦工作区」 |
