@@ -6,7 +6,13 @@ import { join, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { sessionIdsFor } from '../host-session.mjs'
-import { DB_RELATIVE_PATH, readStatus, resolveDbPath } from './read.mjs'
+import {
+  DB_RELATIVE_PATH,
+  readProject,
+  projectPathForSession,
+  readStatus,
+  resolveDbPath
+} from './read.mjs'
 import { ALL_TABLES, PROJECT, SESSION, fixtureDb, tempDir } from './test-fixture.mjs'
 
 /** A fixture database, read once, with the temporary directory cleaned up afterwards. */
@@ -307,4 +313,144 @@ test('the database path defaults to Magic Context`s own location', () => {
   // that concatenation are otherwise indistinguishable, which is how the Windows failure shipped.
   assert.equal(resolveDbPath('', `${join('/home/x', '')}${sep}`), expected)
   assert.equal(resolveDbPath('', '/home/x/'), expected)
+})
+
+/** The fixture session's own timestamp: fixture rows are placed relative to it. */
+const T0 = 1_700_000_000_000
+const DAY = 86_400_000
+
+/**
+ * The fixture's own project plus the rows the workspace session list has to sift: a second
+ * session in the project, one older than the window, one that is a subagent, and one in another
+ * project. Each is a row a person would or would not expect to see under this project.
+ */
+function projectRows(dbPath) {
+  const db = new DatabaseSync(dbPath)
+  const meta = db.prepare(
+    'insert into session_meta (session_id, harness, last_response_time, last_context_percentage, is_subagent) values (?,?,?,?,?)'
+  )
+  const project = db.prepare('insert into session_projects values (?,?,?,?)')
+  // Newer than the fixture's session: same project, another harness.
+  meta.run('recent-other', 'opencode', T0 + 60_000, 12.5, 0)
+  project.run('recent-other', 'opencode', PROJECT, T0 + 60_000)
+  meta.run('stale-session', 'pi', T0 - 8 * DAY, 30, 0)
+  project.run('stale-session', 'pi', PROJECT, T0 - 8 * DAY)
+  // Newest of all, but a subagent: the list is for conversations a person opens.
+  meta.run('subagent-session', 'pi', T0 + 120_000, 5, 1)
+  project.run('subagent-session', 'pi', PROJECT, T0 + 120_000)
+  meta.run('other-project-session', 'pi', T0 + 120_000, 5, 0)
+  project.run('other-project-session', 'pi', '/elsewhere', T0 + 120_000)
+  db.close()
+}
+
+test('the project session list holds this project`s recent, non-subagent sessions newest first', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  projectRows(dbPath)
+
+  const list = readProject(dbPath, PROJECT, { now: T0 + 180_000 })
+  assert.equal(list.ok, true)
+  assert.deepEqual(
+    list.sessions.map((row) => row.sessionId),
+    ['recent-other', SESSION]
+  )
+  assert.equal(list.total, 2)
+  assert.equal(list.sessions[0].harness, 'opencode')
+  assert.equal(list.sessions[0].usagePercentage, 12.5)
+  assert.equal(list.sessions[0].lastResponseTime, T0 + 60_000)
+  assert.deepEqual(list.errors, [])
+  // Nothing outside the project, older than the window, or a subagent was listed.
+  assert.equal(list.sessions.some((row) => row.sessionId === 'other-project-session'), false)
+  assert.equal(list.sessions.some((row) => row.sessionId === 'stale-session'), false)
+  assert.equal(list.sessions.some((row) => row.sessionId === 'subagent-session'), false)
+
+  // Seven days is the default window, and it is a real boundary: at 7 days minus a millisecond
+  // the fixture's session is still inside, a millisecond later it is out.
+  const inside = readProject(dbPath, PROJECT, { now: T0 + 7 * DAY - 1 })
+  assert.equal(inside.sessions.some((row) => row.sessionId === SESSION), true)
+  const outside = readProject(dbPath, PROJECT, { now: T0 + 7 * DAY + 1 })
+  assert.equal(outside.sessions.some((row) => row.sessionId === SESSION), false)
+  // The second session, a minute newer, is still inside; the fixture's own is the one that fell out.
+  assert.deepEqual(
+    outside.sessions.map((row) => row.sessionId),
+    ['recent-other']
+  )
+  assert.equal(outside.total, 1)
+  // A wider window is what lets the eight-day-old session in, so it is the window at work.
+  const wide = readProject(dbPath, PROJECT, { now: T0 + 180_000, windowMs: 9 * DAY })
+  assert.deepEqual(
+    wide.sessions.map((row) => row.sessionId),
+    ['recent-other', SESSION, 'stale-session']
+  )
+  assert.equal(wide.total, 3)
+})
+
+test('the project session list is capped and says how many it left out', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  projectRows(dbPath)
+
+  const capped = readProject(dbPath, PROJECT, { now: T0 + 180_000, limit: 1 })
+  assert.deepEqual(
+    capped.sessions.map((row) => row.sessionId),
+    ['recent-other']
+  )
+  assert.equal(capped.total, 2, 'total counts every session in the window, not the page')
+})
+
+test('a database predating the subagent column still lists its sessions', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  projectRows(dbPath)
+  const db = new DatabaseSync(dbPath)
+  db.exec('alter table session_meta drop column is_subagent')
+  db.close()
+
+  const list = readProject(dbPath, PROJECT, { now: T0 + 180_000 })
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.errors, [])
+  assert.equal(list.total, 3, 'without the column the filter is dropped, not the list')
+})
+
+test('an unreadable project listing is an error entry, not an empty project', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  // The fixture always creates this table; an old schema without it is what the read must survive.
+  const db = new DatabaseSync(dbPath)
+  db.exec('drop table session_projects')
+  db.close()
+
+  const list = readProject(dbPath, PROJECT, { now: T0 + 180_000 })
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.sessions, [])
+  assert.ok(list.errors.some((error) => error.field === 'projectSessions'))
+})
+
+test('nothing named as a project asks the database nothing', () => {
+  assert.deepEqual(readProject('/does/not/exist.db', '', { now: T0 + 180_000 }), {
+    ok: true,
+    path: null,
+    sessions: [],
+    total: 0,
+    errors: []
+  })
+})
+
+test('a session`s own project binding answers which project it belongs to', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  projectRows(dbPath)
+
+  assert.equal(projectPathForSession(dbPath, [SESSION]), PROJECT)
+  // Case-insensitive, the same way the session lookup is.
+  assert.equal(projectPathForSession(dbPath, [SESSION.toUpperCase()]), PROJECT)
+  // Any of the candidate forms may be the bound one.
+  assert.equal(projectPathForSession(dbPath, ['not-bound', 'recent-other']), PROJECT)
+  assert.equal(projectPathForSession(dbPath, ['not-bound-at-all']), null)
+  assert.equal(projectPathForSession(dbPath, []), null)
 })

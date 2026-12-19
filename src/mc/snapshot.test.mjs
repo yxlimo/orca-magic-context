@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { readStatus } from './read.mjs'
-import { buildChoices, buildSnapshot } from './snapshot.mjs'
+import { buildSessions, buildSnapshot } from './snapshot.mjs'
 import { fixtureDb, PROJECT, SESSION, tempDir } from './test-fixture.mjs'
 
 const NOW = 1_700_000_180_000
@@ -262,36 +262,49 @@ test('a compacted session swaps to Magic Context`s knowledge view', (t) => {
   ])
 })
 
-test('the session list appears only when there is more than one session to choose', () => {
-  const one = [{ sessionId: SESSION, title: 'pi', agent: 'pi', state: 'working' }]
-  const two = [...one, { sessionId: 'other', title: 'oc', agent: 'opencode', state: 'done' }]
-
-  // One session, shown or not, needs no list: pressing the only row would change nothing.
-  assert.equal(buildChoices({ rows: one, resolved: SESSION }), null)
-  assert.equal(buildChoices({ rows: one, resolved: null }), null)
-  assert.equal(buildChoices({ rows: [], resolved: null }), null)
-
-  const twoRows = buildChoices({ rows: two, resolved: SESSION })
-  assert.equal(twoRows.rows.length, 2)
-  assert.equal(twoRows.current, SESSION)
+test('the project session list marks the session on screen and says how many it left out', () => {
+  const list = buildSessions({
+    project: 'git:abc',
+    from: 'workspace',
+    now: NOW,
+    current: SESSION,
+    total: 5,
+    sessions: [
+      { sessionId: 'aaaa1111', harness: 'pi', lastResponseTime: NOW - 5 * 60_000 },
+      { sessionId: SESSION, harness: 'opencode', lastResponseTime: NOW - 80 * 60_000 }
+    ]
+  })
+  assert.equal(list.project, 'git:abc')
+  assert.equal(list.from, 'workspace')
+  assert.equal(list.windowDays, 7)
+  assert.equal(list.more, 3)
+  assert.deepEqual(
+    list.rows.map((row) => [row.shortId, row.harness, row.age, row.current]),
+    [
+      ['aaaa1111', 'pi', '5m ago', false],
+      [SESSION.slice(0, 8), 'opencode', '1h ago', true]
+    ]
+  )
 })
 
-test('a session the database could not be asked about is marked unknown, not missing', () => {
-  const rows = [
-    { sessionId: SESSION, title: 'pi', agent: 'pi', state: 'working' },
-    { sessionId: 'unwritten', title: 'oc', agent: 'opencode', state: 'done' }
-  ]
+test('an unknown project is no list at all, not an empty project', () => {
+  // With no project key nothing can be listed: the panel draws no list rather than claiming the
+  // project holds no sessions.
+  assert.equal(buildSessions({ project: null, sessions: [] }), null)
 
-  // `null` (could not read the database) and `false` (no row for it) are different sentences, and
-  // the panel must not turn one into the other.
-  const unknown = buildChoices({ rows, written: null, resolved: SESSION })
-  assert.deepEqual(
-    unknown.rows.map((row) => row.written),
-    [null, null]
-  )
-  const known = buildChoices({ rows, written: new Set([SESSION.toLowerCase()]), resolved: SESSION })
-  assert.deepEqual(
-    known.rows.map((row) => row.written),
-    [true, false]
-  )
+  // A known project with nothing in the window is an empty list, and says how the key was found.
+  const empty = buildSessions({ project: 'dir:abc', from: 'session', sessions: [], total: 0, now: NOW })
+  assert.deepEqual(empty.rows, [])
+  assert.equal(empty.more, 0)
+  assert.equal(empty.from, 'session')
+
+  // No session on screen: nothing is marked current.
+  const unmarked = buildSessions({
+    project: 'dir:abc',
+    now: NOW,
+    current: null,
+    sessions: [{ sessionId: SESSION, harness: 'pi', lastResponseTime: NOW }]
+  })
+  assert.equal(unmarked.rows[0].current, false)
+  assert.equal(unmarked.rows[0].age, 'just now')
 })

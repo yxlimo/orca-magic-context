@@ -11,7 +11,14 @@ const here = dirname(fileURLToPath(import.meta.url))
 const read = (name) => readFileSync(join(here, name), 'utf8')
 
 // `mc/` is the copied Magic Context read layer; the rest is this plugin's Orca-side code.
-const sources = ['mc/read.mjs', 'mc/text.mjs', 'mc/snapshot.mjs', 'settings.mjs', 'protocol.ts']
+const sources = [
+  'mc/read.mjs',
+  'mc/identity.mjs',
+  'mc/text.mjs',
+  'mc/snapshot.mjs',
+  'settings.mjs',
+  'protocol.ts'
+]
 
 test('no module writes to the database', () => {
   for (const name of sources) {
@@ -87,6 +94,9 @@ test('the worker only reaches the orca members the worker API actually has', () 
 test('every module imports only orca, node builtins and relative files', () => {
   const files = [
     'mc/read.mjs',
+    'mc/identity.mjs',
+    'mc/identity.test.mjs',
+    'panel/sessions.test.mjs',
     'mc/text.mjs',
     'mc/snapshot.mjs',
     'mc/source.mjs',

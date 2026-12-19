@@ -2,13 +2,14 @@
 // panels, stops polling when nothing is watching, and follows the database being renamed away and
 // put back. Node's mock timers stand in for the clock, so no test waits.
 import assert from 'node:assert/strict'
-import { renameSync } from 'node:fs'
+import { mkdirSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
 import activate, { deactivate } from '../worker/main.mjs'
-import { fixtureDb, SESSION, tempDir } from './mc/test-fixture.mjs'
+import { directoryIdentity } from './mc/identity.mjs'
+import { fixtureDb, PROJECT, SESSION, tempDir } from './mc/test-fixture.mjs'
 
 /** The agent the fixture's session belongs to, as `agents.list` reports it. */
 const defaultAgent = {
@@ -29,7 +30,8 @@ function fakeOrca({
   statusBarMethod = true,
   agents = [defaultAgent],
   failing = null,
-  stored = null
+  stored = null,
+  workspaces = []
 } = {}) {
   const pushed = []
   const handlers = new Map()
@@ -44,8 +46,8 @@ function fakeOrca({
   const calls = []
   const implemented = new Set(
     statusBarMethod === false
-      ? ['agents.list', 'storage.get', 'storage.set']
-      : ['statusBar.update', 'agents.list', 'storage.get', 'storage.set']
+      ? ['agents.list', 'storage.get', 'storage.set', 'workspace.list']
+      : ['statusBar.update', 'agents.list', 'storage.get', 'storage.set', 'workspace.list']
   )
   /** The plugin's private store: a real key/value bag, so a choice can be seen to survive a restart. */
   const store = new Map(Object.entries(stored ?? {}))
@@ -84,6 +86,12 @@ function fakeOrca({
         const narrowed = only === undefined || (params?.workspaceId !== undefined && only.includes(params.workspaceId))
         if (failing !== null && failing.methods.includes(method) && failing.now && narrowed) {
           throw new Error(failing.message)
+        }
+        if (method === 'workspace.list') {
+          // Each row carries the directory behind a workspace id, which the worker turns into a
+          // Magic Context project identity; `hostId: 'local'` is the host this worker runs on.
+          const rows = typeof workspaces === 'function' ? workspaces(params ?? {}) : workspaces
+          return { workspaces: rows, truncated: false }
         }
         if (method === 'agents.list') {
           // A function of the params, so a test can make the panel's workspace and the focused one
@@ -635,276 +643,345 @@ test('a host method that keeps failing is logged once, and once more when it cle
   }
 })
 
-/**
- * A workspace holding two sessions, one of them not written to Magic Context yet. `agents.list` is a
- * mutable array, so a test can make a session leave the workspace the way closing its pane does.
- */
-function twoSessionWorkspace(dbPath) {
+const DAY = 86_400_000
+
+/** A workspace whose directory is a plain folder, plus the project identity Magic Context uses for it. */
+function workspaceProject(dir, name = 'workspace') {
+  const path = join(dir, name)
+  mkdirSync(path, { recursive: true })
+  return {
+    workspace: { id: `folder:${name}`, path, hostId: 'local', kind: 'folder', name, branch: null },
+    project: directoryIdentity(path)
+  }
+}
+
+/** A session row in Magic Context's database, optionally bound to a project, with a chosen age. */
+function addSession(dbPath, { sessionId, project, harness = 'pi', at = Date.now(), subagent = 0 }) {
   const db = new DatabaseSync(dbPath)
-  // A row for a session another harness wrote, so one candidate is in the database and one is not.
+  db.prepare('delete from session_meta where session_id = ?').run(sessionId)
   db.prepare(
     'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
-  ).run('other-session', 'opencode', 1_900_000_000_000, 0)
+  ).run(sessionId, harness, at, subagent)
+  if (project !== undefined) {
+    db.prepare('delete from session_projects where session_id = ?').run(sessionId)
+    db.prepare('insert into session_projects values (?,?,?,?)').run(sessionId, harness, project, at)
+  }
   db.close()
-  return [
+}
+
+test('the workspace`s project decides the session list, read from the database', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  const now = Date.now()
+  addSession(dbPath, { sessionId: SESSION, project, harness: 'pi', at: now - 1000 })
+  addSession(dbPath, { sessionId: 'recent-other', project, harness: 'opencode', at: now - 3600_000 })
+  // Neither of these belongs in the list: one is a subagent's conversation, one aged out of the week.
+  addSession(dbPath, { sessionId: 'subagent-session', project, at: now - 1000, subagent: 1 })
+  addSession(dbPath, { sessionId: 'stale-session', project, at: now - 8 * DAY })
+  const agents = [
+    { terminalId: 't1', title: 'pi', agent: 'pi', state: 'working', stateStartedAt: 10, sessionId: SESSION }
+  ]
+  const orca = fakeOrca({ settings: { dbPath }, agents, workspaces: [workspace] })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.sessions.project, project)
+    assert.equal(snapshot.sessions.from, 'workspace')
+    assert.equal(snapshot.sessions.windowDays, 7)
+    assert.deepEqual(
+      snapshot.sessions.rows.map((row) => [row.id, row.harness, row.current]),
+      [
+        [SESSION, 'pi', true],
+        ['recent-other', 'opencode', false]
+      ]
+    )
+    assert.equal(snapshot.sessions.more, 0)
+    assert.match(orca.logs.join('\n'), /project=dir:\w+\(workspace\) sessions=2\/2/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('without a usable workspace directory the session`s own project binding supplies the list', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // The fixture's own session, made recent so the seven-day window includes it.
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  // No workspace row this Orca can name locally: `workspace.list` answers, without this workspace.
+  const orca = fakeOrca({ settings: { dbPath }, agents: [defaultAgent], workspaces: [] })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:not-in-list', terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.sessions.project, PROJECT)
+    assert.equal(snapshot.sessions.from, 'session')
+    assert.deepEqual(snapshot.sessions.rows.map((row) => [row.id, row.current]), [[SESSION, true]])
+    assert.match(orca.logs.join('\n'), /project=\S+\(session\) sessions=1\/1/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a pick outranks events, is stored under the workspace id, and ends when its session leaves the list', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  const now = Date.now()
+  addSession(dbPath, { sessionId: SESSION, project, harness: 'pi', at: now - 1000 })
+  addSession(dbPath, { sessionId: 'other-session', project, harness: 'opencode', at: now - 3600_000 })
+  // The other session's agent is working, so the automatic answer is that one.
+  const agents = [
     { terminalId: 't1', title: 'pi pane', agent: 'pi', state: 'done', stateStartedAt: 5, sessionId: SESSION },
     {
       terminalId: 't2',
       title: 'opencode pane',
       agent: 'opencode',
-      state: 'done',
+      state: 'working',
       stateStartedAt: 9,
       sessionId: 'other-session'
     }
   ]
-}
-
-test('more than one session in the workspace turns the list on, and a pick beats the automatic answer', async () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  const orca = fakeOrca({ settings: { dbPath }, agents })
+  const orca = fakeOrca({ settings: { dbPath }, agents, workspaces: [workspace] })
   try {
     await activate(orca)
-    const first = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
-
-    // Two sessions, so which one the panel describes is not something Orca can answer: it says so by
-    // offering the list, with the automatic answer marked as the one it is showing.
-    assert.equal(first.choices.rows.length, 2)
-    assert.equal(first.choices.selected, null)
-    assert.equal(first.choices.current, 'other-session', 'the automatic rule picks the newest agent')
-    assert.equal(first.session.shortId, 'other-se')
-    // The database answer is per row: one session is there, the other has not been written yet.
-    const marks = Object.fromEntries(first.choices.rows.map((row) => [row.id, row.written]))
-    assert.deepEqual(marks, { [SESSION]: true, 'other-session': true })
+    const first = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1', 't2'] },
+      panelContext
+    )
+    assert.deepEqual(
+      first.sessions.rows.map((row) => [row.id, row.current]),
+      [
+        [SESSION, false],
+        ['other-session', true]
+      ]
+    )
+    assert.equal(first.session.shortId, 'other-se', 'the automatic answer picks the working agent')
 
     const picked = await orca.handlers.get('mc.select')(
-      { workspaceId: 'folder:w1', sessionId: SESSION },
+      { workspaceId: workspace.id, sessionId: SESSION },
       panelContext
     )
     assert.equal(picked.session.shortId, SESSION.slice(0, 8))
-    assert.equal(picked.choices.selected, SESSION)
-    assert.equal(picked.choices.current, SESSION)
+    assert.equal(picked.sessionSource, 'picked')
+    // Remembered by the id Orca lists the workspace by, not by the raw path-bearing one.
+    assert.deepEqual(orca.store.get(`session-choice/${workspace.id}`), { sessionId: SESSION })
+    assert.deepEqual(picked.sessions.rows.map((row) => row.current), [true, false])
 
     // An event naming the other session must not steal the panel back: a pick is not a hint.
     const afterEvent = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:w1', sessionId: 'other-session', terminalIds: ['t1', 't2'] },
+      { workspaceId: workspace.id, terminalIds: ['t1', 't2'], sessionId: 'other-session' },
       panelContext
     )
     assert.equal(afterEvent.session.shortId, SESSION.slice(0, 8))
+    assert.equal(afterEvent.sessionSource, 'picked')
 
-    // Remembered by the id Orca lists the workspace by, not by the raw path-bearing one.
-    assert.deepEqual(orca.store.get('session-choice/folder:w1'), { sessionId: SESSION })
-    assert.match(orca.logs.join('\n'), /session choice = 01a25f8c for folder:w1 \(picked in the panel\)/)
-  } finally {
-    await deactivate()
-    cleanup()
-  }
-})
-
-test('a remembered choice is read back when the worker starts again', async () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  const first = fakeOrca({ settings: { dbPath }, agents })
-  let carried = null
-  try {
-    await activate(first)
-    await first.handlers.get('mc.select')({ workspaceId: 'folder:w1', sessionId: SESSION }, panelContext)
-    carried = Object.fromEntries(first.store)
-  } finally {
-    await deactivate()
-  }
-  const second = fakeOrca({ settings: { dbPath }, agents, stored: carried })
-  try {
-    await activate(second)
-    const snapshot = await second.handlers.get('mc.snapshot')(
-      { workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] },
-      panelContext
-    )
-    assert.equal(snapshot.choices.selected, SESSION)
-    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
-  } finally {
-    await deactivate()
-    cleanup()
-  }
-})
-
-test('a choice ends when that session leaves the workspace, and only then', async () => {
-  const { dbPath, cleanup } = tempDir()
-  fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  const orca = fakeOrca({ settings: { dbPath }, agents })
-  try {
-    await activate(orca)
-    await orca.handlers.get('mc.select')({ workspaceId: 'folder:w1', sessionId: SESSION }, panelContext)
-
-    // The picked session's pane closes: the choice has nothing left to point at.
-    agents.splice(0, 1)
+    // The picked session's last response ages past seven days: it leaves the list, and a pick with
+    // nothing left to point at ends instead of showing a session the project no longer lists.
+    addSession(dbPath, { sessionId: SESSION, project, harness: 'pi', at: now - 8 * DAY })
     const after = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:w1', terminalIds: ['t2'] },
+      { workspaceId: workspace.id, terminalIds: ['t1', 't2'] },
       panelContext
     )
-    // One session left, so there is nothing to choose any more: the list goes away entirely and the
-    // panel is back to describing the only one there is.
-    assert.equal(after.choices, null)
     assert.equal(after.session.shortId, 'other-se', 'back to the automatic answer')
-    assert.equal(orca.store.get('session-choice/folder:w1'), null)
-    const clearLines = orca.logs.filter((line) => line.includes('session choice cleared'))
-    assert.equal(clearLines.length, 1)
-    assert.match(clearLines[0], /no longer in this workspace/)
+    assert.equal(orca.store.get(`session-choice/${workspace.id}`), null)
+    assert.deepEqual(after.sessions.rows.map((row) => [row.id, row.current]), [['other-session', true]])
+    const cleared = orca.logs.filter((line) => line.includes('session choice cleared'))
+    assert.equal(cleared.length, 1)
+    assert.match(cleared[0], /no longer among this project`s sessions/)
 
-    // A later poll must not clear it again: it is already gone.
-    await orca.handlers.get('mc.refresh')({ workspaceId: 'folder:w1', terminalIds: ['t2'] }, panelContext)
+    // A later poll has nothing to clear again.
+    await orca.handlers.get('mc.refresh')({ workspaceId: workspace.id, terminalIds: ['t1', 't2'] }, panelContext)
     assert.equal(orca.logs.filter((line) => line.includes('session choice cleared')).length, 1)
   } finally {
     await deactivate()
     cleanup()
   }
 })
-test('a failed agent list neither ends a choice nor blanks the list', async () => {
-  const { dbPath, cleanup } = tempDir()
+
+test('a remembered choice is read back when the worker starts again', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  const failing = { methods: ['agents.list'], message: 'no workspace has this id', now: false }
-  const orca = fakeOrca({ settings: { dbPath }, agents, failing })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: SESSION, project, at: Date.now() - 1000 })
+  const agents = [defaultAgent]
+  const first = fakeOrca({ settings: { dbPath }, agents, workspaces: [workspace] })
+  let carried = null
   try {
-    await activate(orca)
-    await orca.handlers.get('mc.select')({ workspaceId: 'folder:w1', sessionId: SESSION }, panelContext)
-    const before = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] },
+    await activate(first)
+    await first.handlers.get('mc.select')({ workspaceId: workspace.id, sessionId: SESSION }, panelContext)
+    carried = Object.fromEntries(first.store)
+  } finally {
+    await deactivate()
+  }
+  const second = fakeOrca({ settings: { dbPath }, agents, workspaces: [workspace], stored: carried })
+  try {
+    await activate(second)
+    const snapshot = await second.handlers.get('mc.snapshot')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
       panelContext
     )
-    assert.equal(before.choices.selected, SESSION)
-    assert.equal(before.choices.rows.length, 2)
-    assert.equal(before.choices.staleAt, null, 'a fresh answer is not labelled stale')
-
-    // The agent list stops answering. It proves nothing about where that session went, so nothing
-    // may be concluded from it — and the rows a person is about to press must not disappear.
-    failing.now = true
-    for (let poll = 0; poll < 3; poll += 1) {
-      const during = await orca.handlers.get('mc.refresh')(
-        { workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] },
-        panelContext
-      )
-      assert.equal(during.choices.selected, SESSION, 'a failed call is not evidence the session left')
-      assert.equal(during.choices.rows.length, 2, 'the last answer it did give still stands')
-      assert.equal(during.session.shortId, SESSION.slice(0, 8))
-      // Stale rows must be labelled as stale: the time says how old this answer is.
-      assert.equal(typeof during.choices.staleAt, 'number')
-    }
-    assert.equal(orca.store.get('session-choice/folder:w1').sessionId, SESSION)
-    // Point 1 of the hand-over: always asking must not turn a lasting failure into log spam. Both
-    // questions fail here, so each says so once — and neither line repeats on the polls that follow.
-    // The `picked=` segment lives in the workspace line, change-detected as a whole, so it may say a
-    // new thing once (the answer stopped coming) and then hold still.
-    assert.equal(orca.logs.filter((line) => line.includes('agents.list failed')).length, 2)
-    const workspaceLines = () => orca.logs.filter((line) => line.startsWith('mc: workspace')).length
-    const settled = workspaceLines()
-    for (let poll = 0; poll < 3; poll += 1) {
-      await orca.handlers.get('mc.refresh')({ workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] }, panelContext)
-    }
-    assert.equal(workspaceLines(), settled, 'a steady failure is not a new line every poll')
-
-    // Once it answers again and the session really is gone, the choice ends.
-    failing.now = false
-    agents.splice(0, 1)
-    const after = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:w1', terminalIds: ['t2'] },
-      panelContext
-    )
-    assert.equal(after.choices, null)
-    assert.equal(orca.store.get('session-choice/folder:w1'), null)
+    assert.equal(snapshot.sessionSource, 'picked')
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.deepEqual(snapshot.sessions.rows.map((row) => [row.id, row.current]), [[SESSION, true]])
   } finally {
     await deactivate()
     cleanup()
   }
 })
 
-test('a choice made without a workspace is not ended by a list about some other workspace', async () => {
-  const { dbPath, cleanup } = tempDir()
+test('a project read that fails keeps the pick, shows no list, and logs the failure once', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  // A third pane, so that dropping the first still leaves a list to check the choice against.
-  agents.push({ terminalId: 't3', title: 'third pane', agent: 'pi', state: 'done', sessionId: 'third-session' })
-  const orca = fakeOrca({ settings: { dbPath }, agents })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: SESSION, project, at: Date.now() - 1000 })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [defaultAgent], workspaces: [workspace] })
   try {
     await activate(orca)
-    // No workspace was ever named (the host never sent `workspace.changed`), so a choice can only be
-    // kept in memory and cannot be checked against an answer whose workspace is equally unknown:
-    // `agents.list` with no workspace answers about the focused one, which may be another project.
-    await orca.handlers.get('mc.select')({ sessionId: SESSION }, panelContext)
-    agents.splice(0, 1)
-    const after = await orca.handlers.get('mc.refresh')({}, panelContext)
-    assert.equal(after.choices.selected, SESSION, 'an unnamed list cannot prove the session left')
-    assert.equal(orca.store.has('session-choice/'), false, 'nothing is remembered without a workspace')
+    const picked = await orca.handlers.get('mc.select')(
+      { workspaceId: workspace.id, sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(picked.sessionSource, 'picked')
+
+    // The project listing starts failing: it proves nothing about where the session went.
+    const db = new DatabaseSync(dbPath)
+    db.exec('drop table session_projects')
+    db.close()
+    const during = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(during.session.shortId, SESSION.slice(0, 8))
+    assert.equal(during.sessionSource, 'picked', 'a failed read must never end a pick')
+    assert.equal(during.sessions, null, 'a failed read is no list, not an empty project')
+    assert.ok(during.errors.some((error) => error.field === 'projectSessions'))
+    assert.deepEqual(orca.store.get(`session-choice/${workspace.id}`), { sessionId: SESSION })
+
+    await orca.handlers.get('mc.refresh')({ workspaceId: workspace.id, terminalIds: ['t1'] }, panelContext)
+    assert.equal(orca.logs.filter((line) => line.includes('read failed — projectSessions')).length, 1)
   } finally {
     await deactivate()
     cleanup()
   }
 })
 
-test('one session in the workspace is not a question, so there is no list', async () => {
+test('a pick made without a workspace stays in memory and is not remembered', async (t) => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
-  const orca = fakeOrca({ settings: { dbPath } })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [defaultAgent] })
+  try {
+    await activate(orca)
+    const picked = await orca.handlers.get('mc.select')({ sessionId: SESSION }, panelContext)
+    assert.equal(picked.sessionSource, 'picked')
+    assert.equal(picked.session.shortId, SESSION.slice(0, 8))
+    assert.equal(picked.sessions.project, PROJECT)
+    assert.equal(picked.sessions.from, 'session')
+    assert.equal(orca.store.size, 0)
+    assert.match(orca.logs.join('\n'), /not remembered/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a project with one session still lists it', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [defaultAgent] })
   try {
     await activate(orca)
     const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
-    assert.equal(snapshot.choices, null)
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.deepEqual(snapshot.sessions.rows.map((row) => [row.id, row.current]), [[SESSION, true]])
   } finally {
     await deactivate()
     cleanup()
   }
 })
 
-test('a workspace with sessions but nothing identified still offers the list', async () => {
-  const { dbPath, cleanup } = tempDir()
+test('the list shows from the workspace`s project even when no session is identified', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  // The event named a session Magic Context has no row for, while the workspace holds two sessions:
-  // nothing can be shown, which is exactly when the list is worth more than an empty panel.
-  const orca = fakeOrca({ settings: { dbPath }, agents })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: 'other-session', project, harness: 'opencode', at: Date.now() - 1000 })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [], workspaces: [workspace] })
   try {
     await activate(orca)
     const snapshot = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:w1', sessionId: 'ghost-session', terminalIds: ['t1', 't2'] },
+      { workspaceId: workspace.id, terminalIds: [] },
       panelContext
     )
     assert.equal(snapshot.session, null)
-    assert.equal(snapshot.notice.code, 'not-written-yet')
-    assert.equal(snapshot.choices.rows.length, 2)
-    assert.equal(snapshot.choices.current, null)
+    assert.equal(snapshot.notice.code, 'no-session-signal')
+    assert.equal(snapshot.sessionSource, null)
+    assert.equal(snapshot.sessions.project, project)
+    assert.equal(snapshot.sessions.from, 'workspace')
+    assert.deepEqual(snapshot.sessions.rows.map((row) => [row.id, row.current]), [['other-session', false]])
   } finally {
     await deactivate()
     cleanup()
   }
 })
 
-test('a choice belongs to the workspace it was made in, not to the panel', async () => {
-  const { dbPath, cleanup } = tempDir()
+test('picks belong to the workspace they were made in, not to the panel', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
-  const orca = fakeOrca({ settings: { dbPath }, agents })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const one = workspaceProject(dir, 'w1')
+  const two = workspaceProject(dir, 'w2')
+  addSession(dbPath, { sessionId: SESSION, project: one.project, at: Date.now() - 1000 })
+  addSession(dbPath, { sessionId: 'other-session', project: two.project, at: Date.now() - 1000 })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [], workspaces: [one.workspace, two.workspace] })
   try {
     await activate(orca)
-    // The same panel, sitting now on one workspace and now on another: each keeps its own answer.
-    await orca.handlers.get('mc.select')({ workspaceId: 'folder:w1', sessionId: SESSION }, panelContext)
     await orca.handlers.get('mc.select')(
-      { workspaceId: 'folder:w2', sessionId: 'other-session' },
+      { workspaceId: one.workspace.id, sessionId: SESSION },
+      panelContext
+    )
+    await orca.handlers.get('mc.select')(
+      { workspaceId: two.workspace.id, sessionId: 'other-session' },
       panelContext
     )
     assert.deepEqual([...orca.store.entries()].sort(), [
-      ['session-choice/folder:w1', { sessionId: SESSION }],
-      ['session-choice/folder:w2', { sessionId: 'other-session' }]
+      [`session-choice/${one.workspace.id}`, { sessionId: SESSION }],
+      [`session-choice/${two.workspace.id}`, { sessionId: 'other-session' }]
     ])
 
     const back = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:w1', terminalIds: ['t1', 't2'] },
+      { workspaceId: one.workspace.id, terminalIds: ['t1'] },
       panelContext
     )
-    assert.equal(back.choices.selected, SESSION)
+    assert.equal(back.sessionSource, 'picked')
     assert.equal(back.session.shortId, SESSION.slice(0, 8))
+    assert.equal(back.sessions.project, one.project)
+    assert.deepEqual(back.sessions.rows.map((row) => row.id), [SESSION])
+
+    const other = await orca.handlers.get('mc.refresh')(
+      { workspaceId: two.workspace.id, terminalIds: ['t2'] },
+      panelContext
+    )
+    assert.equal(other.session.shortId, 'other-se')
+    assert.equal(other.sessions.project, two.project)
   } finally {
     await deactivate()
     cleanup()
@@ -914,6 +991,7 @@ test('a choice belongs to the workspace it was made in, not to the panel', async
 test('a workspace this Orca does not know falls back to the focused agent, and no event can steal it', async () => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
   // The reported case: the panel is pinned to a chat tab whose workspace id belongs to another machine
   // (`selector_not_found` on every read), while `agents.list()` — the focused workspace — answers.
   const failing = {
@@ -993,14 +1071,15 @@ test('the panel`s own workspace outranks the focused one, so two open workspaces
   }
 })
 
-const ORCA_SESSION = '2d3f7393-7385-4ed4-978d-493e18681605'
+const ORCA_SESSION = '2d3f7393-7385-4ed8-978d-493e18681605'
 
 test('Orca`s own session id is reported for the session an event named, and only then', async (t) => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
-  const agents = twoSessionWorkspace(dbPath)
+  // The fixture's own session, recent enough for the seven-day project list so a pick of it stands.
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const orca = fakeOrca({ settings: { dbPath }, agents })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [defaultAgent] })
   try {
     await activate(orca)
     // An agent event names both ids: its own session and Orca's conversation (`paneKey`, parsed by
@@ -1012,6 +1091,8 @@ test('Orca`s own session id is reported for the session an event named, and only
     assert.equal(named.sessionSource, 'event')
     assert.equal(named.orcaSessionId, ORCA_SESSION)
     assert.match(orca.logs.join('\n'), /orca=2d3f7393 from=event/)
+    assert.equal(named.sessions.project, PROJECT, 'the event-named session still gives the project')
+    assert.equal(named.sessions.from, 'session')
 
     // The same session without an Orca id must not keep the old one on screen: the id is about the
     // event that carried it, and an id describing a conversation nobody is looking at is a lie.

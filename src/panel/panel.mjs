@@ -287,36 +287,11 @@ function breakdown(rows) {
   )
 }
 
-/** A wall-clock time, because "12 seconds ago" in a 5-second poll just reads as noise. */
-function clockTime(at) {
-  const when = new Date(at)
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${pad(when.getHours())}:${pad(when.getMinutes())}:${pad(when.getSeconds())}`
+/** What a row says under its id: which harness wrote it, and how long ago it last answered. */
+function sessionDescription(row) {
+  return `${row.harness ?? 'unknown harness'} · ${row.age}`
 }
 
-/** What a row says under its title: the id this database uses, its state, and whether it is there. */
-function choiceDescription(row) {
-  const parts = [row.shortId]
-  if (row.state !== null) {
-    parts.push(row.state)
-  }
-  // `null` is "could not ask", which must not read like "Magic Context has no such session".
-  if (row.written === false) {
-    parts.push('not in Magic Context yet')
-  } else if (row.written === null) {
-    parts.push('could not check')
-  }
-  return parts.join(' · ')
-}
-
-/**
- * The session list, when this workspace holds more than one session.
- *
- * Orca cannot say which one the person is looking at, so with several of them the panel would
- * otherwise have to guess — and a guess that silently changes to whoever ran last is worse than
- * asking. Choosing is therefore the person's job, and "Automatic" is its own row so the choice can
- * be undone without waiting for the picked session to disappear.
- */
 /**
  * The one source worth naming: the panel borrowed the focused agent's session because Orca does not
  * know this panel's workspace. `event`, `context` and `picked` all describe an agent of *this*
@@ -348,40 +323,54 @@ function sessionLine(data) {
   ])
 }
 
-function choicesBlock(choices) {
-  const automaticRow = h(ListItem, {
-    title: 'Automatic',
-    description:
-      choices.automatic === null
-        ? 'the agent that is working, else the newest one'
-        : `follow the agent that is working (${choices.automatic.slice(0, 8)})`,
-    // Only one row may carry the marker: it says which session the numbers below describe. With no
-    // pick that is a session row (the automatic answer), so marking this one too would point at two.
-    current: choices.current === null,
-    onPress: () => void selectSession(null)
-  })
-  return h(Stack, { gap: 'xs' }, [
-    h(Text, { muted: true, size: 'xs', weight: 'medium' }, ['Sessions in this workspace']),
-    // A failed `agents.list` falls back to the last answer it gave. Saying so is the point: a row that
-    // was true a minute ago is not a row that is true now, and only the label can tell them apart.
-    choices.staleAt === null
-      ? null
-      : h(Text, { size: 'xs', tone: 'warning' }, [
-          `Agent list unavailable — these rows are from ${clockTime(choices.staleAt)}`
-        ]),
-    h(List, { label: 'Sessions' }, [
-      automaticRow,
-      ...choices.rows.map((row) =>
-        h(ListItem, {
-          key: row.id,
-          title: row.title ?? row.shortId,
-          description: choiceDescription(row),
-          current: row.id === choices.current,
-          onPress: () => void selectSession(row.id)
-        })
-      )
-    ])
-  ])
+/**
+ * The sessions Magic Context holds for this workspace's project: the project's own record of the
+ * conversations run in this directory (last seven days, subagent sessions excluded), so it is
+ * right even when no Orca agent is identified for this pane. The row whose numbers are on screen
+ * carries the marker; pressing another row shows that session instead, and while one is pinned
+ * "Live conversation" clears it so the panel follows the active agent again.
+ */
+function sessionsBlock(data) {
+  const sessions = data.sessions
+  const rows = [
+    ...(data.sessionSource === 'picked'
+      ? [
+          h(ListItem, {
+            key: 'live',
+            title: 'Live conversation',
+            description: 'follow the active agent again',
+            onPress: () => void selectSession(null)
+          })
+        ]
+      : []),
+    ...sessions.rows.map((row) =>
+      h(ListItem, {
+        key: row.id,
+        title: row.shortId,
+        description: sessionDescription(row),
+        current: row.current,
+        onPress: () => void selectSession(row.id)
+      })
+    )
+  ]
+  const title = `Sessions in this workspace · last ${sessions.windowDays} days`
+  const body = [
+    sessions.rows.length === 0
+      ? h(Text, { muted: true, size: 'xs' }, ['No sessions recorded for this project in that window'])
+      : h(List, { label: 'Sessions' }, rows),
+    sessions.more > 0
+      ? h(Text, { muted: true, size: 'xs' }, [`and ${sessions.more} more in this window`])
+      : null
+  ]
+  // A long list would push the context numbers off screen, so Orca's `Collapsible` folds it. Only the
+  // component Orca's minimum supports is imported (a named import an older Orca lacks is a link error);
+  // a host without `Collapsible` draws the list plain.
+  return ui.has('Collapsible')
+    ? h('Collapsible', { title, defaultOpen: true }, body)
+    : h(Stack, { gap: 'xs' }, [
+        h(Text, { muted: true, size: 'xs', weight: 'medium' }, [title]),
+        ...body
+      ])
 }
 
 export default function Panel() {
@@ -434,7 +423,7 @@ export default function Panel() {
       header,
       // The list belongs here most of all: this is the state where the automatic answer found
       // nothing, and the workspace may still hold the session the person wants.
-      data.choices === null ? null : choicesBlock(data.choices),
+      data.sessions === null ? null : sessionsBlock(data),
       h(EmptyState, {
         icon: 'info',
         title:
@@ -455,7 +444,7 @@ export default function Panel() {
     sessionLine(data),
     // When this workspace holds several sessions, which one these numbers describe is the person's
     // call: the list sits above them so it is obvious the numbers below belong to the marked row.
-    data.choices === null ? null : choicesBlock(data.choices),
+    data.sessions === null ? null : sessionsBlock(data),
     h(Stack, { gap: 'xs' }, [
       h(Row, { justify: 'between', align: 'center' }, [
         h(Text, { size: 'sm', tone: panelTone(view.headline.left.tone), weight: 'medium' }, [

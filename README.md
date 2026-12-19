@@ -128,10 +128,10 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
 
 权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`。
 
-- `workspace:read` 只用来接收「工作区变了」事件（切换项目、开新终端）：面板据此重读，切项目时就换成那个项目
-  的会话。
-- `agent:read` 用来问 orca 某个工作区里有哪些 agent。不只是兜底：事件只报「谁刚变了」，这个工作区里到底有几个
-  会话只有 `agents.list` 说得出，而会话列表要用它。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
+- `workspace:read` 用来接收「工作区变了」事件（切换项目、开新终端），并查 `workspace.list` 拿到工作区目录：
+  会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）。
+- `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 >
+  聚焦工作区）。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
 - `storage:own` 只存一样东西：每个工作区你选中的会话（见下面「会话列表」）。没有这个授权时选择只在本次运行
   内有效，日志会说明。
 
@@ -158,7 +158,7 @@ tab 引用里复制到的 `structured-agent-session-2d3f7393-…` 里那段。`O
 打出来，并标出最后用了哪一份：
 
 ```
-mc: workspace folder:a74526bd term=0 => 01a26e10 from=focused context=selector_not_found focused=2/1/1
+mc: workspace folder:a74526bd term=0 => 01a26e10 orca=- from=focused context=selector_not_found focused=2/1/1 project=git:… sessions=6/6
 ```
 
 还有一条：面板不知道自己的 pane（`term=0`）时，它分辨不出一个 agent 事件来自哪个工作区。这种时候事件不再
@@ -171,38 +171,13 @@ orca 给的那条 id 与库里的键不总是同一个形态：pi 报的是会�
 面板不是静态的：agent 每走一步都会重读一次库（400 ms 内合并，不会一个 token 一次请求）；切项目、开新终端也会
 立刻重读。默认再叠一层 5 秒轮询兜底。
 
-### 一个工作区里有多个会话时：面板上的会话列表
+### 会话列表：这个工作区的项目，最近 7 天
 
-orca 的插件 API **答不出「你正看着哪个会话」**：`events.subscribe` 里没有焦点事件，`agents.list` 的每一行
-也没有 focused 标记，`PanelContext` 只有一个 panel id。所以一个工作区里挂着多个会话时（比如 bot home 里
-一个 Home 会话加一个正在跑的会话），自动规则只能猜：它挑「在跑的 > 起得最晚的」，切到空闲会话不会有任何信号。
+orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/orca#55425）。面板不猜：它按**面板所在工作区的目录**算出 Magic Context 的项目（有 git 用根提交 `git:<sha>`，否则目录哈希 `dir:<…>`），把该项目**最近 7 天、非子代理**的会话列成可折叠的一节 `Sessions in this workspace · last 7 days`。每行是 8 位短 id · harness · 相对时间（如 `01a25f8c · pi · just now`），正在显示的那行带 `[current]`；`and N more in this window` 表示还有多少行没画。别的 harness 写进同一个项目的会话（如 opencode）也在列表里；同仓库的 worktree / clone 共享根提交，所以也共享列表。
 
-插件因此把这件事交回给你：**该工作区有多个带会话的 agent 时**，面板头部出现一行 `Sessions in this workspace`。
+点一行就把面板切到那个会话，并按**工作区**记住（重启 orca 后还在）：选中压过自动规则，也压过别的 agent 的事件。点列表里的 `Live conversation` 回到自动答案；选中的会话离开项目的近 7 天列表（或换了项目）时也会自动回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
 
-```
-Sessions in this workspace
-  Automatic               — follow the agent that is working (01a25f8c)
-  pi pane                 — 01a25f8c · working
-  opencode pane           — b0b0b0b0 · done · not in Magic Context yet
-```
-
-- 每行是**面板所在工作区**的一个会话：pane 标题、归一化后的短 id、agent 状态；库里还没有这个会话时标
-  `not in Magic Context yet`，连库都读不到时标 `could not check`（两者不是一回事，不会混着说）。
-- `[current]` 标记只有一处，就是下面这些数字所属的那个会话。
-- 点一行 = 显式选择。**选择压过自动规则，也压过事件**：选中之后别的 agent 动起来不会把面板换走。只有两种情况
-  会结束这个选择——那个会话从 `agents.list` 里消失（关掉了那个 pane），或者你点了 `Automatic`。问不到
-  `agents.list` 时不算「消失」：一次失败不改变任何东西，列表也照旧用上一次的答复画，并在列表上方写明
-  `Agent list unavailable — these rows are from 14:32:07`。行是旧的，就得说它是旧的。
-- 选择按**工作区**记（`folder:…` / `identity:…`，不是带路径的原始 id），存进插件私有存储，重启 orca 后还在；
-  每个工作区各记各的，同一个面板切到另一个项目不会带走上一个项目的选择。
-- 只有一个会话时不显示这个列表：没有可选的，多点一下反而碍事。
-
-权限里因此多了 `storage:own`（只读写插件自己的键值存储，用来记住这个选择）。**升级到这一版后 orca 会再要一次
-批准**：新增能力属于新的授权集。
-
-上游对应 issue：stablyai/orca#55425（Plugin API 缺 focused session 与同工作区焦点变化事件）。
-拿到之后这个列表可以保留作为显式覆盖，自动答案则不再需要猜。
-
+代价说在前头：超过 7 天没响应的会话不在列表里，点不进。
 ## 支持的版本
 
 manifest 声明 `engines.orca: ">=1.4.248"`。这个下限来自 orca 文档的版本列：

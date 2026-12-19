@@ -96,12 +96,11 @@ export type Snapshot = {
   /** The status view the panel draws; null when there is no session to describe. */
   view: View | null
   /**
-   * The sessions of this workspace, when the person has to pick one; null when there is nothing to
-   * choose. Orca's plugin API cannot say which session is focused (`agents.list` has no focus flag
-   * and events only name whatever changed), so a workspace holding several sessions has no correct
-   * automatic answer — the list puts that choice where it belongs.
+   * The sessions Magic Context holds for this workspace's project (from the database's
+   * `session_projects` binding to the workspace's directory), with the one on screen marked. Null
+   * when the project key is unknown — no list, rather than an empty one.
    */
-  choices: Choices | null
+  sessions: SessionList | null
   /**
    * How the session id was obtained — `picked`, `event`, `context` (this panel's workspace) or
    * `focused` (the focused workspace, used when Orca does not know this panel's). Shown next to the
@@ -118,34 +117,29 @@ export type Snapshot = {
 /** Where a session id came from. `focused` is the one that is not the host naming this panel's agent. */
 export type SessionSource = 'picked' | 'event' | 'context' | 'focused'
 
-/** One session the panel can switch to. */
-export type Choice = {
+/** One session Magic Context holds in this project. */
+export type SessionRow = {
   /** Magic Context's id for the session, the one the database is keyed by. */
   id: string
   shortId: string
-  /** The pane's title, as Orca shows it; null when Orca has no title for it. */
-  title: string | null
-  agent: string | null
-  state: string | null
-  /** Whether Magic Context has a row for this session; null when the database could not be asked. */
-  written: boolean | null
+  harness: string | null
+  /** How long ago the session's last response was: `just now`, `3m ago`, `2d ago`. */
+  age: string
+  /** Whether the numbers on screen describe this session. */
+  current: boolean
 }
 
-export type Choices = {
-  /** The id the person picked, or null while the automatic answer stands. */
-  selected: string | null
-  /** What the automatic rule picks: the agent that is working, else the newest one. */
-  automatic: string | null
-  /** The session being shown now. */
-  current: string | null
-  /**
-   * When the agent list could not be asked, the time of the answer these rows came from; `null` while
-   * the rows are fresh. The panel says the time out loud rather than passing old rows for the present.
-   */
-  staleAt: number | null
-  rows: Choice[]
+export type SessionList = {
+  /** Magic Context's project identity for the workspace's directory, e.g. `git:<sha>` or `dir:<hash>`. */
+  project: string
+  /** How the key was obtained: the workspace's directory, or the on-screen session's own binding. */
+  from: 'workspace' | 'session' | null
+  /** The window the list covers, in days: sessions older than this are not listed. */
+  windowDays: number
+  rows: SessionRow[]
+  /** How many sessions in the window the list left out (newest are shown). */
+  more: number
 }
-
 /**
  * What a panel knows about itself when it asks. All optional: a panel with none of it still gets an
  * answer (and, with no `sessionId`, the notice saying why there is nothing to show).

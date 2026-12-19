@@ -165,6 +165,14 @@ function renderNode(node, depth, out) {
     case 'Spinner':
       out.push(`${'  '.repeat(depth)}[spinner] ${props.label ?? ''}`)
       return
+    case 'Collapsible':
+      out.push(`${'  '.repeat(depth)}[fold] ${props.title ?? ''}`)
+      if (props.open !== false && props.defaultOpen !== false) {
+        for (const child of children) {
+          renderNode(child, depth + 1, out)
+        }
+      }
+      return
     case 'EmptyState':
       out.push(`${'  '.repeat(depth)}[empty] ${props.title}: ${props.description ?? ''}`)
       return

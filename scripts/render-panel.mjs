@@ -9,8 +9,9 @@
 // ships, fed by the shipping read layer reading an actual database, and the resulting component tree
 // is printed as text.
 
-import { readStatus, resolveDbPath } from '../src/mc/read.mjs'
-import { buildSnapshot } from '../src/mc/snapshot.mjs'
+import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
+import { PROJECT_WINDOW_DAYS, readProject, readStatus, resolveDbPath } from '../src/mc/read.mjs'
+import { buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
 import { renderPanel } from '../src/panel/render.mjs'
 
@@ -23,6 +24,9 @@ const flag = (name) => {
 const useFixture = args.includes('--fixture')
 let dbPath = flag('db')
 let sessionId = flag('session')
+// A directory to treat as the panel's workspace, the way the worker turns `workspace.list` into
+// a Magic Context project identity; without it the on-screen session's own binding is used.
+let workspaceDir = flag('workspace')
 
 if (useFixture) {
   const { fixtureDb, tempDir, SESSION } = await import('../src/mc/test-fixture.mjs')
@@ -37,9 +41,33 @@ if (useFixture) {
 }
 
 const started = performance.now()
+const now = Date.now()
 const status = readStatus(dbPath, { sessionId })
-const snapshot = buildSnapshot(status, Date.now(), {
-  version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+const project =
+  workspaceDir !== null
+    ? projectIdentityForDirectory(workspaceDir)
+    : status.ok
+      ? (status.session?.projectPath ?? null)
+      : null
+const projectFrom = project === null ? null : workspaceDir !== null ? 'workspace' : 'session'
+const projectRead = project === null ? null : readProject(dbPath, project, { now })
+const projectFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
+const sessions =
+  project === null || projectFailed
+    ? null
+    : buildSessions({
+        project,
+        from: projectFrom,
+        sessions: projectRead.sessions,
+        total: projectRead.total,
+        current: status.ok ? (status.session?.sessionId ?? null) : null,
+        now,
+        windowDays: PROJECT_WINDOW_DAYS
+      })
+const snapshot = buildSnapshot(status, now, {
+  version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
+  sessions,
+  errors: projectRead?.errors ?? []
 })
 const elapsed = performance.now() - started
 
@@ -78,6 +106,13 @@ if (status.ok) {
 for (const error of snapshot.errors) {
   console.log(`failed:   ${error.field}: ${error.message}`)
 }
+console.log(
+  snapshot.sessions === null
+    ? `sessions: none (project ${project === null ? 'unknown' : 'read failed'})`
+    : `sessions: ${snapshot.sessions.rows.length} of ${snapshot.sessions.rows.length + snapshot.sessions.more} in` +
+        ` ${snapshot.sessions.windowDays}d — ${snapshot.sessions.project} (${snapshot.sessions.from})` +
+        ` [${snapshot.sessions.rows.map((row) => `${row.shortId}${row.current ? '*' : ''}`).join(' ')}]`
+)
 console.log(`json:     ${Buffer.byteLength(JSON.stringify(snapshot))} bytes`)
 console.log('\n--- panel ---')
 console.log(text)

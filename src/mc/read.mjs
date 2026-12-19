@@ -510,31 +510,110 @@ export function readStatus(path, options = {}) {
   }
 }
 
+/** How far back the project's session list looks: older sessions would bury the live ones. */
+export const PROJECT_WINDOW_DAYS = 7
+/** The most session rows one project list hands the panel; `total` carries how many were left out. */
+export const PROJECT_SESSION_LIMIT = 20
+
 /**
- * Which of these sessions Magic Context has a row for, so the panel can mark the ones it has not
- * written yet instead of offering a choice that shows nothing.
+ * The sessions Magic Context holds for one project — the workspace's session list.
  *
- * Separate from `readStatus` because it answers about sessions other than the one on screen: the
- * panel's session picker lists what Orca knows, and only this database can say which of those are
- * real here. Ids are compared case-insensitively, the way `readSessionRow` matches them, and a
- * database that cannot be opened answers `null` — "cannot tell", which the panel draws as no marks
- * at all rather than as "none of them exist".
+ * This is a listing rule, not a lookup rule: a named session is still read whatever it is (see
+ * `readSessionRow`). Here a subagent session is not a conversation a person opens and is left
+ * out; sessions whose last response is older than the window are left out, because a busy
+ * project accumulates hundreds of rows; and the list is capped newest first, with `total`
+ * returned so the panel can say how many it left out.
  */
-export function writtenSessions(path, sessionIds) {
-  const ids = (Array.isArray(sessionIds) ? sessionIds : []).filter(
+export function readProject(
+  path,
+  projectPath,
+  { now = Date.now(), windowMs = PROJECT_WINDOW_DAYS * 86_400_000, limit = PROJECT_SESSION_LIMIT } = {}
+) {
+  if (typeof projectPath !== 'string' || projectPath === '') {
+    return { ok: true, path: null, sessions: [], total: 0, errors: [] }
+  }
+  let db = null
+  const errors = []
+  try {
+    db = openReadOnly(path)
+    const since = now - windowMs
+    // A column this database predates must not take the list down: the subagent filter is the
+    // only thing `is_subagent` is needed for.
+    const columns = new Set(db.prepare('pragma table_info(session_meta)').all().map((column) => column.name))
+    const subagentFilter = columns.has('is_subagent') ? 'and coalesce(sm.is_subagent, 0) = 0' : ''
+    const from = `from session_projects sp
+        join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
+       where sp.project_path = ? ${subagentFilter} and sm.last_response_time >= ?`
+    const rows = attempt(errors, 'projectSessions', [], () =>
+      db
+        .prepare(
+          `select sp.session_id as sessionId, sp.harness as harness,
+                  sm.last_response_time as lastResponseTime,
+                  sm.last_context_percentage as usagePercentage
+             ${from}
+            order by sm.last_response_time desc
+            limit ?`
+        )
+        .all(projectPath, since, limit)
+    )
+    const total = attempt(errors, 'projectSessionCount', 0, () => {
+      const row = db.prepare(`select count(*) as count ${from}`).get(projectPath, since)
+      return Number(row?.count ?? 0)
+    })
+    return {
+      ok: true,
+      path: projectPath,
+      sessions: rows.map((row) => ({
+        sessionId: String(row.sessionId ?? ''),
+        harness: String(row.harness ?? ''),
+        lastResponseTime: Number(row.lastResponseTime ?? 0),
+        usagePercentage:
+          row.usagePercentage === null || row.usagePercentage === undefined
+            ? null
+            : Number(row.usagePercentage)
+      })),
+      total,
+      errors
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    errors.push({ field: 'project', message })
+    return { ok: false, path: projectPath, sessions: [], total: 0, errors, error: message }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // The connection is going out of scope either way.
+    }
+  }
+}
+
+/**
+ * The project Magic Context recorded a session under, from any form of the id the host named.
+ *
+ * Used when the workspace directory cannot be turned into Magic Context's identity (a remote
+ * host, a path this machine cannot reach): the session's own project binding answers the same
+ * question. `null` when nothing is bound or the database cannot be opened.
+ */
+export function projectPathForSession(path, sessionIds) {
+  const ids = (Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter(
     (id) => typeof id === 'string' && id.length > 0
   )
   if (ids.length === 0) {
-    return new Set()
+    return null
   }
   let db = null
   try {
     db = openReadOnly(path)
     const placeholders = ids.map(() => '?').join(', ')
-    const rows = db
-      .prepare(`select session_id from session_meta where session_id in (${placeholders}) collate nocase`)
-      .all(...ids)
-    return new Set(rows.map((row) => String(row.session_id).toLowerCase()))
+    const row = db
+      .prepare(
+        `select project_path from session_projects
+          where session_id collate nocase in (${placeholders})
+          order by updated_at desc limit 1`
+      )
+      .get(...ids)
+    return typeof row?.project_path === 'string' && row.project_path !== '' ? row.project_path : null
   } catch {
     return null
   } finally {

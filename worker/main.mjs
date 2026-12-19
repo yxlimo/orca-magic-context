@@ -12,9 +12,16 @@
 
 import { focusedAgent } from '../src/host.mjs'
 import { sessionIdsFor } from '../src/host-session.mjs'
-import { readStatus, resolveDbPath, writtenSessions } from '../src/mc/read.mjs'
+import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
+import {
+  PROJECT_WINDOW_DAYS,
+  projectPathForSession,
+  readProject,
+  readStatus,
+  resolveDbPath
+} from '../src/mc/read.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
-import { buildChoices, buildSnapshot } from '../src/mc/snapshot.mjs'
+import { buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
 
 /** The status bar item this worker updates; it matches `contributes.statusBarItems[0].id`. */
@@ -227,14 +234,13 @@ export default async function activate(orca) {
 
 
   /**
-   * The session a person picked for a workspace, or null while the automatic answer stands.
+   * The session a person picked in the panel's list, or null while the automatic answer stands.
    *
-   * Orca's plugin API cannot say which session the person is looking at — `agents.list` carries no
-   * focus, and `agent.status.changed` only names whatever moved last — so a workspace with several
-   * sessions has no correct automatic answer. The choice is kept per workspace, keyed by the id
-   * Orca lists (`folder:…`/`identity:…`, never the raw path-bearing id), and only an explicit pick
-   * or a workspace move changes it: an incoming agent event must not, which is what "whoever spoke
-   * last wins" looked like.
+   * The panel lists the sessions Magic Context holds for the workspace's project, so a pick is
+   * navigation: show these sessions's numbers instead of the live conversation's. It is kept per
+   * workspace, keyed by the id Orca lists the workspace by (`folder:…`/`identity:…`, never the raw
+   * path-bearing id), outranks an incoming agent event until it is cleared, and ends on its own
+   * when that session is no longer among the project's listed sessions.
    *
    * Kept in memory as well as in the store, so a missing `storage:own` grant costs persistence but
    * not the feature, and a database read never waits on a store round-trip.
@@ -242,10 +248,6 @@ export default async function activate(orca) {
   const selections = new Map()
   const selectionsLoaded = new Set()
   const selectionKey = (workspaceId) => `session-choice/${workspaceId}`
-  // Last answer that actually listed a workspace, kept per workspace so a failed call neither blanks
-  // the list nor borrows another workspace's rows. `at` is when that answer arrived: while a call is
-  // failing the panel says how old the rows are instead of letting them pass for the present.
-  let lastOwn = { workspaceId: null, rows: [], at: null }
 
   async function selectionFor(workspaceId) {
     const key = workspaceId ?? ''
@@ -283,20 +285,26 @@ export default async function activate(orca) {
     return sessionId
   }
 
-  /** The id the automatic rule picked, in the form this database uses; null when it picked nothing. */
-  const automaticId = (listed) => sessionIdsFor(listed?.agent?.sessionId)[0] ?? null
 
   /**
    * One read, never throwing: a missing or unreadable database becomes a snapshot with `ok: false`.
    * The connection is opened and closed per read, so a database Magic Context renames or replaces
    * shows up as a failed read on the next poll instead of a handle onto the old file.
    *
-   * The session comes from the agent Orca has focused when it can name one, so a panel opened on an
-   * opencode or omp agent shows that agent's own row rather than the newest pi session.
+   * Three things are resolved here, and each keeps where it came from visible:
+   *  - the project: Magic Context files every conversation under a project identity derived from
+   *    the directory it ran in. `workspace.list` names each Orca workspace's directory under the
+   *    same id form the panel receives, so this panel's workspace directory is turned into that
+   *    identity with Magic Context's own algorithm (`src/mc/identity.mjs`).
+   *  - the session on screen: a pick outranks an agent event, which outranks the agent Orca lists
+   *    for this workspace (the focused one only when this Orca does not know this workspace).
+   *  - the session list: every session Magic Context holds for the project, subagent sessions
+   *    excluded and only the last seven days, with the session on screen marked.
    */
   async function read(why) {
     const dbPath = resolveDbPath(settings.dbPath)
-    // Two questions, because either one can be the one that works:
+    const now = Date.now()
+    // Two questions about the agent list, because either one can be the one that works:
     //  - `hint` asks about the workspace this panel sits in. It is authoritative whenever Orca knows
     //    that workspace — a panel must not describe another workspace's agent.
     //  - `{ workspaceId: null }` asks about the **focused** workspace, which is what the person is
@@ -305,8 +313,10 @@ export default async function activate(orca) {
     // With no workspace to name yet (before `workspace.changed` arrives) those are the same question,
     // so it is asked once and reported as `focused` — calling it `context` would claim a source that
     // does not exist, and two identical numbers would look like two answers that agreed.
+    // `workspace.list` answers the directory behind the same workspace id.
     const namesWorkspace = hint.workspaceId !== null
-    const [contextList, focusedList] = await Promise.all([
+    const [workspaceList, contextList, focusedList] = await Promise.all([
+      namesWorkspace ? hostCall('workspace.list', {}, 'context') : Promise.resolve(undefined),
       namesWorkspace
         ? focusedAgent((method, params) => hostCall(method, params, 'context'), hint)
         : Promise.resolve(null),
@@ -317,30 +327,12 @@ export default async function activate(orca) {
     ])
     const found = contextList?.diagnostics ?? null
     const focusedFound = focusedList?.diagnostics ?? null
-    // Magic Context keys on its own id, and Orca may name a session by a transcript path (pi does).
-    // Every row is reduced to the id this database uses, so a choice, a row and a lookup agree.
-    const normalise = (rows) => {
-      const out = []
-      for (const row of rows ?? []) {
-        const id = sessionIdsFor(row.sessionId)[0] ?? null
-        if (id !== null && !out.some((seen) => seen.sessionId === id)) {
-          out.push({ ...row, sessionId: id })
-        }
-      }
-      return out
-    }
-    const ownOfContext = normalise(contextList?.own)
-    const ownOfFocused = normalise(focusedList?.own)
-    // The panel's own workspace wins when Orca can name it: that is the workspace-correct answer. The
-    // focused one is only the answer when the panel's workspace is unknown to this Orca, because with
-    // two workspaces open side by side the focused agent belongs to the other panel's workspace.
     // The panel's own workspace wins when Orca can name an agent in it: that is the workspace-correct
     // answer. The focused one is only used when the panel's workspace is unknown to this Orca (or has
     // no agent), because with two workspaces open side by side the focused agent may belong to the
     // other panel's workspace — and showing that one is the lie this plugin keeps having to delete.
     const fromContext = contextList?.agent != null
     const listed = fromContext ? contextList : (focusedList ?? contextList)
-    const own = fromContext ? ownOfContext : ownOfFocused
     // An event can be trusted only when the panel could tie it to its own panes (`terminalIds`), which
     // is what makes it this panel's event rather than any workspace's. Without that, the panel accepts
     // events by the concession "both sides unknown" — and then an event from a *different* workspace
@@ -348,33 +340,29 @@ export default async function activate(orca) {
     // to the owner's chat tab. In that state the focused answer is the better evidence.
     const trustEvent = hint.terminalIds !== null && hint.terminalIds.size > 0
     let selection = await selectionFor(hint.workspaceId)
-    // A choice ends when its session leaves the workspace — not when an event says something else.
-    // Three guards, each one a way to not end it: a failed call proves nothing (`answered`), an
-    // unnamed workspace means the answer may be about a different workspace than the choice's, and
-    // only the *panel's own* workspace may judge it — the focused answer is another workspace's list.
-    if (
-      selection !== null &&
-      contextList?.answered === true &&
-      hint.workspaceId !== null &&
-      !ownOfContext.some((row) => row.sessionId.toLowerCase() === selection.toLowerCase())
-    ) {
-      selection = await choose(hint.workspaceId, null, 'that session is no longer in this workspace')
-    }
-    // The list outlives a failed call: one unanswered `agents.list` should not blank the row a person
-    // is about to press, and a failure is no reason to forget what the workspace held a moment ago.
-    // Only the panel's own workspace is cached: the focused rows belong to whichever workspace has
-    // focus, which is not necessarily this one.
-    if (contextList?.answered === true) {
-      lastOwn = { workspaceId: hint.workspaceId, rows: ownOfContext, at: Date.now() }
-    }
-    const fresh = contextList?.answered === true || lastOwn.workspaceId !== hint.workspaceId
-    const contextRows = fresh ? ownOfContext : lastOwn.rows
-    const staleAt = fresh ? null : lastOwn.at
+
+    // The workspace's directory as Magic Context keys a project: `workspace.list` rows carry the
+    // same id form as `workspace.changed`. A row that is missing (a stale tab, or a workspace this
+    // machine does not list) leaves the project unknown for now.
+    // A row on another host (`ssh:…` / `runtime:…`) has a path this machine cannot turn into an
+    // identity: only a local row (`hostId` `local` or null, the older hostless form) is used.
+    const projectRow = namesWorkspace
+      ? (Array.isArray(workspaceList?.workspaces) ? workspaceList.workspaces : []).find(
+          (row) => typeof row?.id === 'string' && row.id === hint.workspaceId
+        )
+      : undefined
+    const localRow = projectRow?.hostId === undefined || projectRow?.hostId === null || projectRow?.hostId === 'local'
+    let projectPath =
+      typeof projectRow?.path === 'string' && projectRow.path !== '' && localRow
+        ? projectIdentityForDirectory(projectRow.path)
+        : null
+    let projectFrom = projectPath === null ? null : 'workspace'
+
     // Which answer is being described, so the panel can say where the session came from rather than
     // presenting a guess as a fact.
     const anyListAnswered = contextList?.answered === true || focusedList?.answered === true
-    const sessionSource =
-      selection !== null
+    const sourceFor = (picked) =>
+      picked !== null
         ? 'picked'
         : hint.sessionId !== null && (trustEvent || !anyListAnswered)
           ? 'event'
@@ -385,18 +373,50 @@ export default async function activate(orca) {
               : hint.sessionId !== null
                 ? 'event'
                 : null
-    const agent =
-      selection !== null
-        ? { sessionId: selection }
-        : hint.sessionId !== null && sessionSource === 'event'
-          ? { sessionId: hint.sessionId }
-          : (listed?.agent ?? null)
     // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
     // file's path), so the lookup gets every form of the one id the host named.
-    const ids = sessionIdsFor(agent?.sessionId)
+    const agentFor = (picked) => {
+      const source = sourceFor(picked)
+      if (picked !== null) {
+        return { sessionId: picked, source }
+      }
+      if (hint.sessionId !== null && source === 'event') {
+        return { sessionId: hint.sessionId, source }
+      }
+      return { ...(listed?.agent ?? null), source }
+    }
+    let agent = agentFor(selection)
+    let ids = sessionIdsFor(agent?.sessionId)
+    // Without a workspace directory — before `workspace.changed` arrives, or a workspace this Orca
+    // does not list — the session's own project binding answers the same question.
+    if (projectPath === null && ids.length > 0) {
+      projectPath = projectPathForSession(dbPath, ids)
+      projectFrom = projectPath === null ? null : 'session'
+    }
+    let projectRead = projectPath === null ? null : readProject(dbPath, projectPath, { now })
+
+    // A pick only means something while it is one of the sessions this project lists. When the list
+    // was read cleanly and the pick is not in it (it aged out of the window, or the workspace now
+    // holds a different project), the pick ends and the automatic answer stands again. A failed read
+    // proves nothing and must not end it.
+    if (
+      selection !== null &&
+      projectRead !== null &&
+      projectRead.ok &&
+      projectRead.errors.length === 0 &&
+      !projectRead.sessions.some((row) => row.sessionId.toLowerCase() === selection.toLowerCase())
+    ) {
+      selection = await choose(hint.workspaceId, null, 'no longer among this project`s sessions')
+      agent = agentFor(selection)
+      ids = sessionIdsFor(agent?.sessionId)
+      if (projectFrom === 'session') {
+        projectPath = projectPathForSession(dbPath, ids)
+        projectFrom = projectPath === null ? null : 'session'
+        projectRead = projectPath === null ? null : readProject(dbPath, projectPath, { now })
+      }
+    }
+    const sessionSource = sourceFor(selection)
     const rawId = typeof agent?.sessionId === 'string' ? agent.sessionId.trim() : ''
-    // The log has to show both forms: an id that is really a path is exactly the case where "no row
-    // for this session" is a lie, and eight characters of a path tell nobody anything.
     const agentLabel =
       ids.length === 0
         ? 'none'
@@ -414,6 +434,9 @@ export default async function activate(orca) {
     // when the session comes from a choice or the workspace moves), so there is nothing to re-check
     // here — a second guard would be a branch no test could ever make differ.
     const orcaShown = hint.orcaSessionId === '' ? null : (hint.orcaSessionId ?? null)
+    const projectLabel = projectPath === null ? '-' : `${projectPath.slice(0, 24)}(${projectFrom})`
+    const sessionCount =
+      projectRead === null ? '-' : projectRead.ok ? `${projectRead.sessions.length}/${projectRead.total}` : 'error'
     const agentLineNow =
       `${hint.workspaceId === '-' ? '-' : (hint.workspaceId ?? '-')}` +
       ` term=${hint.terminalIds === null ? '-' : hint.terminalIds.size}` +
@@ -421,45 +444,43 @@ export default async function activate(orca) {
       ` from=${sessionSource ?? 'none'}` +
       ` context=${namesWorkspace ? metrics(contextList, found, 'context') : '-'}` +
       ` focused=${metrics(focusedList, focusedFound, 'focused')}` +
-      (selection === null ? '' : ` picked=${selection.slice(0, 8)}`)
+      (selection === null ? '' : ` picked=${selection.slice(0, 8)}`) +
+      ` project=${projectLabel} sessions=${sessionCount}`
     if (agentLineNow !== agentLine) {
       agentLine = agentLineNow
       log(`mc: workspace ${agentLineNow}`)
     }
     const asked = ids[0] ?? null
     const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
-    // The list exists only when there is something to choose, and `current` is the session actually
-    // on screen — not the id that was asked for, which may have no row yet. Asking the database
-    // which rows exist is a second read, so it waits until a list exists at all.
-    // The rows are the list of the answer being described: the panel's own workspace when Orca knows
-    // it, else the focused one — never a mix, since the two may be different workspaces. When neither
-    // answers, the panel's own last answer stands, labelled with its time.
-    const useFocusedRows = !fromContext && focusedList?.answered === true
-    const choiceRows = fromContext ? contextRows : useFocusedRows ? ownOfFocused : lastOwn.rows
-    const choosing = {
-      rows: choiceRows,
-      selected: selection,
-      automatic: automaticId(listed),
-      staleAt: fromContext ? staleAt : useFocusedRows ? null : lastOwn.at
-    }
-    const resolved = status.ok ? (status.session?.sessionId ?? null) : null
-    let choices = buildChoices({ ...choosing, resolved })
-    if (choices !== null) {
-      choices = buildChoices({
-        ...choosing,
-        resolved,
-        written: writtenSessions(dbPath, choiceRows.map((row) => row.sessionId))
-      })
-    }
-    snapshot = buildSnapshot(status, Date.now(), {
+    // A project read that failed proves nothing about its sessions, so the panel gets no list rather
+    // than an empty one it would read as "no sessions recorded" — the failure goes to the log.
+    const sessionsFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
+    const sessions =
+      projectPath === null || sessionsFailed
+        ? null
+        : buildSessions({
+            project: projectPath,
+            from: projectFrom,
+            sessions: projectRead?.ok ? projectRead.sessions : [],
+            total: projectRead?.ok ? projectRead.total : 0,
+            // The row actually on screen — not the id that was asked for, which may have no row yet
+            // (`not-written-yet`); then no row carries the marker.
+            current: status.ok ? (status.session?.sessionId ?? null) : null,
+            now,
+            windowDays: PROJECT_WINDOW_DAYS
+          })
+    snapshot = buildSnapshot(status, now, {
       version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
-      choices,
+      sessions,
       // Where the session id came from: a panel should be able to say "this is the focused agent's
       // session because Orca does not know my workspace" rather than implying Orca named it.
       sessionSource,
       // Orca's own id for that same conversation, when the event that named the session carried it.
       // Null otherwise — `agents.list` rows do not carry a `paneKey`, and guessing is not an option.
-      orcaSessionId: orcaShown
+      orcaSessionId: orcaShown,
+      // A project read that fails (no `session_projects` table yet, a locked database) is reported
+      // like any other failed field: those rows show as absent and the log says why, once.
+      errors: projectRead?.errors ?? []
     })
 
     const line = snapshot.ok ? null : snapshot.error

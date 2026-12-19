@@ -7,18 +7,19 @@
 ```
 worker/main.mjs      唯一接触数据库的地方：轮询 → snapshot → 推面板 + 更新状态栏
 src/mc/              ── 数据层：照抄 Magic Context 的读库代码，与 orca 无关 ──
-  read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）
+  read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）；readProject 出项目会话列表
+  identity.mjs       项目身份：照抄 project-identity.ts（git 根提交 → `git:<sha>`，否则 `dir:` + md5）
   source.mjs         读取结果 → MC 视图要的输入（StatusViewSource）：窗口、阈值、cache、dreamer…
   view.mjs           MC 的视图模型（照抄 status-view.ts）：标题、标题行、token 条、各板块的行
   m0.mjs             cached_m0/m1 里各块的分块 token 归属
   config.mjs         读 MC 自己的 magic-context.jsonc（阈值、history budget、cache TTL）
   text.mjs           状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
-  snapshot.mjs       把上面两层接起来，出面板要的 JSON；`buildChoices` 出会话列表
+  snapshot.mjs       把上面两层接起来，出面板要的 JSON；`buildSessions` 出项目会话列表
   test-fixture.mjs   造一个同形状的临时库
 src/panel/           ── 渲染层：orca 侧 ──
   panel.mjs          面板 UI（orca components + `h()`），只画 view，不认识 SQLite
   render.mjs         真渲染器：把 `orca` 解析成替身模块，直接执行 panel.mjs，输出文本（无转译）
-src/host.mjs         问 orca 这个工作区有哪些 agent（agents.list → 每个的 sessionId）
+src/host.mjs         问 orca 这个工作区有哪些 agent（agents.list），并给 workspace.list（工作区目录）
 src/event-scope.mjs  判一个 agent 事件是不是本工作区的（workspaceListId 比对，三值）
 src/host-session.mjs 把宿主给的 session id 归一化成库里那个键（pi 报的是转录文件路径）
 src/protocol.ts      面板 ↔ worker 的消息类型（含 MC 视图的 View 形状）
@@ -43,6 +44,8 @@ SQLite 库，并且**逐字段照抄 MC 自己的算法**：
 | 窗口几何（usable / reserve） | `packages/plugin/src/shared/window-geometry.ts` + `model-context-limits-<harness>.json` |
 | 配置里的阈值 / budget / cache TTL | `~/.config/cortexkit/magic-context.jsonc` |
 | 数据行 | `session_meta`、`compartments`、`memories`、`notes`、`tags`、`pending_ops`、`historian_runs`、`tool_definition_measurements`、`dream_runs` |
+| 项目身份（`git:<根提交 sha>` / `dir:<md5>`） | `packages/plugin/src/shared/project-identity.ts` |
+| 一个项目的会话列表（近 7 天、非子代理） | `session_projects` × `session_meta`（`is_subagent = 0`、`last_response_time` 窗口；与 MC 自己侧栏同一判据） |
 
 分母（`Denominator` 和标题行右边那半）按 MC 的顺序取：模型目录算出的 usable 窗口 →
 `session_meta.last_usage_context_limit`（provider 上次报的窗口）→ `detected_context_limit`；三个都没有就是
@@ -126,8 +129,7 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 
 宿主怎么给这个 id，按可用性依次：
 
-1. **你点的那一个**：工作区里有多个会话时面板列出它们，选中后按工作区的 id 记住（见下节「一个工作区多个
-   会话」）。这是唯一能与「你正看着哪个」对齐的来源，因为宿主 API 答不出焦点。
+1. **你点的那一个**：面板按工作区所在目录算出 MC 的项目，列出该项目近 7 天的会话；点一行就选中它，按工作区的 id 记住（见下节「工作区会话列表」）。这是唯一能与「你正看着哪个」对齐的来源，因为宿主 API 答不出焦点。
 2. **`agent.status.changed` 事件里的 `sessionId`**（agent 自己的会话 id）。面板把 id 交给 worker，worker 用它
    精确查 `session_meta`。
 3. **`orca.agents.list(...)`**（需 `agent:read`）的自动答复：正在干活的（working / blocked / waiting）优先，
@@ -154,8 +156,7 @@ context=<rows/with/匹配> focused=<rows/with/匹配>`。失败的那份写的�
 - **事件可信度看 `term`**。面板知道自己的 pane（`terminalIds` 非空）才分得出事件来自哪个工作区；`term=0` 时它靠
   「两边都不知道就算我的」这条让步收事件，于是别的工作区的 agent 一动，事件就到了——现场就是这样：正确的
   `01a26e10` 进来 4 秒后被另一个 chat 的 `01a26a57` 顶掉。所以 `term=0` 时事件不覆盖已经由列表解析出来的会话。
-- **清理/缓存只认本工作区的答复**。选中的会话是否还在、失败时用哪份旧行，都只由 `context` 那份决定：聚焦那份属于
-  「当前聚焦的工作区」，未必是面板这个。
+- **`agents.list` 只决定自动答案**。你选中的会话是否还在、要不要清掉，由项目会话列表的读取决定（见下节），与 `agents.list` 的答复无关；`agents.list` 失败不影响已经选中的会话。
 
 拿到 id 之后还有一步，否则上面两条都白做：**宿主说的 `sessionId` 不是这张表的键**。Orca 文档里
 `agent.status.changed.sessionId` 是「`agent.resume` 取的 id」，而 pi 的这条 id 是会话转录文件的**完整路径**：
@@ -182,13 +183,13 @@ C:\Users\shay\.pi\agent\sessions\--C--Users-shay--\2026-12-12T13-00-32-205Z_01a2
 | `no-session-signal` | 没有任何东西指认这个 pane 的 agent | 看 `mc: workspace` 日志的 `agents=a/b/c`（见下）；`b=0` 说明 Orca 不知道这些 pane 的会话 |
 | `not-written-yet` | 指认到了，但 MC 还没写这一行 | 正常：agent 回过一次话之后就有了。若长期如此，比对日志里的 `newest` id |
 
-`mc: workspace <workspaceId|-> term=<n> => <MC 短 id|none> orca=<Orca 短 id|-> from=<来源> context=<行/有会话/匹配> focused=<同前>`
+`mc: workspace <workspaceId|-> term=<n> => <MC 短 id|none> orca=<Orca 短 id|-> from=<来源> context=<行/有会话/匹配> focused=<同前> picked=<短 id> project=<项目前 24 位>(workspace|session|-) sessions=<列出/总数>`
 这行日志就是选择的结果：
 
 - `agents.list` 的那两格：`0/0/0` 形态表示「有行但没匹配」（或写着失败原因，例如 `selector_not_found`）；
 - `context=-` → 面板还不知道自己的 workspace，只问了一次（聚焦那份）；
 - `orca=-` → 这次显示的不是事件指认的会话，所以没有 Orca 的 id 可报（见下节）；
-- 结尾还有 `picked=<短 id>` 时，这次显示的是你选的会话，不是自动答复。
+- 选了会话时多一格 `picked=<短 id>`；`project=` 后括号里是项目键来源（`workspace` 目录 / 当前 `session` 绑定 / `-` 没有），`sessions=` 是项目列表读到的「列出/总数」（`error` 或 `-` 是读失败 / 没有项目）；`project=` 的 `git:` 段后是 40 位根提交 sha，日志只截前 24 位。
 
 ### 两套会话 id：MC 的键 与 Orca 的会话 id
 
@@ -209,52 +210,25 @@ uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `ch
 所以会话来自列表或你手动选的那一个时，面板写 `Orca —`，不从 pid、路径、转录文件名里猜。同一条也作为
 stablyai/orca#55425 的具体诉求提给了上游（行里带 `paneKey` 或 `orcaSessionId`）。
 
-### 一个工作区多个会话：显式选择
+### 工作区会话列表（按项目）
 
-宿主 API 缺一样东西：**「你正看着哪个会话」**。核过的现状（orca 1.4.295）：
+`agents.list` 只答「聚焦工作区有哪些 agent」，答不出这些会话属于哪个 Magic Context 项目；而 MC 自己的数据本来就按项目归类（memories / project_state / session_projects 全按 `project_path`）。所以会话列表换个锚点：**面板所在工作区的项目**。
 
-| 想问的 | 现状 |
-| --- | --- |
-| `events.subscribe` 有哪些事件 | 只有 `workspace.created` / `workspace.removed` / `agent.status.changed` / `workspace.changed` / `editor.typography.changed`，没有焦点事件 |
-| `PanelContext` 里有没有本 pane/本会话 | 只有 `{ subscriptions, signal, visible, panel: { id } }` |
-| `agents.list` 的行有没有 focused 标记 | 每行是 `terminalId / title / agent / state / stateStartedAt / sessionId / task`，没有 |
+1. `workspace.list`（`workspace:read`）的行给出这个工作区在磁盘上的目录；它的 `id` 与 `workspace.changed` 的 `context.workspaceId` 出自同一个 `pluginListedWorkspaceId`，所以对得上（见 `src/host.mjs`）。
+2. 目录用 MC 自己的算法（`src/mc/identity.mjs`，照抄 `project-identity.ts`）算成 `project_path`：有 `.git` 且 `git rev-list --max-parents=0 HEAD` 列出根提交 → 取最小的那条 `git:<sha>`；否则 `dir:` + md5(`path.resolve(dir)`) 前 12 字节。同仓库的 worktree 与 clone 共享根提交，因此共享同一个项目列表。
+3. 算不出（工作区在别的主机上、`workspace.list` 没这一行）就用当前会话自己的 `session_projects.project_path`（`from: 'session'`）；连当前会话都没有项目绑定就是**没有列表**（`sessions: null`），不是「空项目」。
+4. 一个项目里**最近 7 天、非子代理**有响应的会话，按 `last_response_time` 倒序：`session_projects` join `session_meta`（`session_id` + `harness`），`coalesce(is_subagent, 0) = 0` 且 `last_response_time >= now - 7*86400000`。老库没有 `is_subagent` 列时不加子代理条件。超过 20 行只取前 20 行，`more` 报省下的数量。7 天窗口是硬条件：最大的项目全量有 806 个会话，不设窗口列表没法看。
 
-所以同一个工作区里挂两个会话时，自动规则只能在「正在跑的 / 起得最晚的」里挑。切到一个空闲会话不产生任何
-信号——面板只能继续显示另一个的数字，或者空着说「没有会话」。这不是实现没写对，是这套 API 答不出这个问题。
+面板画出可折叠的 `Sessions in this workspace · last 7 days`（Orca 有 `Collapsible` 就折起来，旧宿主缺这个组件时画成普通标题块）：每行是 8 位短 id + harness + 相对时间（`just now` / `3m ago` / `3d ago`）。正在显示的那一行带 `[current]`，一行只带一个标记。列表直接来自数据库，所以别的 harness（opencode 等）的会话也在里面；它是项目维度的，不是面板/宿主维度。读列表失败（缺表、坏库）时 `sessions` 为 `null` 且错误进日志，面板不画一个假装空项目的列表。
 
-上游已有同症状的 issue：stablyai/orca#55425（`agents.focused()` + `agent.focused` 事件 + 挂在
-`workspace.changed` 上的 `context.focusedAgent`）。在它落地之前，插件把选择权交回给人：
+点击一行 = `mc.select`，把该会话记成这个工作区的选择。**选择压过自动规则，也压过事件**：选中之后别的 agent 动起来不会把面板换走。规则：
 
-- **出现条件**：`agents.list` 里这个工作区有**多于一个**带会话的 agent。只有一个时不显示——按它和不按它
-  结果一样，多一次点击没有意义。
-- **形状**（`buildChoices`，`src/mc/snapshot.mjs`）：`{ selected, automatic, current, rows[] }`，每行是
-  `{ id, shortId, title, agent, state, written }`。`written` 三态：`true` 有行、`false` 没有、
-  `null` 库读不到——「读不到」不许说成「没有」。
-- **`[current]` 只有一处**：`current` 是**正在显示**的会话（`status.session.sessionId`，不是想查的那个 id），
-  所以有选择时标记落在被选行，没有选择时落在自动答复那一行。`Automatic` 行只在什么都没有显示时才带标记。
-- **记住**：`storage:own`，键 `session-choice/<workspaceListId>`，值是 `{ sessionId }`。按**列出的**工作区 id
-  记（`folder:…` / `identity:…`），不按带路径的原始 id：后者在每个 checkout 上都不一样，等于不记。同一个面板
-  切到另一个项目不会带走上一个项目的选择，切回来还是原来那个。
-- **结束条件只有两个**：那个会话从 `agents.list` 里消失（pane 关了），或者点了 `Automatic`。事件到达**不**结束
-  它——否则就退回「谁最后说话谁赢」，而那正是这次要修的东西。判断「消失」有两条闸门，缺一条就会误清：
+- 记在 `storage:own`，键 `session-choice/<workspaceListId>`，值 `{ sessionId }`；按列出的工作区 id 记（`folder:…` / `identity:…`），不是带路径的原始 id。重启 worker 后读回；宿主没给工作区 id 时只在内存里（日志写 `not remembered`）。
+- 只有一条路会结束它：项目列表**读成功且无错误**，而被选会话不在这个列表里了（会话关闭、超过 7 天窗口、或工作区换成了别的项目）。读失败不清除——失败不构成「它不在了」。日志：`mc: session choice cleared for <workspace> (no longer among this project`s sessions)`。
+- 选中时面板多一行 `Live conversation`（`follow the active agent again`），点它 = `mc.select { sessionId: null }`，回到自动答案（事件 > 本工作区 `agents.list` > 聚焦工作区 `agents.list`）。
+- `mc.select` 同时会重置事件 hint 并立即重读；日志在 workspace 行尾部带 `picked=<短 id>`，快照 `sessionSource: 'picked'`。
 
-  1. `answered: true`——这次调用真的列出了工作区。一次失败的调用不构成「这个会话没了」（实测场景：面板指向一个
-     本机 Orca 解析不到的工作区，`agents.list` 每 5 秒报 `selector_not_found`）。
-  2. **工作区有名字**（`hint.workspaceId !== null`）。`agents.list` 不带工作区问的是「当前聚焦的那个」，若面板
-     自己也不知道自己在哪个工作区（宿主没发过 `workspace.changed`），这份答复未必是这个工作区的，拿它清选择
-     等于按别人的名单删自己的人。代价：这种情形下的选择只能活在内存里（也因为没名字而无法持久化，键是空串），
-     直到 worker 重启。
-- **列表比一次失败更长命，但必须自称是旧的**：`agents.list` 没答时用上一次的答复画列表（按工作区存，换了
-  工作区就不用），同时把那次答复的时间放进 `choices.staleAt`，面板在列表上方画一行
-  `Agent list unavailable — these rows are from 14:32:07`。否则一次瞬时失败会把人要按的那一行抹掉（列表在最
-  需要它的时候消失），而悄悄拿旧行冒充现在，正是这个插件一路在删的那类谎。用**钟表时间**而不是「12 秒前」：
-  5 秒轮询下，相对时间只会让步数跳来跳去，钟表时间才能让人对上「我在 14:32 之后就没动过这个工作区」。
-- 选择按 `sessionId` 的归一化形态存（`src/host-session.mjs` 的第 1 条候选），与查库用的键同一个，所以选择
-  与「查得到这一行」不会各说各话。
-
-`mc.select` 请求（`{ workspaceId?, sessionId: string | null }`）同时做三件事：记下来、把这个 panel 的工作区
-与「不再跟随事件」告诉 worker、立刻重读一次。这就是为什么点一下会立即切换，而不是等下一次轮询。
-
+7 天窗口的代价要明说：一个超过 7 天没响应的会话不出现在列表里，因此也没法从面板点进去看它的数字。
 ### 事件属于哪个工作区（`src/event-scope.mjs`）
 
 `agent.status.changed` 会发给**所有**订阅了的面板，不管你那个面板在哪个工作区。所以「事件带 `sessionId` 就
@@ -328,7 +302,7 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 124 例，零依赖，不用先 install
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 134 例，零依赖，不用先 install
 npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
@@ -384,16 +358,16 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 24 | 工作区搬走 → 丢掉旧会话；`sessionId: null` → 忘掉手上会话 | ✅ `src/panel/events.test.mjs`「a workspace move forgets the session…」、`src/worker.test.mjs` 两例（面板侧与 worker 侧各一）；分别去掉面板的 `workspaceMoved` 重置、去掉 worker 的 `workspaceMoved`、把 `sessionCleared` 写成 `false`，各变红 1 例 |
 | 25 | 插件树里没有裸包 import（`orca` / `node:` / 相对路径之外），所以 `orca plugin test` 在安装副本上也能跑 | ✅ `src/source.test.mjs`「every module imports only orca, node builtins and relative files」；把 `import { build } from 'esbuild'` 加回 `panel/render.mjs` 立刻变红 |
 | 26 | 同一个宿主方法连续失败只记一行，恢复时再记一行 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」（4 次轮询 1 行、换错误 1 行、恢复 1 行）；把 `logHostTrouble` 的去重判断删掉立刻变红 |
-| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 98/98；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
+| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 134/134；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
 | 28 | 数据库默认路径的用例在 Windows 上也成立（期望值不再写死 `/`） | ✅ `src/mc/read.test.mjs`：期望值改用 `join()`，并加一条 `home` 带尾分隔符不得出现 `//` 的断言；把实现改成手写 `${home}/${rel}` → 在 Linux 上也立刻变红（`/home/x//.local/…`）。另用 win32 版 `join` 跑 probe 复核：实现与期望都得到 `C:\Users\shay\.local\share\…`，而旧写法得到 `C:\Users\shay/.local/share/…`，正是 Windows 上那条失败 |
-| 29 | 一个工作区两个会话时出现会话列表；只有一个时不出现 | ✅ `src/mc/snapshot.test.mjs`「the session list appears only when there is more than one session to choose」、`src/panel/choices.test.mjs`「one session is not a choice…」、`src/worker.test.mjs` 两例；把 `buildChoices` 的条件放宽到 `rows.length > 0` → 单元测试红 |
-| 30 | 选中的会话压过自动答复，也压过事件 | ✅ `src/worker.test.mjs`「a pick beats the automatic answer」（选中后再发一个指向另一会话的事件，面板不换）；把 `agent` 的三元改成就用 `hint.sessionId` → 2 例红 |
-| 31 | 选择只在会话消失或点 Automatic 时结束，且每个工作区各记各的 | ✅ `src/worker.test.mjs`「a choice ends when that session leaves the workspace, and only then」「a choice belongs to the workspace it was made in」；去掉消失判断 → 1 例红，把存储键写成常量 → 3 例红 |
-| 32 | 重启后选择还在（按 `workspaceListId` 存在 `storage:own` 里） | ✅ `src/worker.test.mjs`「a remembered choice is read back when the worker starts again」（换一个 fake 宿主，只带上一个的存储）；同一用例也断言存的就是 `session-choice/folder:w1` |
-| 33 | 面板列表：只有一处 `[current]`、点行发出的是该会话的库 id、点 Automatic 发 `null`、库读不到标 `could not check` 而不是 `not in Magic Context yet` | ✅ `src/panel/choices.test.mjs` 五例 + `src/mc/snapshot.test.mjs` 的 `written` 三态例；把 `Automatic` 行的 `current` 改回 `selected === null` → 出现两个标记，用例红；把 `selectSession(row.id)` 改成 `row.shortId` → 用例红。真实库跑过一遍渲染：3 个真会话、`written` 全为 `true`、标记落在被选行 |
-| 34 | `agents.list` 一直失败时：不清选择、不抹列表、不刷日志 | ✅ `src/worker.test.mjs`「a failed agent list neither ends a choice nor blanks the list」：连续三次失败里 `selected` 与两行都在、`agents.list failed` 只有一行、`mc: workspace` 行稳定后不再增长；恢复后且会话真的不在了才清。变异：把 `rowsForList` 改成恒为 `own` → 用例红（列表被抹掉）；删掉 `answered` 闸门 → 同一用例红 |
-| 35 | 面板不知道自己在哪个工作区时，不拿别人的答复清自己的选择 | ✅ `src/worker.test.mjs`「a choice made without a workspace is not ended by a list about some other workspace」（三个 pane，删掉一个仍留两行可对照）；变异：删掉 `hint.workspaceId !== null` 闸门 → 用例红（选择被清） |
-| 36 | `agents.list` 失败时列表自称是旧的，且带上是哪一刻的答复 | ✅ `src/worker.test.mjs`：新鲜答复 `staleAt` 为 `null`，失败期间是数字；`src/panel/choices.test.mjs`「rows that came from an earlier answer say so, with the time of that answer」断言 `Agent list unavailable — these rows are from <钟表时间>`，并断言行仍在；「a fresh answer carries no such note」断言新鲜时不出现。变异：面板把条件改成恒真 → 新鲜那条红；worker 把 `staleAt` 恒为 `null` → worker 那条红 |
+| 29 | 会话列表按工作区目录算出的 MC 项目从库里读出：`workspace.list` → `project-identity` → `session_projects`/`session_meta` 近 7 天非子代理，按 `last_response_time` 倒序 | ✅ `src/worker.test.mjs`「the workspace`s project decides the session list, read from the database」；真实库 `/home/shay/extensions` → `dir:19a35d74c224`：42 个全会话里近 7 天 6 个、窗口内子代理 0 个，与独立 SQL 逐项一致，行 id 与 `render-panel` 输出一致 |
+| 30 | 选中的会话压过自动答复，也压过事件 | ✅ `src/worker.test.mjs`「a pick outranks events, is stored under the workspace id, and ends when its session leaves the list」：选 `SESSION` 后自动挑中的是 `other-session`（working），事件再报 `other-session` 面板仍显示 `SESSION` 且 `sessionSource: 'picked'` |
+| 31 | 选择只在项目列表读成功且无错误、且该会话不在列表里时结束；读失败不清除；每个工作区各记各的 | ✅ `src/worker.test.mjs` 三例（「…ends when its session leaves the list」「a project read that fails keeps the pick, shows no list, and logs the failure once」「picks belong to the workspace they were made in」）；删掉 `projectRead.errors.length === 0` 闸门 → 读失败那例红 |
+| 32 | 重启后选择还在（`session-choice/<workspaceListId>`）；没有工作区 id 时只在内存里 | ✅ `src/worker.test.mjs`「a remembered choice is read back when the worker starts again」「a pick made without a workspace stays in memory and is not remembered」 |
+| 33 | 列表渲染：`Sessions in this workspace · last 7 days` 可折叠；行是 8 位 id + harness + 相对时间；`[current]` 只有一处；`Live conversation` 清选择；截断写 `and N more in this window` | ✅ `src/panel/sessions.test.mjs` 五例 + `src/panel/render.test.mjs`；把 `current: row.current` 写成恒 `true` → 3 例红；真实库 `render-panel --workspace /home/shay/extensions` 列出 6 行且无当前行 |
+| 34 | 近 7 天窗口与 `is_subagent = 0` 两个过滤都生效 | ✅ `src/mc/read.test.mjs` 3 例（含边界、超窗、子代理）；变异：`coalesce(sm.is_subagent, 0) = 0` 改成 `>= 0` → 2 例红；`sm.last_response_time >= ?` 改成 `>= 0` → 3 例红 |
+| 35 | 项目身份照抄 MC：git 根提交取最小 `git:<sha>`（与列出顺序无关），无 `.git` 用 `dir:` + md5 路径前 12 字节 | ✅ `src/mc/identity.test.mjs` 5 例；删掉 `.sort()` → 两清单顺序那条红 |
+| 36 | 算不出工作区目录时用当前会话自己的 `session_projects` 绑定；两者都没有或读失败 → `sessions: null`（不是空项目），不画列表 | ✅ `src/worker.test.mjs`「without a usable workspace directory the session`s own project binding supplies the list」「the list shows from the workspace`s project even when no session is identified」「a project read that fails keeps the pick, shows no list…」；`src/mc/snapshot.test.mjs`「an unknown project is no list at all, not an empty project」；变异：`project === null` 改成 `=== undefined` → 单元红；删掉 `projectRead.errors.length === 0` → worker 红 |
 | 37 | 面板工作区认不出时用聚焦那份答复，且工作区能认出时不串 | ✅ `src/worker.test.mjs`「a workspace this Orca does not know falls back to the focused agent…」：`folder:a74526bd` 每次 `selector_not_found`、`agents.list()` 答得出一行 → 显示该会话且 `sessionSource === 'focused'`，日志 `from=focused context=selector_not_found focused=1/1/…`；「the panel`s own workspace outranks the focused one」：两个工作区各给自己的一份答复 → 显示本工作区的 `SESSION`、`sessionSource === 'context'`。变异：`fromContext` 恒 `false` → 后者红；`trustEvent` 恒 `true` → 前者红 |
 | 38 | 面板不知道自己 pane 时，别的工作区的事件不顶掉已解析的会话 | ✅ 同一例：`term=0` 时再发一条带 `sessionId: 'another-workspace-session'` 的 refresh，`sessionSource` 仍是 `focused`、会话不变；一旦 `terminalIds: ['t-chat']`，同一条事件即为 `sessionSource === 'event'`。变异：`trustEvent` 恒 `true`（等于退回「谁最后响谁赢」）→ 用例红 |
 | 39 | 面板上写着显示的是哪个会话，来源不是本工作区时明说 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, and when the host did not name it」：普通渲染出现 `session 01a25f8c · pi` 且无来源注记；`sessionSource: 'focused'` 时出现 `· from the focused agent`。变异：`sessionLine(data)` 改成 `null` → 用例红 |
@@ -402,6 +376,8 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 42 | `paneKey` 解析：真 key 解析出 Orca 会话 id、假 key 解析出 null | ✅ `src/panel/orca-ids.test.mjs` 三例，其中真 key 取自真机（`…:1257a0f8-a9f6-440a-a731-db3e9f84ddd5`），leaf 重算必须吻合；被改过的 leaf、普通终端 `tab:leaf`、只有前缀没有尾段、非字符串 → 全 `null`。变异：去掉 leaf 重算校验 → 被改过 leaf 的那条红 |
 | 43 | Orca 会话 id 随事件下传、且只属于事件指认的那个会话 | ✅ `src/panel/events.test.mjs`：chat `paneKey` → 请求带 `orcaSessionId`（完整 uuid）；另一工作区的 chat 事件 → 不刷新（更不会捐出 id）；非 chat `paneKey` → `orcaSessionId: null`。`src/worker.test.mjs`：事件带 id → 快照与日志 `orca=2d3f7393 from=event`；同一会话再报一次不带 id → 变回 `null` 与 `orca=-`（快照缓存不会留住旧 id）；`mc.select` 选中后 → `picked` + `null`。变异：面板不转发（`load` 白名单去掉 `orcaSessionId`）→ events 四条红；面板把 Orca id 从头部去掉 → 渲染用例红 |
 | 44 | 面板头部两套 id 都带标签，取不到就写破折号 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, in both id vocabularies」：`MC 01a25f8c · pi · Orca —`、带 id 时 `Orca 2d3f7393`、`focused` 时追加来源注记。真实库跑 `scripts/render-panel.mjs --session <真 id>` 得到 `MC 01a25f8c · pi · Orca —` |
+| 45 | `render-panel.mjs` 用真实库按工作区目录走会话列表 | ✅ `node scripts/render-panel.mjs --workspace /home/shay/extensions` 输出 `sessions: 6 of 6 in 7d — dir:19a35d74c224 (workspace) [...]`，面板正文含 `Sessions in this workspace · last 7 days` |
+| 46 | 全树测试与 manifest 校验在新结构下通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 134/134；`orca plugin validate .` exit 0；`src/source.test.mjs` 的 import / 只读扫描已含 `mc/identity.mjs`、`mc/identity.test.mjs`、`panel/sessions.test.mjs` |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -536,11 +512,19 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   而不是 1400，写用例时别按净字数断言。
 - `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
   按工程路径去查会查不到、误报版本 0。
-- **「当前」这种标记，一行只能有一个**。会话列表最初把 `Automatic` 行标为 `selected === null` 时也加
-  `current`，而没选中时自动答复**本身就是一个会话行**——于是两行都带着「就是这一个」的标记，人看不出下面的
-  数字属于谁。渲染测试第一次跑就抓到了（断言 `[item] Automatic —` 匹配不上，实际输出里是
-  `[item] [current] Automatic —`）。规则改成：`current` 指向**正在显示的会话**，`Automatic` 行只在什么都没
-  有显示时才带标记。
+- **「当前」这种标记，一行只能有一个**：`current` 由**正在显示的会话**（`status.session.sessionId`）算，不由选中的 id 或自动答案算。选中一个库里还没有行的会话时 `status.session` 是 null，列表里没有任何行带 `[current]`——正确，因为上面的数字不属于任何一行。早期版本给 `Automatic` 行也按 `selected === null` 加标记，渲染测试抓到两行都带 `[current]`；现在列表里没有 `Automatic` 行，规则仍是：标记指向**正在显示**的那一行。
+- **会话列表两个过滤缺一不可**：`coalesce(sm.is_subagent, 0) = 0`（子代理会话是 MC 自己写的内部对话）与
+  `last_response_time >= now - 7 天`（最大的项目全量 806 个会话）。漏窗口 → 列表爆掉；漏子代理 → 一次压缩的十几个
+  子代理会话全冒出来。真实库 `dir:19a35d74c224`：全量 42 个，窗口内 6 个。老库没有 `is_subagent` 列时只能不加那一条。
+- **项目身份是仓库/目录，不是工作区**：`project-identity.ts` 用 git 根提交（多条取最小 sha）→ 同仓库的 worktree、clone
+  全落到 `git:<sha>`；没有可提交的根才用 `dir:` + md5(目录)。所以列表标题写的是 workspace，口径是 MC 的「项目」——
+  同仓库别的 worktree 的会话出现在列表里是正常的，不是串项目。`workspace.list` 里 `hostId` 不是本机（`ssh:` /
+  `runtime:`）的行给的是远端路径，本机算不了 git/dir，必须走当前会话绑定那条回退。
+- **别拿 `agents.list` 的失败或答复结束一个选择**：选择是否还活着只看项目会话列表；列表读取失败（缺
+  `session_projects` 表、锁库）时 `projectRead.ok` 可能还是 true 但 `errors` 非空——两个都要查，删掉
+  `errors.length === 0` 闸门会当场误清（用例「a project read that fails keeps the pick…」）。
+- **没有项目不等于空项目**：算不出项目（`projectPath === null`）或列表读失败时返回 `sessions: null`，面板不画列表；
+  返回 `{ rows: [] }` 会让面板写「No sessions recorded for this project in that window」，把「不知道」说成「没有」。
 - **测试里别自己拼路径**。`resolveDbPath` 用 `join()`，用例的期望值却写成 `` `${home}/${rel}` ``：Linux 上两边
   都是 `/`，全绿；Windows 上实现给反斜杠、期望给正斜杠，必挂。规则：期望值用**和实现同一个函数**算
   （`join(home, DB_RELATIVE_PATH)`），再补一条「`home` 带尾分隔符时不得出现 `//`」——后者在 POSIX 上也有牙齿，

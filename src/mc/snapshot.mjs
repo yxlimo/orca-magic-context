@@ -48,60 +48,45 @@ function withoutUndefined(value) {
   return out
 }
 /**
- * The snapshot the panel renders and the status bar mirrors. It carries no raw database rows: a
- * session's text, memories and notes are never read, only counted.
+ * The sessions Magic Context holds for this workspace's project.
  *
- * `view` is Magic Context's own status view (title, headline, token bar, the sections it draws), so
- * the panel cannot drift from what `/ctx-status` shows. `status` carries the assembled view source
- * (`source`, plus the session row it came from) for callers that need a number rather than a row.
-/**
- * The sessions this workspace's panes hold, when the panel has to let a person pick one.
+ * Unlike a chooser over Orca's panes, this list comes from the database: Magic Context files
+ * every conversation under the directory it ran in (`session_projects` → a project identity),
+ * so the list belongs to the project and not to whichever panes happen to be open. Each row
+ * arrives already filtered to the project, subagent sessions removed and the window applied
+ * (`readProject`); all this adds is the age and which row is on screen.
  *
- * Orca's plugin API cannot say which session the person is looking at: `agent.status.changed` names
- * the agent that changed state, and `agents.list` names every agent of the workspace, but neither
- * carries focus. So when a workspace holds more than one session — or when the one that was named
- * has nothing to show — the panel offers the list instead of guessing. The choice is the person's,
- * and it outranks whatever an event says until that session leaves the workspace.
- *
- * `written` is what the database answered about each id: `true`, `false`, or `null` when the database
- * could not be read (a mark that says "unknown" is not the same as "not written yet").
+ * `null` only when the project key is unknown: nothing can be listed, and the panel draws no
+ * list rather than claiming the project is empty.
  */
-export function buildChoices({
-  rows = [],
-  written = null,
-  selected = null,
-  automatic = null,
-  resolved = null,
-  staleAt = null
+export function buildSessions({
+  project = null,
+  from = null,
+  sessions = [],
+  total = 0,
+  current = null,
+  now = Date.now(),
+  windowDays = 7
 } = {}) {
-  // Only a real choice is worth a click. One session needs no list: pressing it would show exactly
-  // what is already on screen (or, when nothing is identified, exactly the same nothing).
-  const choosable = rows.length > 1
-  if (!choosable) {
+  if (project === null) {
     return null
   }
+  const seen = current !== null ? current.toLowerCase() : null
   return {
-    /** The id the person picked, or null while the automatic answer stands. */
-    selected,
-    /** What the panel would show without a choice: the agent that is working, else the newest one. */
-    automatic,
-    /** The session being shown now, so the list can mark it instead of guessing. */
-    current: resolved,
-    /**
-     * When the agent list could not be asked, the time of the answer these rows come from. Using the
-     * last answer is right; letting it read as the present one would be the same lie this plugin keeps
-     * removing — a person cannot tell a stale row from a fresh one by looking.
-     */
-    staleAt,
-    rows: rows.map((row) => ({
+    /** Magic Context's project identity for the workspace's directory, e.g. `git:<sha>` or `dir:<hash>`. */
+    project,
+    /** How the key was obtained: `workspace` (the workspace's directory) or `session` (the session's own binding). */
+    from,
+    windowDays,
+    rows: sessions.map((row) => ({
       id: row.sessionId,
       shortId: row.sessionId.slice(0, 8),
-      title: row.title ?? null,
-      agent: row.agent ?? null,
-      state: row.state ?? null,
-      /** `null` when the database could not answer, so the panel does not claim a session is missing. */
-      written: written === null ? null : written.has(row.sessionId.toLowerCase())
-    }))
+      harness: row.harness ?? null,
+      age: ageLabel(row.lastResponseTime, now),
+      current: seen !== null && row.sessionId.toLowerCase() === seen
+    })),
+    /** How many sessions in the window the list did not include: the panel says so instead of hiding them. */
+    more: Math.max(0, total - sessions.length)
   }
 }
 
@@ -113,13 +98,13 @@ export function buildChoices({
  * the panel cannot drift from what `/ctx-status` shows. `status` carries the assembled view source
  * (`source`, plus the session row it came from) for callers that need a number rather than a row.
  *
- * `choices` is the session list when the panel has to let a person pick one (see `buildChoices`);
- * null means there was nothing to choose, and the panel shows no list at all.
+ * `sessions` is Magic Context's own session list for this workspace's project (see `buildSessions`);
+ * null when the project key is unknown, and the panel then draws no list.
  */
 export function buildSnapshot(
   status,
   now = Date.now(),
-  { version = '', choices = null, sessionSource = null, orcaSessionId = null } = {}
+  { version = '', sessions = null, sessionSource = null, orcaSessionId = null, errors = [] } = {}
 ) {
   const session = status.ok ? status.session : null
   const base = {
@@ -127,14 +112,14 @@ export function buildSnapshot(
     generatedAt: now,
     dbPath: status.dbPath,
     error: status.ok ? null : status.error,
-    errors: status.errors ?? [],
+    errors: mergeErrors(status.errors ?? [], errors),
     statusLine: statusLine(status, now),
     tone: toneFor(status),
     tooltip: statusTooltip(status),
     session: null,
     view: null,
-    /** The session list, when picking one is the person's job; null otherwise. */
-    choices,
+    /** The project's sessions, with the one on screen marked; null when the project is unknown. */
+    sessions,
     /**
      * How the session id was obtained: `picked` (the person chose it), `event` (an agent event named
      * it), `context` (this panel's workspace), `focused` (the focused workspace — the panel's own
@@ -170,4 +155,18 @@ export function buildSnapshot(
     },
     view
   })
+}
+
+/** Read failures from both reads, without repeating one the other already reported. */
+function mergeErrors(primary, extra) {
+  const seen = new Set(primary.map((error) => `${error.field}\u0000${error.message}`))
+  const merged = [...primary]
+  for (const error of extra) {
+    const key = `${error.field}\u0000${error.message}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      merged.push(error)
+    }
+  }
+  return merged
 }
