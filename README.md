@@ -201,7 +201,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过本轮测试与真实库渲染；1.4.308（Windows）只验过之前的提交，本轮会话折叠/标题改动未在 Windows 复核；
+跑过本轮测试与真实库渲染；1.4.308（Windows）已在 `ab6e6c0` 复核：145/145 通过，面板 shot `errors=[]`，真实库快照 7 行会话全有 tab 名（`titleSource=history`、`missing=0`），项目共享区独立输出；
 1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
