@@ -121,8 +121,9 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
   （优先 `python3`/`python`，否则 `node`）分块上传后执行与本地同一套查询计划，只回传面板要的行和计数，
   不下载数据库文件；worker 停用或终端失效重建时关掉这个终端；首次建连前也会关闭同一工作区遗留的 `mc-reader` 终端。
 - 远端读取固定用远端 home 下的默认路径 `~/.local/share/cortexkit/magic-context/context.db`，本地 `dbPath` 设置不传给远端。
-- 会话列表（远端项目最近 7 天、非子代理）、项目共享块、全局/用户块（口径是**远端那台**的 `context.db`）、
+- 会话列表（远端项目最近 7 天、非子代理；`is_subagent` 或模型键含 `subagent` 都排除）、项目共享块、全局/用户块（口径是**远端那台**的 `context.db`）、
   状态栏、轮询和切项目都走远端读；远端读失败时面板写 `project-read-failed` 并带上远端错误，**不会**退回读本地库。
+- 远端只回传面板需要的行：`session_meta` 的行按 `SESSION_PAYLOAD_COLUMNS` 白名单输出（只算 `__m0Tokens`，不带 `cached_m0_bytes`/`cached_m1_bytes`，也不带 `trailing_blank_decisions`、`auto_search_hint_decisions`、`deferred_execute_state`、`memory_block_cache` 等大列）；`MC_RESP` 每块 2000 字符（终端 tail 上限 256 KiB / 2000 行，单行未完成缓冲 4000 字符）。实测 907 KB `trailing_blank_decisions` 的会话响应约 31 KB / 21 行。
 - 远端工作区的原始 id 可能被 Orca 从面板事件里剥成 `null`：worker 用面板报告的分支名和显示名与
   `workspace.readContext` 的聚焦工作区匹配来认出它；标签不匹配就保持 `project-unknown`，不借用本机聚焦工作区。
 - 本机插件宿主的 `workspace.list` 只列本机目录，配对环境（`runtime:<id>`）的工作区常常不在里面：这时 worker 用 Orca CLI
@@ -201,7 +202,7 @@ orca 给的那条 id 与库里的键不总是同一个形态：pi 报的是会�
 
 ### 会话列表：每个会话一个可折叠项
 
-orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/orca#55425）。面板不猜：它按**面板所在工作区的目录**算出 Magic Context 的项目（有 git 用根提交 `git:<sha>`，否则目录哈希 `dir:<…>`），把该项目**最近 7 天、非子代理**的会话列在 `Sessions in this workspace · last 7 days` 下面。每个会话是一个独立的可折叠项，标题是 Orca 的 tab 名：打开的 tab 取 `agents.list` 的 `title`，已经关掉的旧会话用 `agent.listSessions` 的历史标题补；两处都拿不到就写 `Untitled session`（描述里带 `tab name unavailable`），**不会拿短 id 当标题**。每项下面一行写 `current · pi · just now`，当前显示的会话带 `current`，该折叠项默认展开；`and N more in this window` 表示还有多少行没画。别的 harness 写进同一个项目的会话（如 opencode）也在列表里；同仓库的 worktree / clone 共享根提交，所以也共享列表。
+orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/orca#55425）。面板不猜：它按**面板所在工作区的目录**算出 Magic Context 的项目（有 git 用根提交 `git:<sha>`，否则目录哈希 `dir:<…>`），把该项目**最近 7 天、非子代理**（`is_subagent` 或模型键含 `subagent`）的会话列在 `Sessions in this workspace · last 7 days` 下面。每个会话是一个独立的可折叠项，标题是 Orca 的 tab 名：打开的 tab 取 `agents.list` 的 `title`，已经关掉的旧会话用 `agent.listSessions` 的历史标题补；两处都拿不到就写 `Untitled session`（描述里带 `tab name unavailable`），**不会拿短 id 当标题**。每项下面一行写 `current · pi · just now`，当前显示的会话带 `current`，该折叠项默认展开；`and N more in this window` 表示还有多少行没画。别的 harness 写进同一个项目的会话（如 opencode）也在列表里；同仓库的 worktree / clone 共享根提交，所以也共享列表。
 
 点开**另一个**会话的折叠项就是切换：它展开并选中那个会话（`mc.select`），同时懒读一份该会话自己的状态（`mc.session`，只画该会话的板块，不重复项目共享信息）。折叠当前会话只是收起，不改变选择。折叠状态按会话各自记，重启后不保留。选中压过自动规则，也压过别的 agent 的事件；选中的会话离开项目的近 7 天列表（或换了项目）时自动回到自动答案。选中状态按**工作区**记住（重启 orca 后还在），点列表上方的 `Follow live conversation` 回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
 
@@ -222,7 +223,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 212/212 测试与真实库渲染；1.4.308（Windows）此前复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 212/212，真实本机 CLI 输出已核对）并复核 `f8bdf23`：Windows 1.4.308 远端 MediaNexus `mc.snapshot` `project=git:f54f39d0…`、rows 20，开放 tab「MN 管理者」`titleSource=history` 映射成功，日志 `remote session titles runtime:94479a73… — open=20 indexed=4`；其余历史会话因远端 Orca 搜索索引仅覆盖少数命中仍为 `Untitled session`（已知边界），无新增问题。本轮修复 worker ready 超时（首次远端读取移到后台、并发读串行、停用中止、同工作区遗留 `mc-reader` 终端清理），本地 212/212，Windows 1.4.308 复核（f7aa833）：worker 自动恢复 `running`（trusted-worker），异步首读日志 `12:22:53 project=git:f54f39d0… sessions=20/102`、`12:22:54 startup read complete`，panel shot `errors=[]`、`pendingRequests=0`，面板与状态栏恢复。1.4.259–1.4.294 没有跑过。**
+跑过 217/217 测试与真实库渲染；1.4.308（Windows）此前复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 212/212，真实本机 CLI 输出已核对）并复核 `f8bdf23`：Windows 1.4.308 远端 MediaNexus `mc.snapshot` `project=git:f54f39d0…`、rows 20，开放 tab「MN 管理者」`titleSource=history` 映射成功，日志 `remote session titles runtime:94479a73… — open=20 indexed=4`；其余历史会话因远端 Orca 搜索索引仅覆盖少数命中仍为 `Untitled session`（已知边界），无新增问题。本轮修复 worker ready 超时（首次远端读取移到后台、并发读串行、停用中止、同工作区遗留 `mc-reader` 终端清理），本地 212/212，Windows 1.4.308 复核（f7aa833）：worker 自动恢复 `running`（trusted-worker），异步首读日志 `12:22:53 project=git:f54f39d0… sessions=20/102`、`12:22:54 startup read complete`，panel shot `errors=[]`、`pendingRequests=0`，面板与状态栏恢复。本轮过滤 pi-subagents 会话（`is_subagent` 或 `last_observed_model_key` 含 `subagent`）并裁掉远端 `session_meta` 大列/加大 `MC_RESP` 分块：本地 217/217，真实库 MediaNexus 近 7 天 102 行（100 个 `coder-subagent`）过滤后剩 2 个真实会话；真实库 907 KB `trailing_blank_decisions` 的会话经 python/node helper 响应 30,955 字节 / 21 行（不含大列）；Windows 1.4.308 待复核。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

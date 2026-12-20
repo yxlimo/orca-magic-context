@@ -33,6 +33,9 @@ const MATCH = `(select session_id from session_meta
     else 3 end
   limit 1)`
 
+
+/** A session whose model key contains `subagent` is a subagent run even when `is_subagent` is 0. */
+const NOT_SUBAGENT_MODEL = "lower(coalesce(sm.last_observed_model_key, '')) not like '%subagent%'"
 function query(sql) {
   const paramNames = [...new Set([...sql.matchAll(/:([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]))]
   return { sql, paramNames }
@@ -167,6 +170,7 @@ export const QUERIES = {
        join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
       where sp.project_path = :projectPath
         and coalesce(sm.is_subagent, 0) = 0
+        and ${NOT_SUBAGENT_MODEL}
         and sm.last_response_time >= :since
       order by sm.last_response_time desc
       limit :limit`
@@ -177,9 +181,50 @@ export const QUERIES = {
        join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
       where sp.project_path = :projectPath
         and coalesce(sm.is_subagent, 0) = 0
+        and ${NOT_SUBAGENT_MODEL}
         and sm.last_response_time >= :since`
   ),
   projectSessionsAll: query(
+    `select sp.session_id as sessionId, sp.harness as harness,
+            sm.last_response_time as lastResponseTime,
+            sm.last_context_percentage as usagePercentage
+       from session_projects sp
+       join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
+      where sp.project_path = :projectPath
+        and ${NOT_SUBAGENT_MODEL}
+        and sm.last_response_time >= :since
+      order by sm.last_response_time desc
+      limit :limit`
+  ),
+  projectSessionCountAll: query(
+    `select count(*) as count
+       from session_projects sp
+       join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
+      where sp.project_path = :projectPath
+        and ${NOT_SUBAGENT_MODEL}
+        and sm.last_response_time >= :since`
+  ),
+  projectListFlagOnly: query(
+    `select sp.session_id as sessionId, sp.harness as harness,
+            sm.last_response_time as lastResponseTime,
+            sm.last_context_percentage as usagePercentage
+       from session_projects sp
+       join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
+      where sp.project_path = :projectPath
+        and coalesce(sm.is_subagent, 0) = 0
+        and sm.last_response_time >= :since
+      order by sm.last_response_time desc
+      limit :limit`
+  ),
+  projectListCountFlagOnly: query(
+    `select count(*) as count
+       from session_projects sp
+       join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
+      where sp.project_path = :projectPath
+        and coalesce(sm.is_subagent, 0) = 0
+        and sm.last_response_time >= :since`
+  ),
+  projectListBare: query(
     `select sp.session_id as sessionId, sp.harness as harness,
             sm.last_response_time as lastResponseTime,
             sm.last_context_percentage as usagePercentage
@@ -190,7 +235,7 @@ export const QUERIES = {
       order by sm.last_response_time desc
       limit :limit`
   ),
-  projectSessionCountAll: query(
+  projectListCountBare: query(
     `select count(*) as count
        from session_projects sp
        join session_meta sm on sm.session_id = sp.session_id and sm.harness = sp.harness
@@ -249,13 +294,16 @@ export function executeQueries(db, params) {
   return results
 }
 
-/** Removes the cached m[0]/m[1] BLOBs and leaves only the token attribution derived from them. */
+/** Keeps only the columns the panel and assemblers use; cached BLOBs become __m0Tokens. */
 function sanitizeSessionRow(row) {
   const tokens = m0BlockTokens({
     m0Bytes: row.cached_m0_bytes,
     m1Bytes: row.cached_m1_bytes
   })
-  const { cached_m0_bytes: _m0, cached_m1_bytes: _m1, ...copy } = row
+  const copy = {}
+  for (const column of SESSION_PAYLOAD_COLUMNS) {
+    if (Object.prototype.hasOwnProperty.call(row, column)) copy[column] = row[column]
+  }
   copy.__m0Tokens = tokens
   return copy
 }
@@ -311,7 +359,7 @@ function attemptQuery(raw, id, errors, field = id, fallback = null, transform = 
   return transform(rowsOf(raw, id)) ?? fallback
 }
 
-const SESSION_COLUMNS = [
+export const SESSION_COLUMNS = [
   'session_id',
   'harness',
   'last_response_time',
@@ -343,6 +391,11 @@ const SESSION_COLUMNS = [
   'is_subagent',
   'last_transform_error'
 ]
+
+/** The session_meta columns that are actually shipped to the panel (no cached BLOBs). */
+export const SESSION_PAYLOAD_COLUMNS = SESSION_COLUMNS.filter(
+  (column) => column !== 'cached_m0_bytes' && column !== 'cached_m1_bytes'
+)
 
 function parseTickFailure(value) {
   if (typeof value !== 'string' || value === '') return null
@@ -746,9 +799,16 @@ export function assembleProject(raw, options = {}) {
       ? rowsOf(raw, 'sessionColumns').map((column) => column.name)
       : []
   )
-  const filtered = columns.has('is_subagent')
-  const rowsId = filtered ? 'projectSessions' : 'projectSessionsAll'
-  const countId = filtered ? 'projectSessionCount' : 'projectSessionCountAll'
+  const hasSubagentFlag = columns.has('is_subagent')
+  const hasModelKey = columns.has('last_observed_model_key')
+  const [rowsId, countId] =
+    hasSubagentFlag && hasModelKey
+      ? ['projectSessions', 'projectSessionCount']
+      : !hasSubagentFlag && hasModelKey
+        ? ['projectSessionsAll', 'projectSessionCountAll']
+        : hasSubagentFlag
+          ? ['projectListFlagOnly', 'projectListCountFlagOnly']
+          : ['projectListBare', 'projectListCountBare']
 
   const rows = attemptQuery(raw, rowsId, errors, 'projectSessions', [])
   const total = attemptQuery(raw, countId, errors, 'projectSessionCount', 0, (countRows) =>

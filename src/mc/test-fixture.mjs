@@ -88,7 +88,11 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
       last_nudge_tokens integer,
       pending_compaction_marker_state text,
       cached_m0_bytes blob,
-      cached_m1_bytes blob
+      cached_m1_bytes blob,
+      trailing_blank_decisions text,
+      auto_search_hint_decisions text,
+      deferred_execute_state text,
+      memory_block_cache text
     );
     create table session_projects (session_id text, harness text, project_path text, updated_at integer);
     ${has('compartments') ? 'create table compartments (id integer primary key, session_id text, sequence integer, title text, created_at integer);' : ''}

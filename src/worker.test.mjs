@@ -707,12 +707,12 @@ function workspaceProject(dir, name = 'workspace') {
 }
 
 /** A session row in Magic Context's database, optionally bound to a project, with a chosen age. */
-function addSession(dbPath, { sessionId, project, harness = 'pi', at = Date.now(), subagent = 0 }) {
+function addSession(dbPath, { sessionId, project, harness = 'pi', at = Date.now(), subagent = 0, modelKey = null }) {
   const db = new DatabaseSync(dbPath)
   db.prepare('delete from session_meta where session_id = ?').run(sessionId)
   db.prepare(
-    'insert into session_meta (session_id, harness, last_response_time, is_subagent) values (?,?,?,?)'
-  ).run(sessionId, harness, at, subagent)
+    'insert into session_meta (session_id, harness, last_response_time, is_subagent, last_observed_model_key) values (?,?,?,?,?)'
+  ).run(sessionId, harness, at, subagent, modelKey)
   if (project !== undefined) {
     db.prepare('delete from session_projects where session_id = ?').run(sessionId)
     db.prepare('insert into session_projects values (?,?,?,?)').run(sessionId, harness, project, at)
@@ -730,6 +730,8 @@ test('the workspace`s project decides the session list, read from the database',
   addSession(dbPath, { sessionId: 'recent-other', project, harness: 'opencode', at: now - 3600_000 })
   // Neither of these belongs in the list: one is a subagent's conversation, one aged out of the week.
   addSession(dbPath, { sessionId: 'subagent-session', project, at: now - 1000, subagent: 1 })
+  addSession(dbPath, { sessionId: 'model-subagent-session', project, at: now - 500, modelKey: 'agentfacade/coder-subagent' })
+  addSession(dbPath, { sessionId: 'review-subagent-session', project, at: now - 600, modelKey: 'AgentFacade/Reviewer-Subagent' })
   addSession(dbPath, { sessionId: 'stale-session', project, at: now - 8 * DAY })
   const agents = [
     { terminalId: 't1', title: 'pi', agent: 'pi', state: 'working', stateStartedAt: 10, sessionId: SESSION }
@@ -1385,8 +1387,8 @@ test('a stripped remote workspace does not borrow a focused workspace with a dif
 })
 
 /** A remote helper's answer built from a real local fixture database, with remote file metadata. */
-function remoteAnswer(dbPath, projectPath, { version = '0.50.1' } = {}) {
-  const panel = readPanelData(dbPath, { sessionId: SESSION, projectPath, now: Date.now() })
+function remoteAnswer(dbPath, projectPath, { version = '0.50.1', sessionId = SESSION } = {}) {
+  const panel = readPanelData(dbPath, { sessionId, projectPath, now: Date.now() })
   return {
     ok: true,
     dbPath: '/home/shay/.local/share/cortexkit/magic-context/context.db',
@@ -1650,6 +1652,7 @@ test('a named workspace on another host is read from that host, never from the l
     fixtureDb(local.dbPath)
     fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
     addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    addSession(remoteDb.dbPath, { sessionId: 'remote-model-subagent', project: 'git:remote-project', at: Date.now() - 500, modelKey: 'agentfacade/coder-subagent' })
     const calls = []
     const closed = []
     const remote = {
@@ -1684,6 +1687,56 @@ test('a named workspace on another host is read from that host, never from the l
     await deactivate()
     assert.equal(closed.length, 1)
   } finally {
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+
+test('a remote session with huge cached fields still opens through mc.session', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const db = new DatabaseSync(remoteDb.dbPath)
+    db.prepare(
+      'update session_meta set trailing_blank_decisions = ?, auto_search_hint_decisions = ?, deferred_execute_state = ?, memory_block_cache = ? where session_id = ?'
+    ).run('x'.repeat(500_000), 'y'.repeat(8192), 'z'.repeat(128_000), 'w'.repeat(60_000), SESSION)
+    db.close()
+    const calls = []
+    const remote = {
+      readRemote: async (options) => {
+        calls.push(options)
+        return remoteAnswer(remoteDb.dbPath, 'git:remote-project', {
+          sessionId: options.params?.c0 || SESSION
+        })
+      },
+      closeAll: async () => {}
+    }
+    const orca = remoteOrca({ dbPath: local.dbPath, remote })
+    await activate(orca, { remote, remoteTitles: quietRemoteTitles })
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.deepEqual(snapshot.sessions.rows.map((row) => row.id), [SESSION])
+    const detail = await orca.handlers.get('mc.session')({ sessionId: SESSION }, panelContext)
+    assert.equal(detail.ok, true)
+    assert.equal(detail.sessionId, SESSION)
+    assert.equal(detail.view.title, '⚡ Magic Context Status')
+    assert.equal(calls.length, 2)
+    const answer = remoteAnswer(remoteDb.dbPath, 'git:remote-project')
+    assert.ok(Buffer.byteLength(JSON.stringify(answer), 'utf8') < 48 * 1024)
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(answer.queries.sessionRow.rows[0], 'trailing_blank_decisions'),
+      false
+    )
+  } finally {
+    await deactivate()
     local.cleanup()
     remoteDb.cleanup()
   }

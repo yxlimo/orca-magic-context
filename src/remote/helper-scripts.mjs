@@ -12,18 +12,29 @@
 // Python is preferred because sqlite3 is part of its standard library on nearly every Linux host;
 // Node with `node:sqlite` is the fallback.
 
-import { queryBundle } from '../mc/query.mjs'
+import { SESSION_PAYLOAD_COLUMNS, queryBundle } from '../mc/query.mjs'
 
 function queryPayload(queries) {
   return Buffer.from(JSON.stringify(queries), 'utf8').toString('base64')
 }
 
+function columnPayload(columns) {
+  return Buffer.from(JSON.stringify(columns), 'utf8').toString('base64')
+}
+
+// The remote terminal keeps at most 256 KiB / 2000 lines of completed output; short lines made a
+// 700 KiB answer 3963 lines and still overflowed the ring, so response chunks match the 2000-char
+// upload chunks instead of wrapping every 180 characters.
+const RESPONSE_CHUNK_SIZE = 2000
+
 /** The Python helper: stdlib only, sqlite3 opened with mode=ro. */
-export function pythonHelperSource(queries = queryBundle()) {
+export function pythonHelperSource(queries = queryBundle(), columns = SESSION_PAYLOAD_COLUMNS) {
   const queryB64 = queryPayload(queries)
+  const columnB64 = columnPayload(columns)
   return `import sys, os, json, base64, math, re, sqlite3, hashlib, subprocess, urllib.parse
 
 QUERIES = json.loads(base64.b64decode('${queryB64}').decode('utf-8'))
+SESSION_COLUMNS = json.loads(base64.b64decode('${columnB64}').decode('utf-8'))
 
 
 def utf16_len(text):
@@ -139,7 +150,7 @@ def run_plan(conn, params):
                 if qid == 'sessionRow':
                     data = {}
                     for index, column in enumerate(columns):
-                        if column in ('cached_m0_bytes', 'cached_m1_bytes'):
+                        if column not in SESSION_COLUMNS:
                             continue
                         data[column] = json_value(row[index])
                     m0 = row[columns.index('cached_m0_bytes')] if 'cached_m0_bytes' in columns else None
@@ -233,7 +244,7 @@ def emit(rid, obj):
     payload = base64.b64encode(
         json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     ).decode('ascii')
-    chunks = [payload[i:i + 180] for i in range(0, len(payload), 180)]
+    chunks = [payload[i:i + ${RESPONSE_CHUNK_SIZE}] for i in range(0, len(payload), ${RESPONSE_CHUNK_SIZE})]
     if not chunks:
         chunks = ['']
     total = len(chunks)
@@ -261,8 +272,9 @@ for raw in sys.stdin:
 }
 
 /** The Node helper: needs a Node with `node:sqlite` (22.5+ with the flag, unflagged newer). */
-export function nodeHelperSource(queries = queryBundle()) {
+export function nodeHelperSource(queries = queryBundle(), columns = SESSION_PAYLOAD_COLUMNS) {
   const queryB64 = queryPayload(queries)
+  const columnB64 = columnPayload(columns)
   return `import { readFileSync, existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -279,6 +291,7 @@ try {
 }
 
 const QUERIES = JSON.parse(Buffer.from('${queryB64}', 'base64').toString('utf8'))
+const SESSION_COLUMNS = JSON.parse(Buffer.from('${columnB64}', 'base64').toString('utf8'))
 const CHARS_PER_TOKEN = 3.5
 
 function extractBlock(text, tag) {
@@ -380,9 +393,9 @@ function runPlan(db, params) {
         results[qid] = {
           rows: rows.map((row) => {
             const copy = {}
-            for (const [key, value] of Object.entries(row)) {
-              if (key === 'cached_m0_bytes' || key === 'cached_m1_bytes') continue
-              copy[key] = jsonValue(value)
+            for (const column of SESSION_COLUMNS) {
+              if (!Object.prototype.hasOwnProperty.call(row, column)) continue
+              copy[column] = jsonValue(row[column])
             }
             copy.__m0Tokens = m0BlockTokens(row.cached_m0_bytes, row.cached_m1_bytes)
             return copy
@@ -478,7 +491,7 @@ function handle(req) {
 function emit(rid, obj) {
   const payload = Buffer.from(JSON.stringify(obj), 'utf8').toString('base64')
   const chunks = []
-  for (let index = 0; index < payload.length; index += 180) chunks.push(payload.slice(index, index + 180))
+  for (let index = 0; index < payload.length; index += ${RESPONSE_CHUNK_SIZE}) chunks.push(payload.slice(index, index + ${RESPONSE_CHUNK_SIZE}))
   if (chunks.length === 0) chunks.push('')
   for (let index = 0; index < chunks.length; index += 1) {
     process.stdout.write('MC_RESP ' + rid + ' ' + (index + 1) + ' ' + chunks.length + ' ' + chunks[index] + '\\n')

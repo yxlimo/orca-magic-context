@@ -334,19 +334,26 @@ const DAY = 86_400_000
 function projectRows(dbPath) {
   const db = new DatabaseSync(dbPath)
   const meta = db.prepare(
-    'insert into session_meta (session_id, harness, last_response_time, last_context_percentage, is_subagent) values (?,?,?,?,?)'
+    'insert into session_meta (session_id, harness, last_response_time, last_context_percentage, is_subagent, last_observed_model_key) values (?,?,?,?,?,?)'
   )
   const project = db.prepare('insert into session_projects values (?,?,?,?)')
+  const add = (sessionId, harness, at, usage, subagent, modelKey, projectPath = PROJECT) => {
+    meta.run(sessionId, harness, at, usage, subagent, modelKey)
+    project.run(sessionId, harness, projectPath, at)
+  }
   // Newer than the fixture's session: same project, another harness.
-  meta.run('recent-other', 'opencode', T0 + 60_000, 12.5, 0)
-  project.run('recent-other', 'opencode', PROJECT, T0 + 60_000)
-  meta.run('stale-session', 'pi', T0 - 8 * DAY, 30, 0)
-  project.run('stale-session', 'pi', PROJECT, T0 - 8 * DAY)
+  add('recent-other', 'opencode', T0 + 60_000, 12.5, 0, 'agentfacade/coder-main')
+  add('stale-session', 'pi', T0 - 8 * DAY, 30, 0, 'agentfacade/coder-main')
   // Newest of all, but a subagent: the list is for conversations a person opens.
-  meta.run('subagent-session', 'pi', T0 + 120_000, 5, 1)
-  project.run('subagent-session', 'pi', PROJECT, T0 + 120_000)
-  meta.run('other-project-session', 'pi', T0 + 120_000, 5, 0)
-  project.run('other-project-session', 'pi', '/elsewhere', T0 + 120_000)
+  add('subagent-session', 'pi', T0 + 120_000, 5, 1, 'agentfacade/coder-main')
+  // Magic Context can miss the flag for pi-subagents runs; their model key still names them.
+  add('model-subagent-session', 'pi', T0 + 90_000, 5, 0, 'agentfacade/coder-subagent')
+  add('review-subagent-session', 'pi', T0 + 80_000, 5, 0, 'agentfacade/reviewer-subagent')
+  add('mixed-case-subagent-session', 'pi', T0 + 70_000, 5, 0, 'AgentFacade/Reviewer-Subagent')
+  // Ordinary models and an unrecorded model stay in the list.
+  add('ordinary-model-session', 'pi', T0 + 50_000, 6, 0, 'agentfacade/coder-free')
+  add('null-model-session', 'pi', T0 + 40_000, 6, 0, null)
+  add('other-project-session', 'pi', T0 + 120_000, 5, 0, 'agentfacade/coder-main', '/elsewhere')
   db.close()
 }
 
@@ -360,17 +367,21 @@ test('the project session list holds this project`s recent, non-subagent session
   assert.equal(list.ok, true)
   assert.deepEqual(
     list.sessions.map((row) => row.sessionId),
-    ['recent-other', SESSION]
+    ['recent-other', 'ordinary-model-session', 'null-model-session', SESSION]
   )
-  assert.equal(list.total, 2)
+  assert.equal(list.total, 4)
   assert.equal(list.sessions[0].harness, 'opencode')
   assert.equal(list.sessions[0].usagePercentage, 12.5)
   assert.equal(list.sessions[0].lastResponseTime, T0 + 60_000)
   assert.deepEqual(list.errors, [])
-  // Nothing outside the project, older than the window, or a subagent was listed.
-  assert.equal(list.sessions.some((row) => row.sessionId === 'other-project-session'), false)
-  assert.equal(list.sessions.some((row) => row.sessionId === 'stale-session'), false)
-  assert.equal(list.sessions.some((row) => row.sessionId === 'subagent-session'), false)
+  // Nothing outside the project, older than the window, flagged, or named as a subagent model was listed.
+  const listed = new Set(list.sessions.map((row) => row.sessionId))
+  assert.equal(listed.has('other-project-session'), false)
+  assert.equal(listed.has('stale-session'), false)
+  assert.equal(listed.has('subagent-session'), false)
+  assert.equal(listed.has('model-subagent-session'), false)
+  assert.equal(listed.has('review-subagent-session'), false)
+  assert.equal(listed.has('mixed-case-subagent-session'), false)
 
   // Seven days is the default window, and it is a real boundary: at 7 days minus a millisecond
   // the fixture's session is still inside, a millisecond later it is out.
@@ -378,19 +389,19 @@ test('the project session list holds this project`s recent, non-subagent session
   assert.equal(inside.sessions.some((row) => row.sessionId === SESSION), true)
   const outside = readProject(dbPath, PROJECT, { now: T0 + 7 * DAY + 1 })
   assert.equal(outside.sessions.some((row) => row.sessionId === SESSION), false)
-  // The second session, a minute newer, is still inside; the fixture's own is the one that fell out.
+  // The newer rows are still inside; the fixture's own is the one that fell out.
   assert.deepEqual(
     outside.sessions.map((row) => row.sessionId),
-    ['recent-other']
+    ['recent-other', 'ordinary-model-session', 'null-model-session']
   )
-  assert.equal(outside.total, 1)
+  assert.equal(outside.total, 3)
   // A wider window is what lets the eight-day-old session in, so it is the window at work.
   const wide = readProject(dbPath, PROJECT, { now: T0 + 180_000, windowMs: 9 * DAY })
   assert.deepEqual(
     wide.sessions.map((row) => row.sessionId),
-    ['recent-other', SESSION, 'stale-session']
+    ['recent-other', 'ordinary-model-session', 'null-model-session', SESSION, 'stale-session']
   )
-  assert.equal(wide.total, 3)
+  assert.equal(wide.total, 5)
 })
 
 test('the project session list is capped and says how many it left out', (t) => {
@@ -404,10 +415,10 @@ test('the project session list is capped and says how many it left out', (t) => 
     capped.sessions.map((row) => row.sessionId),
     ['recent-other']
   )
-  assert.equal(capped.total, 2, 'total counts every session in the window, not the page')
+  assert.equal(capped.total, 4, 'total counts every session in the window, not the page')
 })
 
-test('a database predating the subagent column still lists its sessions', (t) => {
+test('a database predating the subagent flag still drops subagent model keys', (t) => {
   const { dbPath, cleanup } = tempDir()
   t.after(cleanup)
   fixtureDb(dbPath)
@@ -419,7 +430,43 @@ test('a database predating the subagent column still lists its sessions', (t) =>
   const list = readProject(dbPath, PROJECT, { now: T0 + 180_000 })
   assert.equal(list.ok, true)
   assert.deepEqual(list.errors, [])
-  assert.equal(list.total, 3, 'without the column the filter is dropped, not the list')
+  assert.equal(list.total, 5, 'without the flag the model filter still removes subagent models')
+  const listed = new Set(list.sessions.map((row) => row.sessionId))
+  assert.equal(listed.has('subagent-session'), true, 'the flag is unavailable, so a normal model stays')
+  assert.equal(listed.has('model-subagent-session'), false)
+  assert.equal(listed.has('review-subagent-session'), false)
+})
+
+test('a database predating the model-key column still applies the subagent flag', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  projectRows(dbPath)
+  const db = new DatabaseSync(dbPath)
+  db.exec('alter table session_meta drop column last_observed_model_key')
+  db.close()
+
+  const list = readProject(dbPath, PROJECT, { now: T0 + 180_000 })
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.errors, [])
+  assert.equal(list.total, 7, 'without the model key the flag filter still applies')
+  assert.equal(list.sessions.some((row) => row.sessionId === 'subagent-session'), false)
+})
+
+test('a database predating both subagent columns still lists its sessions', (t) => {
+  const { dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  projectRows(dbPath)
+  const db = new DatabaseSync(dbPath)
+  db.exec('alter table session_meta drop column is_subagent')
+  db.exec('alter table session_meta drop column last_observed_model_key')
+  db.close()
+
+  const list = readProject(dbPath, PROJECT, { now: T0 + 180_000 })
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.errors, [])
+  assert.equal(list.total, 8, 'without either column the list is unfiltered, not empty')
 })
 
 test('an unreadable project listing is an error entry, not an empty project', (t) => {

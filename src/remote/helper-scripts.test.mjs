@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
 
 import { projectIdentityForDirectory } from '../mc/identity.mjs'
 import { queryParams, readPanelData } from '../mc/query.mjs'
@@ -30,7 +31,9 @@ function parseResponses(stdout) {
   for (let index = 1; index <= total; index += 1) ordered.push(chunks.get(index) ?? '')
   return {
     ready,
-    response: JSON.parse(Buffer.from(ordered.join(''), 'base64').toString('utf8'))
+    response: JSON.parse(Buffer.from(ordered.join(''), 'base64').toString('utf8')),
+    chunkCount: total,
+    encodedLength: ordered.join('').length
   }
 }
 
@@ -152,6 +155,49 @@ for (const backend of ['node', 'python']) {
       const { response } = runHelper(backend, request)
       assert.equal(response.projectPath, projectIdentityForDirectory(repo))
       assert.match(response.projectPath, /^git:[0-9a-f]{40}$/)
+    } finally {
+      cleanup()
+    }
+  })
+  test(`${backend} helper returns only payload columns for a session with huge cached fields`, () => {
+    const { dir, dbPath, cleanup } = tempDir()
+    try {
+      fixtureDb(dbPath)
+      const db = new DatabaseSync(dbPath)
+      db.prepare(
+        'update session_meta set trailing_blank_decisions = ?, auto_search_hint_decisions = ?, deferred_execute_state = ?, memory_block_cache = ? where session_id = ?'
+      ).run('x'.repeat(500_000), 'y'.repeat(8192), 'z'.repeat(128_000), 'w'.repeat(60_000), SESSION)
+      db.close()
+      const request = helperRequest(dbPath, { projectPath: '' })
+      request.configPath = join(dir, 'missing.jsonc')
+      request.versionPath = join(dir, 'missing-package.json')
+      const result = runHelper(backend, request)
+      const { response } = result
+      assert.equal(response.ok, true)
+      const row = response.queries.sessionRow.rows[0]
+      assert.equal(row.session_id, SESSION)
+      assert.ok(row.__m0Tokens)
+      for (const column of [
+        'trailing_blank_decisions',
+        'auto_search_hint_decisions',
+        'deferred_execute_state',
+        'memory_block_cache',
+        'cached_m0_bytes',
+        'cached_m1_bytes'
+      ]) {
+        assert.equal(Object.prototype.hasOwnProperty.call(row, column), false, `${column} must not cross the wire`)
+      }
+      const local = readPanelData(dbPath, {
+        sessionId: SESSION,
+        projectPath: '',
+        now: Date.now()
+      })
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(response.queries.sessionRow)),
+        JSON.parse(JSON.stringify(local.queries.sessionRow))
+      )
+      assert.ok(Buffer.byteLength(JSON.stringify(response), 'utf8') < 48 * 1024)
+      assert.ok(result.chunkCount <= Math.ceil(result.encodedLength / 1000))
     } finally {
       cleanup()
     }
