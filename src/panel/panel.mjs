@@ -54,6 +54,31 @@ const sessionDetails = atom('sessionDetails')
 let hint = {}
 
 /**
+ * Applies a snapshot answer or push to the atom, and to the local workspace hint when the worker
+ * reports that it followed a focus move this panel never heard about. Without this the panel would
+ * keep sending its old workspace id on the next event or pick and put the worker back on the old
+ * project. A reset from a workspace the panel has already left is ignored.
+ */
+function applySnapshot(next) {
+  set(snapshot, next)
+  const reset = next?.workspaceReset
+  if (reset === null || reset === undefined) {
+    return
+  }
+  if ((hint.workspaceId ?? null) !== (reset.fromWorkspaceId ?? null)) {
+    return
+  }
+  if (trailing !== null) {
+    clearTimeout(trailing)
+    trailing = null
+  }
+  pendingHint = {}
+  const terminalIds = Array.isArray(reset.terminalIds)
+    ? reset.terminalIds.filter((id) => typeof id === 'string' && id !== '')
+    : []
+  hint = { workspaceId: null, terminalIds, sessionId: null }
+}
+/**
  * Asks the worker for a snapshot, telling it what this panel is looking at.
  *
  * The hint is what this panel knows about itself, and it has to be sent with every request because
@@ -85,7 +110,7 @@ async function load(name, hint = {}) {
     if (hint.orcaSessionId !== undefined) {
       input.orcaSessionId = hint.orcaSessionId
     }
-    set(snapshot, await plugin.request(name, input))
+    applySnapshot(await plugin.request(name, input))
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
@@ -172,7 +197,7 @@ async function selectSession(sessionId) {
     hint = { ...hint, sessionId: undefined }
   }
   try {
-    set(snapshot, await plugin.request('mc.select', input))
+    applySnapshot(await plugin.request('mc.select', input))
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
@@ -211,7 +236,7 @@ function refreshOnEvent(hint) {
 /** Runs once before the first render; whatever it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx) {
   void load('mc.snapshot')
-  ctx.subscriptions.push(plugin.on('mc.snapshot', (next) => set(snapshot, next)))
+  ctx.subscriptions.push(plugin.on('mc.snapshot', (next) => applySnapshot(next)))
 
   // `hint` (module scope) is what this panel knows: its workspace and, from the agent events, the
   // session id itself.
@@ -227,18 +252,17 @@ export function setup(ctx) {
         const terminalIds = terminals
           .map((terminal) => terminal?.id)
           .filter((id) => typeof id === 'string' && id !== '')
-        const workspaceId = typeof context?.workspaceId === 'string' ? context.workspaceId : undefined
-        // A session seen in the old workspace is not this one's: it must not survive the move, or the
-        // panel would show the previous project's numbers under the new project's name.
-        const workspaceMoved = workspaceId !== hint.workspaceId
-        const moved =
-          workspaceMoved ||
-          terminalIds.length !== (hint.terminalIds?.length ?? 0) ||
-          terminalIds.some((id) => !(hint.terminalIds ?? []).includes(id))
-        hint = workspaceMoved ? { workspaceId, terminalIds } : { ...hint, workspaceId, terminalIds }
-        if (moved) {
-          void load('mc.refresh', hint)
-        }
+        const workspaceId =
+          typeof context?.workspaceId === 'string' && context.workspaceId !== ''
+            ? context.workspaceId
+            : null
+        // Every `workspace.changed` is a workspace report, not just a terminal tweak: a project switch
+        // can keep the same terminals shape, and for a workspace whose raw id Orca strips from frames
+        // the payload carries no workspaceId at all. The hint replaces the old one wholesale and sends
+        // explicit nulls — `null` means "forget the old workspace / session", where an absent key
+        // would leave the worker pinned to the previous project.
+        hint = { workspaceId, terminalIds, sessionId: null }
+        void load('mc.refresh', hint)
       })
     )
   } catch {

@@ -706,17 +706,13 @@ test('the workspace`s project decides the session list, read from the database',
   const orca = fakeOrca({ settings: { dbPath }, agents, workspaces: [workspace] })
   try {
     await activate(orca)
-    const readContextCallsAfterActivate = orca.calls.filter(
-      (call) => call.method === 'workspace.readContext'
-    ).length
     const snapshot = await orca.handlers.get('mc.refresh')(
       { workspaceId: workspace.id, terminalIds: ['t1'] },
       panelContext
     )
-    assert.equal(
-      orca.calls.filter((call) => call.method === 'workspace.readContext').length,
-      readContextCallsAfterActivate,
-      'a panel-named workspace is never replaced by the focused one'
+    assert.ok(
+      orca.calls.some((call) => call.method === 'workspace.readContext'),
+      'the worker watches the focused workspace even when the panel named its own'
     )
     assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
     assert.equal(snapshot.sessions.project, project)
@@ -1363,6 +1359,166 @@ test('when agent.listSessions is refused, open tab titles stay and unknown rows 
       ]
     )
     assert.match(orca.logs.join('\n'), /agent\.listSessions answers again/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a project switch whose raw workspace id Orca stripped replaces project, list and picked session', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const old = workspaceProject(dir, 'old-project')
+  const next = workspaceProject(dir, 'new-project')
+  const NEXT_SESSION = '01b11111-2222-3333-4444-555555555555'
+  const now = Date.now()
+  addSession(dbPath, { sessionId: SESSION, project: old.project, harness: 'pi', at: now - 1000 })
+  addSession(dbPath, { sessionId: NEXT_SESSION, project: next.project, harness: 'pi', at: now - 1000 })
+  const oldAgent = {
+    terminalId: 't-old',
+    title: 'old tab',
+    agent: 'pi',
+    state: 'done',
+    stateStartedAt: 5,
+    sessionId: SESSION
+  }
+  const newAgent = {
+    terminalId: 't-new',
+    title: 'new tab',
+    agent: 'pi',
+    state: 'working',
+    stateStartedAt: 9,
+    sessionId: NEXT_SESSION
+  }
+  let focus = { workspaceId: old.workspace.id, terminalId: oldAgent.terminalId, agent: oldAgent }
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [old.workspace, next.workspace],
+    workspaceContext: () => ({
+      workspaceId: focus.workspaceId,
+      branch: 'main',
+      displayName: focus.workspaceId,
+      terminals: [{ id: focus.terminalId }]
+    }),
+    agents: (params) =>
+      params.workspaceId === old.workspace.id
+        ? [oldAgent]
+        : params.workspaceId === next.workspace.id
+          ? [newAgent]
+          : [focus.agent]
+  })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.refresh')(
+      { workspaceId: old.workspace.id, terminalIds: ['t-old'] },
+      panelContext
+    )
+    const picked = await orca.handlers.get('mc.select')(
+      { workspaceId: old.workspace.id, sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(picked.sessionSource, 'picked')
+    assert.equal(picked.sessions.project, old.project)
+
+    focus = { workspaceId: next.workspace.id, terminalId: newAgent.terminalId, agent: newAgent }
+    // What the panel sends for a `workspace.changed` to a path-bearing workspace: Orca strips the raw
+    // workspace id from the frame, and the panel explicitly clears the old session with nulls.
+    const after = await orca.handlers.get('mc.refresh')(
+      { workspaceId: null, terminalIds: ['t-new'], sessionId: null },
+      panelContext
+    )
+    assert.equal(after.project.projectPath, next.project)
+    assert.equal(after.sessions.project, next.project)
+    assert.deepEqual(
+      after.sessions.rows.map((row) => [row.id, row.current]),
+      [[NEXT_SESSION, true]]
+    )
+    assert.equal(after.session.shortId, NEXT_SESSION.slice(0, 8))
+    assert.equal(after.sessionSource, 'focused')
+    assert.equal(after.orcaSessionId, null)
+    const lastWorkspaceLine = orca.logs.filter((line) => line.includes('mc: workspace ')).at(-1)
+    assert.match(lastWorkspaceLine, /from=focused/)
+    assert.doesNotMatch(lastWorkspaceLine, /picked=/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a focus move noticed on the poll replaces the old project even when no workspace event arrived', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const old = workspaceProject(dir, 'old-project')
+  const next = workspaceProject(dir, 'new-project')
+  const NEXT_SESSION = '01b11111-2222-3333-4444-555555555555'
+  const now = Date.now()
+  addSession(dbPath, { sessionId: SESSION, project: old.project, harness: 'pi', at: now - 1000 })
+  addSession(dbPath, { sessionId: NEXT_SESSION, project: next.project, harness: 'pi', at: now - 1000 })
+  const oldAgent = {
+    terminalId: 't-old',
+    title: 'old tab',
+    agent: 'pi',
+    state: 'done',
+    stateStartedAt: 5,
+    sessionId: SESSION
+  }
+  const newAgent = {
+    terminalId: 't-new',
+    title: 'new tab',
+    agent: 'pi',
+    state: 'working',
+    stateStartedAt: 9,
+    sessionId: NEXT_SESSION
+  }
+  let focus = { workspaceId: old.workspace.id, terminalId: oldAgent.terminalId, agent: oldAgent }
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [old.workspace, next.workspace],
+    workspaceContext: () => ({
+      workspaceId: focus.workspaceId,
+      branch: 'main',
+      displayName: focus.workspaceId,
+      terminals: [{ id: focus.terminalId }]
+    }),
+    agents: (params) =>
+      params.workspaceId === old.workspace.id
+        ? [oldAgent]
+        : params.workspaceId === next.workspace.id
+          ? [newAgent]
+          : [focus.agent]
+  })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.refresh')(
+      { workspaceId: old.workspace.id, terminalIds: ['t-old'] },
+      panelContext
+    )
+    const picked = await orca.handlers.get('mc.select')(
+      { workspaceId: old.workspace.id, sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(picked.sessionSource, 'picked')
+
+    // The person switches project, but the panel hears no `workspace.changed`: only the host's
+    // focused workspace moved. The poll's `workspace.readContext` notices and drops the old project.
+    focus = { workspaceId: next.workspace.id, terminalId: newAgent.terminalId, agent: newAgent }
+    t.mock.timers.tick(2000)
+    await settle()
+    const after = orca.pushed.at(-1).snapshot
+    assert.equal(after.project.projectPath, next.project)
+    assert.equal(after.sessions.project, next.project)
+    assert.deepEqual(after.sessions.rows.map((row) => row.id), [NEXT_SESSION])
+    assert.equal(after.session.shortId, NEXT_SESSION.slice(0, 8))
+    assert.equal(after.sessionSource, 'focused')
+    assert.deepEqual(after.workspaceReset, {
+      terminalIds: ['t-new'],
+      fromWorkspaceId: old.workspace.id
+    })
+    const lastWorkspaceLine = orca.logs.filter((line) => line.includes('mc: workspace ')).at(-1)
+    assert.match(lastWorkspaceLine, /workspace -( term=1)? .*from=focused/)
+    assert.doesNotMatch(lastWorkspaceLine, /picked=/)
   } finally {
     await deactivate()
     cleanup()

@@ -61,6 +61,12 @@ export default async function activate(orca) {
    * of the panel's own workspace and lets `agents.list` answers be checked against them.
    */
   let hint = { workspaceId: null, sessionId: null, terminalIds: null, orcaSessionId: null }
+  /**
+   * The focused workspace id `workspace.readContext` reported on the last read. Comparing it with the
+   * next answer is what lets this worker notice a project switch even when `workspace.changed` never
+   * reached the panel or arrived with the raw workspace id stripped.
+   */
+  let followedWorkspaceId = null
   /** What the last `agents.list` answer looked like, logged once so a wrong session is traceable. */
   let agentLine = null
   /** `undefined` until the first read, so the startup read reports whether the database is there. */
@@ -318,25 +324,71 @@ export default async function activate(orca) {
     // so it is asked once and reported as `focused` — calling it `context` would claim a source that
     // does not exist, and two identical numbers would look like two answers that agreed.
     // `workspace.list` answers the directory behind the same workspace id.
-    const namesWorkspace = hint.workspaceId !== null
-    const [focusedContext, contextList, focusedList] = await Promise.all([
-      // Before the panel knows its workspace, ask the host which workspace is focused. This is only
-      // for resolving the project below — never to rename this panel's workspace or widen its agents.
-      namesWorkspace ? Promise.resolve(undefined) : hostCall('workspace.readContext', {}),
-      namesWorkspace
+    const namesWorkspaceBefore = hint.workspaceId !== null
+    // `workspace.readContext` is asked on every read, not only when this panel has no workspace id:
+    // it is how a focus move is noticed when `workspace.changed` was missed or had its raw id stripped,
+    // and it is still the project fallback for a panel that cannot name its workspace. It never
+    // replaces a panel's own known workspace unless the *focused* workspace moved away from the one
+    // this panel was following (a project switch). A panel explicitly pinned elsewhere (two open
+    // workspaces side by side) stays on its own workspace.
+    let [focusedContext, contextList] = await Promise.all([
+      hostCall('workspace.readContext', {}),
+      namesWorkspaceBefore
         ? focusedAgent((method, params) => hostCall(method, params, 'context'), hint)
-        : Promise.resolve(null),
-      focusedAgent((method, params) => hostCall(method, params, 'focused'), {
-        ...hint,
-        workspaceId: null
-      })
+        : Promise.resolve(null)
     ])
-    // Only the workspace the host itself names is used: no workspace id, a failed `readContext`, or
-    // an id shape this host did not return means no guess (and so no borrowing another workspace).
+    // Only the workspace the host itself names is used: a failed `readContext`, or an id shape this
+    // host did not return, means no guess (and so no borrowing another workspace).
     const focusedWorkspaceId =
       typeof focusedContext?.workspaceId === 'string' && focusedContext.workspaceId !== ''
         ? focusedContext.workspaceId
         : null
+    const focusedTerminals =
+      focusedContext !== undefined && focusedContext !== null
+        ? new Set(
+            (Array.isArray(focusedContext.terminals) ? focusedContext.terminals : [])
+              .map((terminal) => terminal?.id)
+              .filter((id) => typeof id === 'string' && id !== '')
+          )
+        : null
+    const focusedMoved =
+      focusedWorkspaceId !== null &&
+      followedWorkspaceId !== null &&
+      focusedWorkspaceId !== followedWorkspaceId
+    const panelFollowsFocus =
+      hint.workspaceId === null ||
+      (followedWorkspaceId !== null && hint.workspaceId === followedWorkspaceId)
+    const adoptedFocused = focusedMoved && panelFollowsFocus
+    let workspaceReset = null
+    if (adoptedFocused) {
+      const forgottenWorkspaceId = hint.workspaceId
+      workspaceReset = {
+        terminalIds: focusedTerminals ? [...focusedTerminals] : [],
+        fromWorkspaceId: forgottenWorkspaceId
+      }
+      // The old workspace's event session, Orca id, terminals and id-less in-memory pick all belong to
+      // the old project. A persisted pick under a named old workspace stays with that workspace; the
+      // id-less key is cleared because a raw focused id is not a stable workspace identity to keep a
+      // pick under, and the terminal list becomes the newly focused workspace's panes.
+      hint = {
+        ...hint,
+        workspaceId: null,
+        sessionId: null,
+        orcaSessionId: null,
+        terminalIds: focusedTerminals ?? hint.terminalIds
+      }
+      selections.set('', null)
+      selectionsLoaded.add('')
+      contextList = null
+    }
+    if (focusedWorkspaceId !== null) {
+      followedWorkspaceId = focusedWorkspaceId
+    }
+    const namesWorkspace = hint.workspaceId !== null
+    const focusedList = await focusedAgent(
+      (method, params) => hostCall(method, params, 'focused'),
+      { ...hint, workspaceId: null }
+    )
     const projectWorkspaceId = namesWorkspace ? hint.workspaceId : focusedWorkspaceId
     const workspaceList =
       projectWorkspaceId === null ? undefined : await hostCall('workspace.list', {}, 'context')
@@ -538,6 +590,7 @@ export default async function activate(orca) {
       // Orca's own id for that same conversation, when the event that named the session carried it.
       // Null otherwise — `agents.list` rows do not carry a `paneKey`, and guessing is not an option.
       orcaSessionId: orcaShown,
+      workspaceReset,
       // A project read that fails (no `session_projects` table yet, a locked database) is reported
       // like any other failed field: those rows show as absent and the log says why, once.
       errors: projectRead?.errors ?? [],
@@ -680,7 +733,12 @@ export default async function activate(orca) {
    * session may now be a different one, so the answer must be read again instead of cached.
    */
   function noteHint(input) {
-    const askedWorkspace = typeof input?.workspaceId === 'string' ? input.workspaceId : null
+    const hasWorkspaceKey =
+      typeof input === 'object' && input !== null && 'workspaceId' in input
+    const askedWorkspace =
+      hasWorkspaceKey && typeof input.workspaceId === 'string' && input.workspaceId !== ''
+        ? input.workspaceId
+        : null
     const sessionGiven = typeof input?.sessionId === 'string' && input.sessionId !== ''
     // An explicit `null` is the panel saying "this event named no session I can vouch for", which is
     // different from an absent key ("no news"): only the former unpins the session.
@@ -695,7 +753,10 @@ export default async function activate(orca) {
         hint.terminalIds !== null &&
         (askedTerminals.size !== hint.terminalIds.size ||
           [...askedTerminals].some((id) => !hint.terminalIds.has(id))))
-    const workspaceMoved = askedWorkspace !== null && askedWorkspace !== hint.workspaceId
+    // `workspaceId: null` is the panel reporting a workspace whose raw id Orca strips from the frame:
+    // that is authoritative news too, so the old workspace (and any event session tied to it) ends.
+    // An absent key alone is "no news", which keeps what this worker already knew.
+    const workspaceMoved = hasWorkspaceKey && askedWorkspace !== hint.workspaceId
     // A session named for the old workspace cannot be this one's. When the same request names both,
     // the panel has already checked that they belong together, so the session stands.
     const sessionId = sessionGiven
@@ -716,8 +777,14 @@ export default async function activate(orca) {
       (sessionCleared && hint.sessionId !== null) ||
       terminalsChanged ||
       orcaSessionId !== hint.orcaSessionId
+    if (workspaceMoved) {
+      // The id-less in-memory choice belongs to whichever workspace was focused before; it is not a
+      // safe place to keep a pick across a workspace move.
+      selections.set('', null)
+      selectionsLoaded.add('')
+    }
     hint = {
-      workspaceId: askedWorkspace ?? hint.workspaceId,
+      workspaceId: hasWorkspaceKey ? askedWorkspace : hint.workspaceId,
       sessionId,
       terminalIds: askedTerminals ?? hint.terminalIds,
       orcaSessionId

@@ -437,6 +437,7 @@ SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走
 | 61 | 全树零依赖测试、manifest 校验与真实库渲染在本轮作用域拆分后通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 149/149（普通 loader 与模拟 orca loader 各一次）；`orca plugin validate .`、`orca plugin inspect .` exit 0；真实库渲染无会话 `14.8 ms`、带会话 `27.6 ms`，均 `0 failed reads`。Windows 1.4.308 已复核 `34ab928`：149/149、panel shot `errors=[]`、会话/项目/全局作用域拆分后的行与数值正确 |
 | 62 | 无会话 + 面板未带 workspaceId 时，worker 用 `workspace.readContext` 的聚焦工作区 id → `workspace.list` 本机目录 → 项目块照常读取；拿不到时保持 `project-unknown`，不借用别的工作区 | ✅ `src/worker.test.mjs`「without a panel workspace the focused context resolves the project even with no session」（`workspace.readContext` 恰好一次 `{}`、`session: null`、`project.projectPath`/`sessions.rows`/`projectNotice: null`/全局行都在）、「a failed focused workspace lookup leaves the project unknown instead of borrowing another workspace」（`folder:not-present` + 列表里只有别的 `other-w1` 行 → `project: null`、`sessions: null`、`project-unknown`，且不选 `other-w1`）；已知工作区用例断言面板指名后不再多调 `workspace.readContext`。变异：去掉 `focusedWorkspaceId` → 2 例红；无精确匹配时取 `workspace.list` 第一行 → 借用用例红；面板已指名仍调 `workspace.readContext` → 已知工作区用例红。本轮全树门禁：普通 loader 与模拟 orca loader 各 151/151，`orca plugin validate .` / `inspect .` 通过，真实库 `render-panel --workspace` 正常；Windows 1.4.308 已复核 `e44a3f5`：151/151、panel shot `errors=[]`，真实日志 `workspace - term=-` 时 `project=git:d79ad64169d7aaefc438(workspace)`（`workspace.readContext` 回退生效），`render-panel` 无 session 仍有 `Project shared` 数值且与真实库一致 |
 
+| 63 | 切换项目后面板跟着换项目、会话列表、当前会话与选择：`workspace.changed` 每报必读并显式清旧 workspace/session；worker 每轮 `workspace.readContext` 发现聚焦工作区移动后切到新项目；旧 picked 不跨项目；面板收到 `workspaceReset` 清本地旧 hint | ✅ `src/worker.test.mjs`「a project switch whose raw workspace id Orca stripped replaces project, list and picked session」「a focus move noticed on the poll replaces the old project even when no workspace event arrived」；`src/panel/events.test.mjs`「a workspace report refreshes even when its rendered context looks the same」「a snapshot saying the worker followed focus resets the panel workspace hint」及显式 `workspaceId`/`sessionId: null` 用例。变异：去掉 adopted focus 跟随 → 轮询用例红（旧项目）；`workspace.changed` 加回同形去重 → 同形刷新用例红；面板 `workspaceReset` 处理去掉 → reset 用例红。本轮门禁：普通 loader 与模拟 orca loader 各 154/154，`orca plugin validate .` / `inspect .` 通过，`git diff --check` 干净；Windows 1.4.308 待复核 |
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
 `/home/shay/opt/resources/plugins/declarative/orca-test-register.mjs`，orca 自带的示例插件同样报错。
@@ -583,11 +584,19 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   `errors.length === 0` 闸门会当场误清（用例「a project read that fails keeps the pick…」）。
 - **没有项目不等于空项目**：算不出项目（`projectPath === null`）或列表读失败时返回 `sessions: null`，面板不画列表；
   返回 `{ rows: [] }` 会让面板写「No sessions recorded for this project in that window」，把「不知道」说成「没有」。
-- **面板没有 workspaceId 时，项目回退只认 `workspace.readContext` 指名的聚焦工作区**：`hint.workspaceId === null` 才调
-  `workspace.readContext`（面板已指名工作区时不再多调一次）；拿到 `workspaceId` 后只用这个 id 在 `workspace.list` 里
-  精确匹配本机行，`null` / 空 id / 失败 / 不匹配 / 非本机都保持 `projectPath === null`，绝不取 `workspace.list` 的第一行
-  或别的工作区。没有会话也照常读项目共享块（不依赖 `readStatus`）；fake 的 `agents.list` 之外新增真实宿主方法
-  `workspace.readContext`，缺省返回 null。
+- **`workspace.readContext` 每次读都调**，不只是面板没 workspaceId 时：它是发现「聚焦工作区换了」的唯一信号
+  （`workspace.changed` 可能没到，或原始 workspaceId 被 Orca 从帧里剥成 null）。worker 记住上次聚焦工作区
+  `followedWorkspaceId`；它变了且面板本来跟着旧工作区（`hint.workspaceId` 为 null 或等于旧聚焦 id）时，丢弃旧工作区、
+  事件会话、Orca id、旧终端和 id-less 在内存选择，并在快照带 `workspaceReset` 让面板清掉本地旧 hint；并排打开且被
+  明确钉在另一个 workspace id 的面板不跟随。项目目录仍只用当前工作区 id 在 `workspace.list` 精确匹配本机行，
+  `null` / 空 id / 失败 / 不匹配 / 非本机都保持 `projectPath === null`，绝不取列表第一行或别的工作区；没有会话也照常
+  读项目共享块（不依赖 `readStatus`）。fake 的 `agents.list` 之外包含真实宿主方法 `workspace.readContext`，缺省返回 null。
+- **切项目不能只信 `workspace.changed` 的形状，也不能按 terminal diff 去重**：切到另一项目时帧里可能没有
+  `workspaceId`（原始 id 嵌路径被剥成 null），或新报告长得和旧报告一样。旧代码按 `workspaceId`/terminal 相等跳过重读，
+  面板就永久停在旧项目。每次 `workspace.changed` 都要重读并显式发 `workspaceId: null` / `sessionId: null`；`noteHint`
+  要区分「key 缺失 = 没消息」和「`workspaceId: null` = 清空旧工作区」，旧写法 `askedWorkspace ?? hint.workspaceId`
+  会把 null 当没消息。即便宿主一条 `workspace.changed` 都没发，每轮 `workspace.readContext` 发现聚焦工作区移动时，
+  worker 自己丢旧工作区/事件会话/id-less 选择，并用快照的 `workspaceReset` 清掉面板本地旧 hint 与待发的 trailing 刷新。
 - **会话项绝不拿 short id 当标题**：标题只能来自 Orca（开放 tab 的 `agents.list.title`，否则 `agent.listSessions` 的历史标题），两处都没有就写 `Untitled session`（描述加 `tab name unavailable`）。用 id 当标题会让「同一 tag 名没取到」看起来像正常名字；`session-titles.test.mjs` 和 `sessions.test.mjs` 各钉一遍。`agent.listSessions` 失败只降级成无标题，不拦列表，同一错误由 `hostCall` 去重用一行日志，授权后恢复。`history:read` 是 Host API 1.9（orca 1.4.259），因此 manifest 的 `engines.orca` 下限从 1.4.248 提到 1.4.259，老安装更新后需重新批准权限。
 - **折叠与选择是两回事**：`Collapsible` 的 `onChange` 只负责展开/收起；打开**非当前**会话的折叠项才触发 `mc.select` + `mc.session`（保留原来的「点会话切换」语义），打开/收起当前会话不选择，收起历史会话也不重选或重读。折叠状态存 `expandedSessions` 的按会话 map，写的时候必须展开旧 map（覆盖成 `{ [key]: open }` 会让别的折叠项状态丢失；变异已验证变红）。`mc.session` 是只读显示请求：不调用 `choose`、不替换面板快照，返回视图不带项目共享行；在 `mc.session` 里偷偷选择会让「读过一次之后 refresh」用例变红。
 - **项目/全局块必须与会话读彻底分开**：项目块来自 `readProjectStatus(dbPath, projectPath)`，全局块来自 `readGlobalStatus(dbPath)`，都不依赖 `readStatus` 的会话行。worker 即使 `session === null` 也照常读这两块；`projectPath === null` 时项目块写 `project-unknown` 明确原因，项目读失败写 `project-read-failed`；`render-panel.mjs` 走同样的三读，不能只在有会话时传项目。`mc.session` 的 `buildSessionDetail` 不带 `project`/`global` 行；把共享块塞进会话折叠项会在面板出现重复的 `Memories active`。

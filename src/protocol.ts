@@ -130,6 +130,16 @@ export type Snapshot = {
    * named the session carried a `paneKey`. `null` means Orca did not say — not that there is none.
    */
   orcaSessionId: string | null
+  /**
+   * Set only when the worker followed a focus move the panel was never told about; the panel clears
+   * its own workspace hint to match. Null otherwise.
+   */
+  workspaceReset: {
+    /** Terminal ids of the workspace the worker now follows. */
+    terminalIds: string[]
+    /** The workspace id the panel last reported; a panel that already moved on ignores this reset. */
+    fromWorkspaceId: string | null
+  } | null
 }
 
 /** Where a session id came from. `focused` is the one that is not the host naming this panel's agent. */
@@ -168,9 +178,19 @@ export type SessionList = {
  */
 export type SnapshotRequest = {
   /** The workspace's id, when Orca keeps one for it (path-free `identity:`/`folder:` forms only). */
-  workspaceId?: string
-  /** The agent's own session id, from `agent.status.changed`: the exact session to describe. */
-  sessionId?: string
+  /**
+   * The workspace's id when Orca keeps one for it (path-free `identity:`/`folder:` forms only), or
+   * `null` when a workspace report reached the panel but its raw id was stripped from the frame (a
+   * project switch to/from a path-bearing workspace). `null` is authoritative: forget the old
+   * workspace. Absent means "no news" and keeps what the worker already knows.
+   */
+  workspaceId?: string | null
+  /**
+   * The agent's own session id, from `agent.status.changed`: the exact session to describe. `null`
+   * means the event named no session this panel can vouch for and the old event session is dropped;
+   * absent means "no news".
+   */
+  sessionId?: string | null
   /** The panes of the panel's workspace, used to check an `agents.list` answer against them. */
   terminalIds?: string[]
   /**
@@ -183,8 +203,11 @@ export type SnapshotRequest = {
 
 /** The person picking a session in the panel. `sessionId: null` goes back to the automatic answer. */
 export type SelectRequest = {
-  /** The workspace the choice belongs to; the worker falls back to the one it already knows. */
-  workspaceId?: string
+  /**
+   * The workspace the choice belongs to; the worker falls back to the one it already knows. `null`
+   * explicitly pins the choice to the focused workspace when the panel has no path-free id.
+   */
+  workspaceId?: string | null
   sessionId: string | null
 }
 /** Asks for one listed session's own Magic Context status (lazy, when its fold opens). */

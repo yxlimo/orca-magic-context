@@ -63,7 +63,8 @@ export const plugin = {
     return requestHandler(name, input)
   },
   on: (event, handler) => {
-    if (eventHandlers.has(event)) eventHandlers.get(event).add(handler)
+    if (!eventHandlers.has(event)) eventHandlers.set(event, new Set())
+    eventHandlers.get(event).add(handler)
     return { dispose() {} }
   }
 }

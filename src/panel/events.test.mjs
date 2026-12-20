@@ -23,11 +23,11 @@ const ANSWER = {
   view: null
 }
 
-function mount(requests = []) {
+function mount(requests = [], answerFor = () => ANSWER) {
   return mountPanel({
     requestHandler: (name, input) => {
       requests.push({ name, input })
-      return ANSWER
+      return typeof answerFor === 'function' ? answerFor(name, input) : answerFor
     }
   })
 }
@@ -63,7 +63,7 @@ test('the workspace it is in arrives at once, as `{ context }` with terminals bu
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { terminalIds: ['t-1', 't-2'] } }
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1', 't-2'], sessionId: null } }
   ])
 })
 
@@ -78,11 +78,11 @@ test('a workspace that does keep its id passes it on', async () => {
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: 'folder:work', terminalIds: ['t-1'] } }
+    { name: 'mc.refresh', input: { workspaceId: 'folder:work', terminalIds: ['t-1'], sessionId: null } }
   ])
 })
 
-test('the same workspace twice does not read twice', async () => {
+test('a workspace report refreshes even when its rendered context looks the same', async () => {
   const requests = []
   const panel = await mount(requests)
   await panel.settle()
@@ -93,7 +93,11 @@ test('the same workspace twice does not read twice', async () => {
   await panel.emit('workspace.changed', { context: workspace(['t-1']) })
   await panel.settle()
 
-  assert.deepEqual(requests, [])
+  // Two projects can both arrive as the same path-free-less shape; suppressing the second report
+  // would leave the panel on the old project forever.
+  assert.deepEqual(requests, [
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1'], sessionId: null } }
+  ])
 })
 
 test('an agent step in this workspace sends its session id down', async () => {
@@ -109,7 +113,7 @@ test('an agent step in this workspace sends its session id down', async () => {
 
   assert.deepEqual(requests, [
     // `orcaSessionId: null` because `pane-1` is not a chat pane key, so Orca said no conversation id.
-    { name: 'mc.refresh', input: { terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: null } }
   ])
 })
 
@@ -217,7 +221,7 @@ test('a workspace move forgets the session that belonged to the old one', async 
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: 'folder:two', terminalIds: [] } }
+    { name: 'mc.refresh', input: { workspaceId: 'folder:two', terminalIds: [], sessionId: null } }
   ])
 })
 
@@ -252,7 +256,7 @@ test('a chat pane carries Orca`s own session id down with the agent event', asyn
   assert.deepEqual(requests, [
     {
       name: 'mc.refresh',
-      input: { terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: CHAT_SESSION }
+      input: { workspaceId: null, terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: CHAT_SESSION }
     }
   ])
 })
@@ -279,4 +283,37 @@ test('another workspace`s chat pane does not donate its Orca id to this panel', 
   await panel.settle()
 
   assert.deepEqual(requests, [], 'no refresh, so certainly no Orca id from another workspace')
+})
+
+test('a snapshot saying the worker followed focus resets the panel workspace hint', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  await panel.emit('workspace.changed', { context: workspace(['t-old'], 'folder:old') })
+  await panel.settle()
+  requests.length = 0
+
+  // The worker noticed on its own that focus moved while this panel still held `folder:old`.
+  await panel.emit('mc.snapshot', {
+    ...ANSWER,
+    workspaceReset: { fromWorkspaceId: 'folder:old', terminalIds: ['t-new'] }
+  })
+  await panel.settle()
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({
+      workspaceListId: 'folder:new',
+      workspaceId: 'folder:new',
+      terminalId: 't-new',
+      sessionId: 'new-session'
+    })
+  )
+  await panel.settle()
+
+  assert.deepEqual(requests, [
+    {
+      name: 'mc.refresh',
+      input: { workspaceId: null, terminalIds: ['t-new'], sessionId: 'new-session', orcaSessionId: null }
+    }
+  ])
 })

@@ -131,9 +131,11 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
 
 权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`、`history:read`。
 
-- `workspace:read` 用来接收「工作区变了」事件（切换项目、开新终端），并查 `workspace.list` 拿到工作区目录：
-  会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）。面板请求里还没带工作区 id 时，
-  worker 会额外调 `workspace.readContext` 问当前聚焦工作区的 id，只用来解析项目，不会冒称成面板自己的工作区。
+- `workspace:read` 用来接收「工作区变了」事件（切换项目、开新终端），查 `workspace.list` 拿到工作区目录，并在每次读时问
+  `workspace.readContext` 当前聚焦工作区：这样即使 `workspace.changed` 没到、或原始 workspaceId 被 Orca 从帧里剥掉，
+  也能发现切了项目。每次 `workspace.changed` 都按工作区报告重读，并显式发 `workspaceId: null` / `sessionId: null`
+  清掉旧工作区和旧事件会话。会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）；面板不知道自己的
+  workspace id 时，worker 也用 `workspace.readContext` 的聚焦工作区 id 回退解析项目，不会冒称成面板自己的工作区。
 - `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 >
   聚焦工作区）。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
 - `history:read` 用来调 `agent.listSessions` 给项目里的历史会话补标题（Host API 1.9，需 orca 1.4.259 起）；
@@ -201,7 +203,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 151/151 测试与真实库渲染；1.4.308（Windows）已复核 `34ab928` 与 `e44a3f5`：最新 151/151、面板 shot `errors=[]`、作用域拆分后的行与数值正确，`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效；1.4.259–1.4.294 没有跑过。**
+跑过 154/154 测试与真实库渲染；1.4.308（Windows）复核过 `34ab928` 与 `e44a3f5`：当时 151/151、面板 shot `errors=[]`、作用域拆分后的行与数值正确，`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效；本轮切项目修复后的 154/154 只在 Linux 跑过，Windows 1.4.308 尚未复核。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

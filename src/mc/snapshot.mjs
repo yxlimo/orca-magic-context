@@ -113,6 +113,7 @@ export function buildSnapshot(
     sessions = null,
     sessionSource = null,
     orcaSessionId = null,
+    workspaceReset = null,
     errors = [],
     project = null,
     projectNotice = null,
@@ -162,7 +163,14 @@ export function buildSnapshot(
      * event carries it (`paneKey`); `agents.list` rows do not, so `null` here means "Orca did not say"
      * rather than "there is none".
      */
-    orcaSessionId
+    orcaSessionId,
+    /**
+     * Present once when the worker noticed on its own that the focused workspace moved away from the
+     * workspace this panel last reported (a missed `workspace.changed`). The panel then drops its
+     * stale workspace and takes the focused workspace's terminal list, so later events and picks use
+     * the new project instead of re-pinning the old one. Null on ordinary reads.
+     */
+    workspaceReset
   }
   if (!session) {
     // No session is a fact the panel shows, with its cause: the panel only ever reports the agent the
