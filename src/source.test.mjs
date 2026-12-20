@@ -3,7 +3,7 @@
 // fixture may write, and it is not imported by the worker.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -108,6 +108,8 @@ test('every module imports only orca, node builtins and relative files', () => {
     'host.mjs',
     'host-session.mjs',
     'event-scope.mjs',
+    'panel/orca-ids.mjs',
+    'panel/orca-ids.test.mjs',
     'panel/panel.mjs',
     'panel/render.mjs',
     'panel/render.test.mjs',
@@ -142,4 +144,41 @@ test('every module imports only orca, node builtins and relative files', () => {
       )
     }
   }
+})
+
+/**
+ * The panel loads without a bundler *and* runs inside Orca's plugin frame, whose CSP is
+ * `script-src 'self'`. A `node:` import is legal to Node's loader and to these tests, but the frame
+ * resolves it to a `node:` script URL that CSP blocks (`blocked script-src-elem node::`), so the
+ * whole panel fails on a real host while `orca plugin check` and every Node test pass. Scan the
+ * actual import graph reachable from `panel/panel.mjs`, transitively.
+ */
+test('modules the panel frame loads import no node builtins', () => {
+  const strip = (source) => source.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '')
+  const seen = new Set()
+  const visit = (name) => {
+    const rel = relative(here, resolve(here, name)).split(sep).join('/')
+    if (seen.has(rel)) return
+    seen.add(rel)
+    const source = strip(read(rel))
+    const specifiers = [
+      ...[...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((match) => match[1]),
+      ...[...source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)].map((match) => match[1]),
+      ...[...source.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)].map((match) => match[1])
+    ]
+    for (const specifier of specifiers) {
+      assert.equal(
+        specifier.startsWith('node:'),
+        false,
+        `${rel} imports "${specifier}", which Orca's plugin frame blocks with its script-src CSP`
+      )
+      if (specifier.startsWith('./') || specifier.startsWith('../')) {
+        visit(join(dirname(rel), specifier))
+      }
+    }
+  }
+  visit('panel/panel.mjs')
+  // Prove the walk followed imports: these modules are only reached through panel.mjs.
+  assert.ok(seen.has('panel/orca-ids.mjs'), 'walk missed panel/orca-ids.mjs')
+  assert.ok(seen.has('event-scope.mjs'), 'walk missed event-scope.mjs')
 })

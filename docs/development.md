@@ -302,7 +302,7 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 134 例，零依赖，不用先 install
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 136 例，零依赖，不用先 install
 npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
@@ -326,6 +326,13 @@ Orca 的插件加载器**没有打包器**：一个模块除了 `orca`、`node:`
 于是 `npm test` 零依赖（不用先 install）、`orca plugin inspect` 不会再撞 pnpm 的 symlink、manifest 的 panel
 entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`src/source.test.mjs` 有一条静态扫描把这条规则钉住
 （见验收记录第 25 条）。
+
+**但「允许 `node:` 内置」只对 worker 和 Node 里的测试成立，面板 frame 里不成立。** 面板跑在 Orca 的 plugin frame
+（CSP `script-src 'self'`）：`import … from 'node:crypto'` 在 Node 测试、`orca plugin check`、`render.mjs` 里都
+正常，到真实宿主却被 CSP 当成 `node:` 脚本 URL 拦掉（Windows Orca 1.4.308 实测 `blocked script-src-elem node::`），
+整个面板加载失败。所以面板可达的模块一个 `node:` 内置都不能有：`src/panel/orca-ids.mjs` 的 leaf 校验改用纯 JS
+SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走完整张图，出现任何 `node:` 立刻变红
+（验收记录第 47 条）。
 替身提供 `atom`/`read`/`set`/`plugin`/`ui`/`h` 和面板用到的组件，所以整条渲染管道没有外部依赖。
 
 ## 验收记录
@@ -358,7 +365,7 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 24 | 工作区搬走 → 丢掉旧会话；`sessionId: null` → 忘掉手上会话 | ✅ `src/panel/events.test.mjs`「a workspace move forgets the session…」、`src/worker.test.mjs` 两例（面板侧与 worker 侧各一）；分别去掉面板的 `workspaceMoved` 重置、去掉 worker 的 `workspaceMoved`、把 `sessionCleared` 写成 `false`，各变红 1 例 |
 | 25 | 插件树里没有裸包 import（`orca` / `node:` / 相对路径之外），所以 `orca plugin test` 在安装副本上也能跑 | ✅ `src/source.test.mjs`「every module imports only orca, node builtins and relative files」；把 `import { build } from 'esbuild'` 加回 `panel/render.mjs` 立刻变红 |
 | 26 | 同一个宿主方法连续失败只记一行，恢复时再记一行 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」（4 次轮询 1 行、换错误 1 行、恢复 1 行）；把 `logHostTrouble` 的去重判断删掉立刻变红 |
-| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 134/134；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
+| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 136/136；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
 | 28 | 数据库默认路径的用例在 Windows 上也成立（期望值不再写死 `/`） | ✅ `src/mc/read.test.mjs`：期望值改用 `join()`，并加一条 `home` 带尾分隔符不得出现 `//` 的断言；把实现改成手写 `${home}/${rel}` → 在 Linux 上也立刻变红（`/home/x//.local/…`）。另用 win32 版 `join` 跑 probe 复核：实现与期望都得到 `C:\Users\shay\.local\share\…`，而旧写法得到 `C:\Users\shay/.local/share/…`，正是 Windows 上那条失败 |
 | 29 | 会话列表按工作区目录算出的 MC 项目从库里读出：`workspace.list` → `project-identity` → `session_projects`/`session_meta` 近 7 天非子代理，按 `last_response_time` 倒序 | ✅ `src/worker.test.mjs`「the workspace`s project decides the session list, read from the database」；真实库 `/home/shay/extensions` → `dir:19a35d74c224`：42 个全会话里近 7 天 6 个、窗口内子代理 0 个，与独立 SQL 逐项一致，行 id 与 `render-panel` 输出一致 |
 | 30 | 选中的会话压过自动答复，也压过事件 | ✅ `src/worker.test.mjs`「a pick outranks events, is stored under the workspace id, and ends when its session leaves the list」：选 `SESSION` 后自动挑中的是 `other-session`（working），事件再报 `other-session` 面板仍显示 `SESSION` 且 `sessionSource: 'picked'` |
@@ -377,7 +384,9 @@ entry 也不再受「`.tsx` 需要更新 Orca 才转译」那条版本约束。`
 | 43 | Orca 会话 id 随事件下传、且只属于事件指认的那个会话 | ✅ `src/panel/events.test.mjs`：chat `paneKey` → 请求带 `orcaSessionId`（完整 uuid）；另一工作区的 chat 事件 → 不刷新（更不会捐出 id）；非 chat `paneKey` → `orcaSessionId: null`。`src/worker.test.mjs`：事件带 id → 快照与日志 `orca=2d3f7393 from=event`；同一会话再报一次不带 id → 变回 `null` 与 `orca=-`（快照缓存不会留住旧 id）；`mc.select` 选中后 → `picked` + `null`。变异：面板不转发（`load` 白名单去掉 `orcaSessionId`）→ events 四条红；面板把 Orca id 从头部去掉 → 渲染用例红 |
 | 44 | 面板头部两套 id 都带标签，取不到就写破折号 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, in both id vocabularies」：`MC 01a25f8c · pi · Orca —`、带 id 时 `Orca 2d3f7393`、`focused` 时追加来源注记。真实库跑 `scripts/render-panel.mjs --session <真 id>` 得到 `MC 01a25f8c · pi · Orca —` |
 | 45 | `render-panel.mjs` 用真实库按工作区目录走会话列表 | ✅ `node scripts/render-panel.mjs --workspace /home/shay/extensions` 输出 `sessions: 6 of 6 in 7d — dir:19a35d74c224 (workspace) [...]`，面板正文含 `Sessions in this workspace · last 7 days` |
-| 46 | 全树测试与 manifest 校验在新结构下通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 134/134；`orca plugin validate .` exit 0；`src/source.test.mjs` 的 import / 只读扫描已含 `mc/identity.mjs`、`mc/identity.test.mjs`、`panel/sessions.test.mjs` |
+| 46 | 全树测试与 manifest 校验在新结构下通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 136/136；`orca plugin validate .` exit 0；`src/source.test.mjs` 的 import / 只读扫描已含 `mc/identity.mjs`、`mc/identity.test.mjs`、`panel/sessions.test.mjs` |
+| 47 | 面板 frame 可达的模块不 import 任何 `node:` 内置（CSP `script-src 'self'` 会拦） | ✅ `src/source.test.mjs`「modules the panel frame loads import no node builtins」沿 `panel/panel.mjs` 的 import 图递归检查 `panel/orca-ids.mjs`、`event-scope.mjs`；把 `import { createHash } from 'node:crypto'` 加回 `orca-ids.mjs` → 该例红（其余 6 例仍绿）。`src/panel/orca-ids.test.mjs` 纯 JS SHA-256 与 Node 的 `createHash` 在 `abc`、55/56/64 字节边界、UTF-8 多块、1000 字节输入上逐一对齐（含固定 `sha256("abc")` 向量）；把 padding 的 `+9` 改成 `+8` → 该例红 |
+| 48 | Windows Orca 1.4.308 真机面板加载失败（`Failed to fetch dynamically imported module …/src/panel/panel.mjs`，日志 `blocked script-src-elem node::`） | ⏳ 已改为纯 JS SHA-256、本地 136/136 与 validate 通过；待该机重载面板复核。修复前 `orca plugin check` 与 Node 测试全绿是因为它们都在 Node 进程里，见上面「为什么面板是 `.mjs`」 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -534,6 +543,11 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   这一条最早咬的是面板转译：`.tsx` 面板要 esbuild，仓库里装着 `node_modules` 时 97 例全绿，一旦装到别人机器上
   `orca plugin test` 整个红掉。现在面板是纯 ESM + `orca` 的 `h()`，`src/source.test.mjs` 静态扫一遍全树把这条
   规则钉住。
+- **面板 frame 里不能 import `node:` 内置，哪怕无打包器规则允许**。Orca 的 frame CSP 是 `script-src 'self'`，
+  `import { createHash } from 'node:crypto'` 会被拦成 `blocked script-src-elem node::`，Node 测试和
+  `orca plugin check`（它们都在 Node 里跑）全绿也发现不了，只有真宿主面板加载时才炸。面板可达模块（`panel.mjs` →
+  `orca-ids.mjs` / `event-scope.mjs`）一律用纯 JS（如 `orca-ids.mjs` 里的 SHA-256）；需要 Node 能力就留在 worker 或
+  `src/mc/`。`src/source.test.mjs` 的 frame 可达图扫描会拦住这类回归。
 - 顺带：`node_modules` 本身在插件目录里只对**开发目录**无害（orca 发现开发目录时按 `DEV_FOLDER_SKIPPED_DIRECTORIES`
   跳过它，`validate` 也过），但 `inspect` 按安装产物哈希整棵树，遇到 pnpm 的 symlink 就报
   `symlink not allowed in plugin content`。零依赖之后这个坑不会再出现，`.gitignore` 里那条留着无妨。
