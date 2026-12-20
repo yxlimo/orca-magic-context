@@ -1,0 +1,252 @@
+// Titles for a remote workspace's sessions, from the remote Orca host.
+//
+// The local plugin host's `agents.list` and `agent.listSessions` describe this computer only, so a
+// paired environment's Magic Context sessions would all stay "Untitled session". The supported way
+// to ask the remote Orca host is the Orca CLI:
+//
+//  - `orca agent list --environment <id> --json` names open tabs: title, `orcaSessionId`, and the
+//    `worktreeId` the tab belongs to.
+//  - `orca search --query "path:<workspace path>" --sort newest --limit 100 --json` reads the remote
+//    host's session index. Each hit carries the provider session id (`sessionId`) and its title; a
+//    structured chat also names its Orca session id (`structuredSession.sessionId`), which is the
+//    link from an open tab's `orcaSessionId` to the provider session it currently runs.
+//
+// Matching is deliberately strict: only open tabs in the target remote worktree are considered,
+// and an open tab title is attached to a provider session only through the remote index link (or
+// the panel's own current Orca id), never by worktree, recency or a local title. A session neither
+// source can name keeps `null` and the panel says "Untitled session". Results are cached briefly:
+// the panel polls every few seconds and must not spawn two CLI processes on every read.
+
+import { runCli as defaultRunCli, scopeArgs } from './cli.mjs'
+
+const CACHE_TTL_MS = 60_000
+const FAILURE_TTL_MS = 30_000
+const AGENT_LIST_TIMEOUT_MS = 10_000
+const SEARCH_TIMEOUT_MS = 15_000
+const SEARCH_LIMIT = 100
+
+const clean = (value) => {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+/** A `path:` query operator for the remote index, quoted when the path has whitespace. */
+export function pathQuery(workspacePath) {
+  const path = clean(workspacePath)
+  if (path === null) return null
+  if (!/\s/.test(path)) return `path:${path}`
+  if (!path.includes('"')) return `path:"${path}"`
+  if (!path.includes("'")) return `path:'${path}'`
+  return null
+}
+
+/** Whether an `agent list` row belongs to the target remote workspace. */
+export function rowMatchesWorkspace(row, workspace) {
+  const worktreeId = clean(row?.worktreeId)
+  if (worktreeId === null) return false
+  for (const candidate of [workspace?.rawId, workspace?.id, workspace?.worktreeId]) {
+    if (typeof candidate === 'string' && candidate !== '' && worktreeId === candidate) {
+      return true
+    }
+  }
+  const path = clean(workspace?.path)
+  if (path === null) return false
+  return worktreeId === path || worktreeId.endsWith(`::${path}`)
+}
+
+/**
+ * One lookup over the remote host's open agents and session index. `runCli` and `now` are seams
+ * tests replace; `log` receives one line per failure change, never one per poll.
+ */
+export function createRemoteSessionTitleLookup({
+  runCli = defaultRunCli,
+  log = () => {},
+  now = () => Date.now(),
+  cacheTtlMs = CACHE_TTL_MS,
+  failureTtlMs = FAILURE_TTL_MS,
+  agentListTimeoutMs = AGENT_LIST_TIMEOUT_MS,
+  searchTimeoutMs = SEARCH_TIMEOUT_MS,
+  searchLimit = SEARCH_LIMIT
+} = {}) {
+  const cache = new Map()
+  const loggedErrors = new Map()
+  const lastSummaries = new Map()
+
+  const logError = (key, message) => {
+    if (loggedErrors.get(key) === message) return
+    loggedErrors.set(key, message)
+    log(message)
+  }
+  const clearError = (key) => {
+    loggedErrors.delete(key)
+  }
+
+  const cacheKey = (hostId, workspace) =>
+    [hostId, clean(workspace?.rawId) ?? '', clean(workspace?.id) ?? '', clean(workspace?.path) ?? ''].join(
+      '\u0000'
+    )
+
+  async function fetchOpenAgents(hostId) {
+    const answer = await runCli(['agent', 'list', '--json', ...scopeArgs(hostId)], {
+      timeoutMs: agentListTimeoutMs
+    })
+    if (answer?.ok !== true) {
+      logError(
+        `agent.list:${hostId}`,
+        `mc: remote session titles: agent list on ${hostId} failed — ${
+          answer?.error ?? 'orca answered nothing'
+        }`
+      )
+      return { ok: false, rows: [] }
+    }
+    clearError(`agent.list:${hostId}`)
+    const agents = Array.isArray(answer.result?.agents) ? answer.result.agents : []
+    return { ok: true, rows: agents }
+  }
+
+  async function fetchSearchHits(hostId, workspacePath) {
+    const query = pathQuery(workspacePath)
+    if (query === null) {
+      return { ok: false, hits: [], unavailable: 'workspace path is not searchable' }
+    }
+    const answer = await runCli(
+      [
+        'search',
+        '--query',
+        query,
+        '--sort',
+        'newest',
+        '--limit',
+        String(searchLimit),
+        '--json',
+        ...scopeArgs(hostId)
+      ],
+      { timeoutMs: searchTimeoutMs }
+    )
+    if (answer?.ok !== true) {
+      logError(
+        `search:${hostId}`,
+        `mc: remote session titles: session search on ${hostId} failed — ${
+          answer?.error ?? 'orca answered nothing'
+        }`
+      )
+      return { ok: false, hits: [] }
+    }
+    const result = answer.result
+    if (result?.kind === 'unavailable') {
+      const reason = clean(result.reason) ?? 'unavailable'
+      logError(
+        `search:${hostId}`,
+        `mc: remote session titles: session search on ${hostId} is unavailable — ${reason}`
+      )
+      return { ok: false, hits: [], unavailable: reason }
+    }
+    if (result?.kind !== 'results' || !Array.isArray(result.hits)) {
+      logError(
+        `search:${hostId}`,
+        `mc: remote session titles: session search on ${hostId} answered ${
+          clean(result?.kind) ?? 'no result'
+        }`
+      )
+      return { ok: false, hits: [] }
+    }
+    clearError(`search:${hostId}`)
+    return { ok: true, hits: result.hits }
+  }
+
+  async function load(hostId, workspace) {
+    const started = now()
+    const [agentsAnswer, searchAnswer] = await Promise.all([
+      fetchOpenAgents(hostId),
+      fetchSearchHits(hostId, workspace?.path ?? '')
+    ])
+    const ok = agentsAnswer.ok && searchAnswer.ok
+    const summary = `open=${agentsAnswer.rows.length} indexed=${searchAnswer.hits.length}`
+    const previous = lastSummaries.get(hostId)
+    if (previous !== summary) {
+      lastSummaries.set(hostId, summary)
+      log(`mc: remote session titles ${hostId} — ${summary}`)
+    }
+    return {
+      at: started,
+      ok,
+      openRows: agentsAnswer.rows,
+      hits: searchAnswer.hits
+    }
+  }
+
+  async function cached(hostId, workspace) {
+    const key = cacheKey(hostId, workspace)
+    const cached = cache.get(key)
+    const ttl = cached?.ok ? cacheTtlMs : failureTtlMs
+    if (cached && now() - cached.at < ttl) {
+      return cached
+    }
+    const next = await load(hostId, workspace)
+    cache.set(key, next)
+    return next
+  }
+
+  /**
+   * `openAgents` / `historySessions` in the shape `resolveSessionTitles` takes. The current
+   * session is linked from the panel's own `orcaSessionId` even when the search index has not
+   * caught up with the live tab yet.
+   */
+  async function get({
+    hostId,
+    workspace = {},
+    currentSessionId = null,
+    currentOrcaSessionId = null
+  } = {}) {
+    const data = await cached(hostId, workspace)
+    const orcaToProvider = new Map()
+    for (const hit of data.hits) {
+      const orcaId = clean(hit?.structuredSession?.sessionId)
+      const providerId = clean(hit?.sessionId)
+      if (orcaId === null || providerId === null) continue
+      const key = orcaId.toLowerCase()
+      // The search is newest first: the newest provider session a chat runs is the one its open
+      // tab names, not an older conversation that shared the same Orca session id before /clear.
+      if (!orcaToProvider.has(key)) {
+        orcaToProvider.set(key, providerId)
+      }
+    }
+    const currentOrca = clean(currentOrcaSessionId)
+    const currentProvider = clean(currentSessionId)
+    const openAgents = []
+    for (const row of data.openRows) {
+      if (!rowMatchesWorkspace(row, workspace)) continue
+      const title = clean(row?.title)
+      if (title === null) continue
+      const orcaId = clean(row?.orcaSessionId)
+      if (orcaId === null) continue
+      const providerId = orcaToProvider.get(orcaId.toLowerCase())
+      const isCurrent =
+        currentOrca !== null && orcaId.toLowerCase() === currentOrca.toLowerCase()
+      if (isCurrent && currentProvider !== null) {
+        // The panel's own event names the live provider session; do not also lend this tab's title
+        // to an older provider session the search index may still link to the same Orca chat.
+        openAgents.push({ sessionId: currentProvider, title })
+      } else if (providerId !== undefined) {
+        openAgents.push({ sessionId: providerId, title })
+      }
+    }
+    const historySessions = []
+    for (const hit of data.hits) {
+      const sessionId = clean(hit?.sessionId)
+      const title = clean(hit?.title)
+      if (sessionId !== null && title !== null) {
+        historySessions.push({ sessionId, title })
+      }
+    }
+    return { openAgents, historySessions }
+  }
+
+  return {
+    get,
+    invalidate: () => {
+      cache.clear()
+    }
+  }
+}

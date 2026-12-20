@@ -129,8 +129,13 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
   `environment list --json` 和每个环境的 `worktree list --environment <id> --limit 10000 --json` 找到对应工作区（先按
   `workspace.readContext` 的 id，其次按 `branch`/`displayName`，只在唯一匹配时采用），用 `runtime:<环境 id>` 作为 host 交给远端读；
   结果缓存 60 秒。`workspace.list` 有行时照旧优先、不查 CLI；查不到保持 `project-unknown`，不借用别的工作区。
-- 远端会话标题仍可能写 `Untitled session`：`agent.listSessions` 只列本机历史，远端 DB 里没有标题列。
-  面板没有工作区 id 时，远端选择只在本次运行内有效（不写 `storage:own`）。
+- 远端会话标题用远端 Orca 的 `orca agent list --json`（开放 tab 的标题 + `orcaSessionId`）和
+  `orca search --query path:<远端工作区> --sort newest --limit 100 --json`（远端会话索引，含历史会话标题）：
+  开放 tab 的标题只通过索引里 `structuredSession.sessionId` 链接到对应的 provider 会话，或面板事件带下来的
+  当前 `orcaSessionId`（仅 `from=event` 时），绝不拿本机 `agents.list` / `agent.listSessions` 的标题充数。
+  远端标题查询按 host + 工作区缓存（成功 60 秒、失败 30 秒），失败只记一行日志；远端 Orca 也查不到标题
+  （未进索引、CLI/索引不可用）时才写 `Untitled session`。
+- 面板没有工作区 id 时，远端选择只在本次运行内有效（不写 `storage:own`）。
 
 日志仍在插件 worker 那台：`orca plugin logs local.magic-context`，每轮读会打 `read startup|poll|mc.snapshot|mc.refresh — …`、
 `mc: remote <host> reader ready (python|node, terminal …)`、远端失败和字段错误（去重）。
@@ -216,7 +221,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 195/195 测试与真实库渲染；1.4.308（Windows）最近复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端 workspace 的 CLI 解析回退（本地 195/195），Windows 1.4.308 待复核。1.4.259–1.4.294 没有跑过。**
+跑过 208/208 测试与真实库渲染；1.4.308（Windows）最近复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 208/208，真实本机 CLI 输出已核对），Windows 1.4.308 待复核。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

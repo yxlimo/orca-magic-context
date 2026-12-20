@@ -11,7 +11,7 @@
 // has one stdin stream. A failed channel is closed and rebuilt once on the next request.
 
 import { gzipSync } from 'node:zlib'
-import { runCli as defaultRunCli } from './cli.mjs'
+import { runCli as defaultRunCli, scopeArgs } from './cli.mjs'
 import { helperSource } from './helper-scripts.mjs'
 
 const PROBE_BEGIN = '__MC_PROBE_BEGIN__'
@@ -30,20 +30,6 @@ class TransportError extends Error {
 }
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function scopeArgs(hostId) {
-  if (typeof hostId !== 'string' || !hostId.startsWith('runtime:')) {
-    return []
-  }
-  const encoded = hostId.slice('runtime:'.length)
-  let environment = encoded
-  try {
-    environment = decodeURIComponent(encoded)
-  } catch {
-    environment = encoded
-  }
-  return ['--environment', environment]
-}
 
 function stripAnsi(value) {
   return String(value ?? '').replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')

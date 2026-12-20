@@ -7,6 +7,21 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+/** `--environment <id>` for a paired-environment host id, empty for this host and SSH hosts. */
+export function scopeArgs(hostId) {
+  if (typeof hostId !== 'string' || !hostId.startsWith('runtime:')) {
+    return []
+  }
+  const encoded = hostId.slice('runtime:'.length)
+  let environment = encoded
+  try {
+    environment = decodeURIComponent(encoded)
+  } catch {
+    environment = encoded
+  }
+  return ['--environment', environment]
+}
+
 /** Candidate launchers in the order Orca itself installs them. */
 export function cliCandidates(env = process.env, platform = process.platform, home = homedir()) {
   const candidates = []

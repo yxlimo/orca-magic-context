@@ -25,6 +25,7 @@ import {
 } from '../src/mc/read.mjs'
 import { assembleRemotePanel, queryParams } from '../src/mc/query.mjs'
 import { createRemoteReader } from '../src/remote/session.mjs'
+import { createRemoteSessionTitleLookup } from '../src/remote/session-titles.mjs'
 import { createRemoteWorkspaceLookup } from '../src/remote/workspace-lookup.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
 import { buildSessionDetail, buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
@@ -100,7 +101,10 @@ export default async function activate(orca, options = {}) {
   const remote = options.remote ?? createRemoteReader({ log })
   /** Resolves a workspace the plugin host's local `workspace.list` does not carry (a paired environment). */
   const workspaceLookup = options.workspaceLookup ?? createRemoteWorkspaceLookup({ log })
+  /** Titles for a remote workspace's sessions come from the remote Orca CLI, never this computer's history. */
+  const remoteTitles = options.remoteTitles ?? createRemoteSessionTitleLookup({ log })
   let lookupTrouble = null
+  let remoteTitlesTrouble = null
   /**
    * One host method call. The worker's `orca` has no `statusBar` or `agents` member — the whole host
    * surface is reached through `orca.host.call(name, params)`, and `has` says whether this Orca
@@ -720,16 +724,54 @@ export default async function activate(orca, options = {}) {
     const sessionsFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
     const listReadable = projectPath !== null && !sessionsFailed
     const rawSessions = listReadable && projectRead?.ok ? projectRead.sessions : []
-    // Labels come from Orca: open tabs name themselves in `agents.list`, past sessions in
-    // `agent.listSessions` (history:read). Matching uses the same id normaliser as the lookup.
-    const openTitleRows = [...(contextList?.all ?? []), ...(focusedList?.all ?? [])]
-    let titledSessions = resolveSessionTitles(rawSessions, { openAgents: openTitleRows })
-    if (listReadable && titledSessions.some((row) => row.title === null)) {
-      const historyAnswer = await hostCall('agent.listSessions', { limit: 200 }, 'titles')
-      titledSessions = resolveSessionTitles(rawSessions, {
-        openAgents: openTitleRows,
-        historySessions: Array.isArray(historyAnswer?.sessions) ? historyAnswer.sessions : []
-      })
+    // Labels come from Orca. A local workspace uses this host's `agents.list` (open tabs) and
+    // `agent.listSessions` (history); a remote workspace must not borrow either — those describe
+    // this computer's sessions — so it asks the remote Orca CLI for that workspace's open tabs and
+    // indexed history instead.
+    let titledSessions
+    if (remoteHostId !== null) {
+      let remoteTitleRows = { openAgents: [], historySessions: [] }
+      if (listReadable && rawSessions.length > 0) {
+        try {
+          remoteTitleRows = await remoteTitles.get({
+            hostId: remoteHostId,
+            workspace: {
+              id: projectRow?.id ?? projectWorkspaceId ?? null,
+              rawId: projectRow?.rawId ?? null,
+              path: typeof projectRow?.path === 'string' ? projectRow.path : '',
+              displayName:
+                projectRow?.displayName ??
+                projectRow?.name ??
+                hint.displayName ??
+                focusedDisplayName ??
+                null,
+              branch: projectRow?.branch ?? hint.branch ?? focusedBranch ?? null
+            },
+            currentSessionId: ids[0] ?? (status.ok ? (status.session?.sessionId ?? null) : null),
+            currentOrcaSessionId: sessionSource === 'event' ? hint.orcaSessionId : null
+          })
+          remoteTitlesTrouble = null
+        } catch (error) {
+          const line = `mc: remote session titles lookup failed — ${
+            error instanceof Error ? error.message : String(error)
+          }`
+          if (remoteTitlesTrouble !== line) {
+            remoteTitlesTrouble = line
+            log(line)
+          }
+        }
+      }
+      titledSessions = resolveSessionTitles(rawSessions, remoteTitleRows)
+    } else {
+      const openTitleRows = [...(contextList?.all ?? []), ...(focusedList?.all ?? [])]
+      titledSessions = resolveSessionTitles(rawSessions, { openAgents: openTitleRows })
+      if (listReadable && titledSessions.some((row) => row.title === null)) {
+        const historyAnswer = await hostCall('agent.listSessions', { limit: 200 }, 'titles')
+        titledSessions = resolveSessionTitles(rawSessions, {
+          openAgents: openTitleRows,
+          historySessions: Array.isArray(historyAnswer?.sessions) ? historyAnswer.sessions : []
+        })
+      }
     }
     if (listReadable) {
       const named = titleCounts(titledSessions)
