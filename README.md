@@ -135,9 +135,8 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
   `workspace.readContext` 当前聚焦工作区：这样即使 `workspace.changed` 没到、或原始 workspaceId 被 Orca 从帧里剥掉，
   也能发现切了项目。每次 `workspace.changed` 都按工作区报告重读，并显式发 `workspaceId: null` / `sessionId: null`
   清掉旧工作区和旧事件会话。会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）；面板不知道自己的
-  workspace id 时，worker 也用 `workspace.readContext` 的聚焦工作区 id 回退解析项目，不会冒称成面板自己的工作区。
-- `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 >
-  聚焦工作区）。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
+  workspace id 时（例如 `workspace.changed` 报来 `workspaceId: null` 且没有本机终端），worker 把面板认作「自己知道是哪个工作区、只是本机叫不出名字」：保持 `project-unknown`，不跟随本机聚焦工作区，也不借用别的 workspace 的活跃 session。只有面板还没收到任何工作区报告时，worker 才用 `workspace.readContext` 的聚焦工作区 id 回退解析项目。
+- `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 > 聚焦工作区）。面板点名工作区时只问本工作区；面板未报告工作区，或聚焦工作区与面板的终端/工作区 id 吻合时才多问一次聚焦工作区，都是本地调用，不读库。
 - `history:read` 用来调 `agent.listSessions` 给项目里的历史会话补标题（Host API 1.9，需 orca 1.4.259 起）；
   被拒绝时列表仍然显示，只是没标题的会话写成 `Untitled session`。
 - `storage:own` 只存一样东西：每个工作区你选中的会话（见下面「会话列表」）。没有这个授权时选择只在本次运行

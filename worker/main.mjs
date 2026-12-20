@@ -355,9 +355,25 @@ export default async function activate(orca) {
       focusedWorkspaceId !== null &&
       followedWorkspaceId !== null &&
       focusedWorkspaceId !== followedWorkspaceId
+    const panelReportedWorkspace = hint.terminalIds !== null
+    const panelKnowsOwnWorkspaceBefore = hint.workspaceId !== null || panelReportedWorkspace
+    const panelUnresolvedBefore = hint.workspaceId === null && panelReportedWorkspace
+    const focusedMatchesPanelBefore =
+      panelUnresolvedBefore
+        ? hint.terminalIds.size > 0 &&
+          focusedTerminals !== null &&
+          [...hint.terminalIds].every((id) => focusedTerminals.has(id))
+        : hint.workspaceId !== null &&
+          focusedWorkspaceId !== null &&
+          hint.workspaceId === focusedWorkspaceId
+    // A workspace whose raw id Orca stripped (`workspaceId: null`, still with a terminal list) is not
+    // "following focus": the panel has told us its own workspace, we simply cannot name it. Treating
+    // it as unfollowed stops a focus move on the local machine from adopting the focused workspace's
+    // project — that is how a remote workspace's panel got hijacked by the active research session.
     const panelFollowsFocus =
-      hint.workspaceId === null ||
-      (followedWorkspaceId !== null && hint.workspaceId === followedWorkspaceId)
+      !panelUnresolvedBefore &&
+      (hint.workspaceId === null ||
+        (followedWorkspaceId !== null && hint.workspaceId === followedWorkspaceId))
     const adoptedFocused = focusedMoved && panelFollowsFocus
     let workspaceReset = null
     if (adoptedFocused) {
@@ -385,11 +401,25 @@ export default async function activate(orca) {
       followedWorkspaceId = focusedWorkspaceId
     }
     const namesWorkspace = hint.workspaceId !== null
-    const focusedList = await focusedAgent(
-      (method, params) => hostCall(method, params, 'focused'),
-      { ...hint, workspaceId: null }
-    )
-    const projectWorkspaceId = namesWorkspace ? hint.workspaceId : focusedWorkspaceId
+    const panelKnowsOwnWorkspace = hint.workspaceId !== null || hint.terminalIds !== null
+    const panelUnresolved = hint.workspaceId === null && hint.terminalIds !== null
+    const focusedMatchesPanel = adoptedFocused || focusedMatchesPanelBefore
+    const allowFocusedList =
+      !panelKnowsOwnWorkspace ||
+      focusedMatchesPanel ||
+      (panelUnresolved && hint.terminalIds !== null && hint.terminalIds.size > 0)
+    const focusedList = allowFocusedList
+      ? await focusedAgent(
+          (method, params) => hostCall(method, params, 'focused'),
+          { ...hint, workspaceId: null }
+        )
+      : null
+    const projectWorkspaceId =
+      hint.workspaceId !== null
+        ? hint.workspaceId
+        : focusedMatchesPanel || !panelKnowsOwnWorkspace
+          ? focusedWorkspaceId
+          : null
     const workspaceList =
       projectWorkspaceId === null ? undefined : await hostCall('workspace.list', {}, 'context')
     const found = contextList?.diagnostics ?? null
@@ -406,6 +436,16 @@ export default async function activate(orca) {
     // can arrive four seconds after the right one and steal the panel, which is exactly what happened
     // to the owner's chat tab. In that state the focused answer is the better evidence.
     const trustEvent = hint.terminalIds !== null && hint.terminalIds.size > 0
+    // A panel that reported its workspace (`workspace.changed` with a named id, or the stripped-id
+    // form with an empty terminal list) knows it is not any other workspace. An `unknown`-scope event
+    // must not name its session, and even a session hint already recorded cannot speak for an
+    // unresolved remote workspace. Only a panel that has never reported a workspace at all may use
+    // the event's session.
+    const panelCanVouchEvent =
+      !panelKnowsOwnWorkspace ||
+      hint.workspaceId !== null ||
+      (hint.terminalIds !== null && hint.terminalIds.size > 0)
+    const eventSession = panelCanVouchEvent ? hint.sessionId : null
     let selection = await selectionFor(hint.workspaceId)
 
     // The workspace's directory as Magic Context keys a project: `workspace.list` rows carry the
@@ -432,13 +472,13 @@ export default async function activate(orca) {
     const sourceFor = (picked) =>
       picked !== null
         ? 'picked'
-        : hint.sessionId !== null && (trustEvent || !anyListAnswered)
+        : eventSession !== null && (trustEvent || !anyListAnswered)
           ? 'event'
           : fromContext
             ? 'context'
             : listed?.agent != null
               ? 'focused'
-              : hint.sessionId !== null
+              : eventSession !== null
                 ? 'event'
                 : null
     // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
@@ -448,8 +488,8 @@ export default async function activate(orca) {
       if (picked !== null) {
         return { sessionId: picked, source }
       }
-      if (hint.sessionId !== null && source === 'event') {
-        return { sessionId: hint.sessionId, source }
+      if (eventSession !== null && source === 'event') {
+        return { sessionId: eventSession, source }
       }
       return { ...(listed?.agent ?? null), source }
     }
@@ -757,6 +797,9 @@ export default async function activate(orca) {
     // that is authoritative news too, so the old workspace (and any event session tied to it) ends.
     // An absent key alone is "no news", which keeps what this worker already knew.
     const workspaceMoved = hasWorkspaceKey && askedWorkspace !== hint.workspaceId
+    // Two workspaces whose raw ids Orca strips both arrive as `workspaceId: null`; a change in the
+    // terminal list is then the only sign the panel moved. Drop the id-less in-memory pick with it.
+    const rawWorkspaceMoved = hint.workspaceId === null && terminalsChanged
     // A session named for the old workspace cannot be this one's. When the same request names both,
     // the panel has already checked that they belong together, so the session stands.
     const sessionId = sessionGiven
@@ -777,7 +820,7 @@ export default async function activate(orca) {
       (sessionCleared && hint.sessionId !== null) ||
       terminalsChanged ||
       orcaSessionId !== hint.orcaSessionId
-    if (workspaceMoved) {
+    if (workspaceMoved || rawWorkspaceMoved) {
       // The id-less in-memory choice belongs to whichever workspace was focused before; it is not a
       // safe place to keep a pick across a workspace move.
       selections.set('', null)

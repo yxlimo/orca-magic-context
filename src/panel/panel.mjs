@@ -289,7 +289,7 @@ export function setup(ctx) {
         // for this workspace instead. The exception is a panel that knows nothing about itself yet
         // (no `workspace.changed` on this host): there is nothing to check against, and refusing the
         // only signal available would leave the panel permanently empty.
-        const knowsItself = typeof hint.workspaceId === 'string' || (hint.terminalIds ?? []).length > 0
+        const knowsItself = hint.workspaceId !== undefined || Array.isArray(hint.terminalIds)
         const named = typeof event?.sessionId === 'string' && event.sessionId !== '' ? event.sessionId : null
         // Only a session this panel can vouch for is passed down; otherwise the refresh says "no
         // session" and the worker answers from `agents.list` for this workspace.

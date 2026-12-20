@@ -462,14 +462,14 @@ test('the panel`s workspace decides which project`s session is read', async (t) 
       { workspaceId: 'ws-project-b' },
       panelContext
     )
-    // The panel's own workspace is asked about, and the focused one as the answer that survives a
-    // workspace this Orca does not know. Same pair on every read.
-    assert.deepEqual(orca.agentCalls.slice(-2), [{ workspaceId: 'ws-project-b' }, {}])
+    // A named workspace is asked about directly. The focused list is not consulted: it may belong
+    // to another workspace, and borrowing its agent is the bug this plugin exists to keep out.
+    assert.deepEqual(orca.agentCalls.slice(-1), [{ workspaceId: 'ws-project-b' }])
     assert.equal(snapshot.session.shortId, '01a25f8c')
     // The hint is remembered, so the poll keeps following the same project.
     t.mock.timers.tick(2000)
     await settle()
-    assert.deepEqual(orca.agentCalls.slice(-2), [{ workspaceId: 'ws-project-b' }, {}])
+    assert.deepEqual(orca.agentCalls.slice(-1), [{ workspaceId: 'ws-project-b' }])
   } finally {
     await deactivate()
     cleanup()
@@ -624,7 +624,12 @@ test('a host method that keeps failing is logged once, and once more when it cle
   // The observed case: a panel on a workspace this Orca cannot resolve answers `selector_not_found`
   // on every poll — twelve identical lines a minute, which buries everything else in the log.
   const failing = { methods: ['agents.list'], message: 'no workspace has this id', now: true }
-  const orca = fakeOrca({ settings: { dbPath }, agents: [], failing })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: [],
+    failing,
+    workspaceContext: { workspaceId: 'ws-1', branch: 'main', displayName: 'one', terminals: [] }
+  })
   try {
     await activate(orca)
     // Two questions go out only once the panel knows its workspace, so the second one is asked here:
@@ -1101,56 +1106,172 @@ test('picks belong to the workspace they were made in, not to the panel', async 
   }
 })
 
-test('a workspace this Orca does not know falls back to the focused agent, and no event can steal it', async () => {
+test('a remote workspace panel never borrows the focused workspace active session', async (t) => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
   addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
-  // The reported case: the panel is pinned to a chat tab whose workspace id belongs to another machine
-  // (`selector_not_found` on every read), while `agents.list()` — the focused workspace — answers.
-  const failing = {
-    methods: ['agents.list'],
-    workspaces: ['folder:a74526bd'],
-    message: 'selector_not_found',
-    now: true
+  // The reported case: MediaNexus on nas-1 is a workspace whose raw id Orca strips from frames, so
+  // the panel reports `workspaceId: null` with no local terminals. Focus is on the local research
+  // workspace, whose active session must never become this panel's session or project.
+  let focusedContext = {
+    workspaceId: 'folder:research',
+    branch: 'main',
+    displayName: 'research',
+    terminals: [{ id: 't-research' }]
   }
+  let focusedAgents = [
+    {
+      terminalId: 't-research',
+      agent: 'pi',
+      state: 'working',
+      stateStartedAt: 9,
+      sessionId: SESSION
+    }
+  ]
   const orca = fakeOrca({
     settings: { dbPath },
-    failing,
+    workspaceContext: () => focusedContext,
+    agents: (params) => (params.workspaceId === undefined ? focusedAgents : [])
+  })
+  try {
+    await activate(orca)
+    const focusedCallsBefore = orca.agentCalls.length
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: null, terminalIds: [], sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(snapshot.session, null, 'the active research session is not this panel')
+    assert.equal(snapshot.sessionSource, null)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.equal(
+      orca.agentCalls.length,
+      focusedCallsBefore,
+      'no agents.list question about the focused workspace after the panel reported its own'
+    )
+    assert.match(orca.logs.join('\n'), /term=0 => none/)
+
+    // Later the local focus moves to yet another workspace. The panel is still the remote workspace:
+    // a focus move must not adopt it either.
+    focusedContext = {
+      workspaceId: 'folder:other',
+      branch: 'main',
+      displayName: 'other',
+      terminals: [{ id: 't-other' }]
+    }
+    focusedAgents = [
+      {
+        terminalId: 't-other',
+        agent: 'pi',
+        state: 'working',
+        stateStartedAt: 11,
+        sessionId: SESSION
+      }
+    ]
+    const afterMove = await orca.handlers.get('mc.refresh')(
+      { workspaceId: null, terminalIds: [], sessionId: null },
+      panelContext
+    )
+    assert.equal(afterMove.session, null)
+    assert.equal(afterMove.project, null)
+    assert.equal(afterMove.workspaceReset, null, 'a focus move does not reset an unresolved workspace')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a remote workspace with its own panes stays unknown when focus is on another workspace', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaceContext: {
+      workspaceId: 'folder:research',
+      branch: 'main',
+      displayName: 'research',
+      terminals: [{ id: 't-research' }]
+    },
     agents: (params) =>
       params.workspaceId === undefined
-        ? [{ terminalId: 't-chat', agent: 'pi', state: 'working', stateStartedAt: 7, sessionId: SESSION }]
+        ? [
+            {
+              terminalId: 't-research',
+              agent: 'pi',
+              state: 'working',
+              stateStartedAt: 9,
+              sessionId: SESSION
+            }
+          ]
         : []
   })
   try {
     await activate(orca)
-    const first = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:a74526bd', terminalIds: [] },
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: null, terminalIds: ['t-remote'], sessionId: null },
       panelContext
     )
-    assert.equal(first.session.shortId, SESSION.slice(0, 8), 'the focused agent is the answer')
-    assert.equal(first.sessionSource, 'focused')
-    assert.match(
-      orca.logs.join('\n'),
-      /from=focused context=selector_not_found focused=1\/1\//,
-      'the log says which answer was used and why the other one was not'
-    )
+    // The focused list was asked only because the panel has panes to filter by; its research agent
+    // is on `t-research`, not `t-remote`, so it is refused.
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.sessionSource, null)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.match(orca.logs.join('\n'), /term=1 => none .* focused=1\/1\/0/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
 
-    // Four seconds later an agent from *another* workspace moves. With no terminals of its own the
-    // panel cannot vouch for an event, so the focused answer stands instead of being replaced — the
-    // flap the owner saw. (Before this, `mine` was true for every event and whoever spoke last won.)
-    const afterEvent = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:a74526bd', terminalIds: [], sessionId: 'another-workspace-session' },
+test('a named workspace on another host is project-unknown, not the focused local project', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  const remote = {
+    id: 'folder:media',
+    path: '/home/shay/projects/media-nexus',
+    hostId: 'ssh:nas-1',
+    kind: 'folder',
+    name: 'MediaNexus',
+    branch: 'feat/strm'
+  }
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [remote],
+    workspaceContext: {
+      workspaceId: 'folder:research',
+      branch: 'main',
+      displayName: 'research',
+      terminals: [{ id: 't-research' }]
+    },
+    agents: (params) =>
+      params.workspaceId === undefined
+        ? [
+            {
+              terminalId: 't-research',
+              agent: 'pi',
+              state: 'working',
+              stateStartedAt: 9,
+              sessionId: SESSION
+            }
+          ]
+        : []
+  })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
       panelContext
     )
-    assert.equal(afterEvent.session.shortId, SESSION.slice(0, 8))
-    assert.equal(afterEvent.sessionSource, 'focused')
-
-    // Once the panel knows its own panes, an event it can tie to them is trusted again.
-    const scoped = await orca.handlers.get('mc.refresh')(
-      { workspaceId: 'folder:a74526bd', terminalIds: ['t-chat'], sessionId: 'another-workspace-session' },
-      panelContext
-    )
-    assert.equal(scoped.sessionSource, 'event')
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.deepEqual(orca.agentCalls.slice(-1), [{ workspaceId: 'folder:media' }])
   } finally {
     await deactivate()
     cleanup()

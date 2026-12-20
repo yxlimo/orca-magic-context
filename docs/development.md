@@ -438,6 +438,7 @@ SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走
 | 62 | 无会话 + 面板未带 workspaceId 时，worker 用 `workspace.readContext` 的聚焦工作区 id → `workspace.list` 本机目录 → 项目块照常读取；拿不到时保持 `project-unknown`，不借用别的工作区 | ✅ `src/worker.test.mjs`「without a panel workspace the focused context resolves the project even with no session」（`workspace.readContext` 恰好一次 `{}`、`session: null`、`project.projectPath`/`sessions.rows`/`projectNotice: null`/全局行都在）、「a failed focused workspace lookup leaves the project unknown instead of borrowing another workspace」（`folder:not-present` + 列表里只有别的 `other-w1` 行 → `project: null`、`sessions: null`、`project-unknown`，且不选 `other-w1`）；已知工作区用例断言面板指名后不再多调 `workspace.readContext`。变异：去掉 `focusedWorkspaceId` → 2 例红；无精确匹配时取 `workspace.list` 第一行 → 借用用例红；面板已指名仍调 `workspace.readContext` → 已知工作区用例红。本轮全树门禁：普通 loader 与模拟 orca loader 各 151/151，`orca plugin validate .` / `inspect .` 通过，真实库 `render-panel --workspace` 正常；Windows 1.4.308 已复核 `e44a3f5`：151/151、panel shot `errors=[]`，真实日志 `workspace - term=-` 时 `project=git:d79ad64169d7aaefc438(workspace)`（`workspace.readContext` 回退生效），`render-panel` 无 session 仍有 `Project shared` 数值且与真实库一致 |
 
 | 63 | 切换项目后面板跟着换项目、会话列表、当前会话与选择：`workspace.changed` 每报必读并显式清旧 workspace/session；worker 每轮 `workspace.readContext` 发现聚焦工作区移动后切到新项目；旧 picked 不跨项目；面板收到 `workspaceReset` 清本地旧 hint | ✅ `src/worker.test.mjs`「a project switch whose raw workspace id Orca stripped replaces project, list and picked session」「a focus move noticed on the poll replaces the old project even when no workspace event arrived」；`src/panel/events.test.mjs`「a workspace report refreshes even when its rendered context looks the same」「a snapshot saying the worker followed focus resets the panel workspace hint」及显式 `workspaceId`/`sessionId: null` 用例。变异：去掉 adopted focus 跟随 → 轮询用例红（旧项目）；`workspace.changed` 加回同形去重 → 同形刷新用例红；面板 `workspaceReset` 处理去掉 → reset 用例红。本轮门禁：普通 loader 与模拟 orca loader 各 154/154，`orca plugin validate .` / `inspect .` 通过，`git diff --check` 干净；Windows 1.4.308 已复核 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示；代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在。 |
+| 64 | 远程/无法解析项目的 workspace 面板认住自己的 workspace：`workspaceId: null` + 空终端保持 `project-unknown`；另一 workspace 的活跃事件和聚焦 `agents.list` 都不借用；focus 移动也不 adoption | ✅ `src/worker.test.mjs`「a remote workspace panel never borrows the focused workspace active session」（含 focus 移到别的 workspace 后 `workspaceReset: null`、`session: null`）、「a remote workspace with its own panes stays unknown when focus is on another workspace」（聚焦列表按终端过滤掉 research agent）、「a named workspace on another host is project-unknown, not the focused local project」；`src/panel/events.test.mjs`「a remote workspace with no local terminals still knows itself and never forwards another workspace session」。变异：去掉 `eventSession` 守卫 → 远程用例红；允许空终端 unresolved 走聚焦列表 → 远程用例红；`panelFollowsFocus` 去掉 `!panelUnresolvedBefore` → focus 移动用例红；面板 `knowsItself` 退回按长度判断 → 面板用例红。本轮门禁：普通 loader 与模拟 orca loader 各 157/157，`orca plugin validate .` / `inspect .` 通过，`git diff --check` 干净；Windows 1.4.308 待复核 |
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
 `/home/shay/opt/resources/plugins/declarative/orca-test-register.mjs`，orca 自带的示例插件同样报错。
@@ -591,6 +592,14 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   明确钉在另一个 workspace id 的面板不跟随。项目目录仍只用当前工作区 id 在 `workspace.list` 精确匹配本机行，
   `null` / 空 id / 失败 / 不匹配 / 非本机都保持 `projectPath === null`，绝不取列表第一行或别的工作区；没有会话也照常
   读项目共享块（不依赖 `readStatus`）。fake 的 `agents.list` 之外包含真实宿主方法 `workspace.readContext`，缺省返回 null。
+- **远程/无法解析的 workspace 不能借用本机聚焦工作区**：Orca 对远程工作区会剥掉原始 `workspaceId`（帧里是
+  `null`），终端列表也可能为空。旧逻辑把「`workspaceId: null`」当成「面板还不知道自己是谁」：`focusedAgent` 用聚焦
+  工作区列表顶上、`panelFollowsFocus` 又把本机 focus 移动当成切项目，结果 MediaNexus（nas-1）的面板被本机 research
+  的活跃 pi session 劫持成 `git:d79ad641…` 项目。现在 `panelKnowsOwnWorkspace` 区分「收到过工作区报告（即使
+  `workspaceId: null`、终端为空）」与「从未收到报告」：前者保持 `project-unknown`、不调聚焦 `agents.list`（除非终端能
+  证明是同一工作区）、`panelFollowsFocus` 为 false（focus 移动不 adoption）、不把事件 session 当自己的（面板侧
+  `knowsItself` 也把已报告但无终端的工作区算作知道自己，scope unknown 时只发 `sessionId: null`）。只有面板从未报告
+  工作区时，才允许用聚焦工作区回退解析项目。
 - **切项目不能只信 `workspace.changed` 的形状，也不能按 terminal diff 去重**：切到另一项目时帧里可能没有
   `workspaceId`（原始 id 嵌路径被剥成 null），或新报告长得和旧报告一样。旧代码按 `workspaceId`/terminal 相等跳过重读，
   面板就永久停在旧项目。每次 `workspace.changed` 都要重读并显式发 `workspaceId: null` / `sessionId: null`；`noteHint`

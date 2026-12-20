@@ -132,6 +132,33 @@ test('an agent step in another workspace is ignored, not borrowed', async () => 
   assert.deepEqual(requests, [])
 })
 
+test('a remote workspace with no local terminals still knows itself and never forwards another workspace session', async () => {
+  const requests = []
+  const panel = await mount(requests)
+  await panel.settle()
+  // MediaNexus on nas-1 arrives with its raw id stripped and no terminals this machine lists.
+  await panel.emit('workspace.changed', { context: workspace([]) })
+  await panel.settle()
+  requests.length = 0
+
+  await panel.emit(
+    'agent.status.changed',
+    agentEvent({
+      workspaceListId: 'folder:research',
+      workspaceId: 'folder:research',
+      terminalId: 't-research',
+      sessionId: 'active-research-session'
+    })
+  )
+  await panel.settle()
+
+  // The scope is unknown (the panel cannot name its own workspace), but the panel did report one,
+  // so the event's session is not forwarded: the worker keeps the remote workspace unknown.
+  assert.deepEqual(requests, [
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: [], sessionId: null, orcaSessionId: null } }
+  ])
+})
+
 test('a burst of agent events collapses into one read that still carries the session id', async () => {
   const requests = []
   const panel = await mount(requests)
