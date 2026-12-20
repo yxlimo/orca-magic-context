@@ -35,10 +35,13 @@ function makeFakeCli({
   backend = 'node',
   failSelectors = new Set(),
   exitOnFirstRequest = false,
-  alwaysExit = false
+  alwaysExit = false,
+  neverRespond = false,
+  staleTerminals = []
 } = {}) {
   const calls = []
   const terminals = new Map()
+  const stale = new Map(staleTerminals.map((row) => [row.handle, { ...row, closed: false }]))
   let nextTerminal = 0
   let responseParts = 2
   let exitPending = exitOnFirstRequest
@@ -72,6 +75,12 @@ function makeFakeCli({
     calls.push(args)
     const { flags, rest } = parseArgs(args)
     const command = rest[1]
+    if (command === 'list') {
+      return {
+        ok: true,
+        result: { terminals: [...stale.values()].filter((row) => !row.closed) }
+      }
+    }
     if (command === 'create') {
       if (failSelectors.has(flags['--worktree'])) {
         return { ok: false, error: `selector not found: ${flags['--worktree']}` }
@@ -107,7 +116,7 @@ function makeFakeCli({
       } else if (text.startsWith('MCREQ ')) {
         if (alwaysExit || terminal.exitOnRequest) {
           terminal.status = 'exited'
-        } else {
+        } else if (!neverRespond) {
           emitResponse(terminal, text)
         }
       }
@@ -130,14 +139,16 @@ function makeFakeCli({
       }
     }
     if (command === 'close') {
-      const terminal = terminals.get(flags['--terminal'])
+      const handle = flags['--terminal']
+      const terminal = terminals.get(handle)
       if (terminal) terminal.closed = true
+      else if (stale.has(handle)) stale.get(handle).closed = true
       return { ok: true, result: {} }
     }
     return { ok: false, error: `unexpected command ${command}` }
   }
 
-  return { runCli, calls, terminals }
+  return { runCli, calls, terminals, stale }
 }
 
 const readOptions = {
@@ -384,3 +395,81 @@ for (const backend of ['python', 'node']) {
     }
   })
 }
+
+
+test('stale mc-reader terminals in the same workspace are closed before a new reader starts', async () => {
+  const fake = makeFakeCli({
+    staleTerminals: [
+      {
+        handle: 'term_old',
+        title: 'mc-reader',
+        worktreeId: 'folder:media',
+        worktreePath: '/remote/media-nexus',
+        ptyId: 'folder:media@@a'
+      },
+      {
+        handle: 'term_other_user',
+        title: 'zsh',
+        worktreeId: 'folder:media',
+        worktreePath: '/remote/media-nexus'
+      },
+      {
+        handle: 'term_other_ws',
+        title: 'mc-reader',
+        worktreeId: 'folder:other',
+        worktreePath: '/remote/other',
+        ptyId: 'folder:other@@b'
+      }
+    ]
+  })
+  const logs = []
+  const reader = createRemoteReader({
+    runCli: fake.runCli,
+    log: (line) => logs.push(line),
+    sleep: async () => {}
+  })
+  const result = await reader.readRemote(readOptions)
+  assert.equal(result.ok, true)
+  const closes = fake.calls
+    .filter((args) => args[1] === 'close')
+    .map((args) => args[args.indexOf('--terminal') + 1])
+  assert.deepEqual(closes, ['term_old'])
+  assert.equal(fake.stale.get('term_old').closed, true)
+  assert.equal(fake.stale.get('term_other_user').closed, false)
+  assert.equal(fake.stale.get('term_other_ws').closed, false)
+  assert.match(logs.join('\n'), /closed 1 stale mc-reader terminal/)
+  await reader.closeAll()
+})
+
+
+test('closeAll aborts a pending read without retrying or opening a second terminal', async () => {
+  const fake = makeFakeCli({ neverRespond: true })
+  const reader = createRemoteReader({
+    runCli: fake.runCli,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
+    pollMs: 5,
+    timeoutMs: 5000
+  })
+  const pending = reader.readRemote(readOptions)
+  for (let i = 0; i < 200; i += 1) {
+    const requested = fake.calls.some(
+      (args) =>
+        args[1] === 'send' &&
+        String(args[args.indexOf('--text') + 1] ?? '').startsWith('MCREQ ')
+    )
+    if (requested) break
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  const started = Date.now()
+  await reader.closeAll()
+  const answer = await pending
+  assert.equal(answer.ok, false)
+  assert.match(answer.error, /closed/)
+  assert.ok(Date.now() - started < 1000)
+  assert.equal(
+    fake.calls.filter((args) => args[1] === 'create').length,
+    1,
+    'no second terminal is opened after close'
+  )
+  assert.equal([...fake.terminals.values()][0].closed, true)
+})

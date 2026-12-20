@@ -119,7 +119,7 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
 
 - 数据库留在远端。worker 用 orca CLI 在远端工作区开一个标题为 `mc-reader` 的终端，把只读 helper
   （优先 `python3`/`python`，否则 `node`）分块上传后执行与本地同一套查询计划，只回传面板要的行和计数，
-  不下载数据库文件；worker 停用或终端失效重建时关掉这个终端。
+  不下载数据库文件；worker 停用或终端失效重建时关掉这个终端；首次建连前也会关闭同一工作区遗留的 `mc-reader` 终端。
 - 远端读取固定用远端 home 下的默认路径 `~/.local/share/cortexkit/magic-context/context.db`，本地 `dbPath` 设置不传给远端。
 - 会话列表（远端项目最近 7 天、非子代理）、项目共享块、全局/用户块（口径是**远端那台**的 `context.db`）、
   状态栏、轮询和切项目都走远端读；远端读失败时面板写 `project-read-failed` 并带上远端错误，**不会**退回读本地库。
@@ -136,6 +136,7 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
   远端标题查询按 host + 工作区缓存（成功 60 秒、失败 30 秒），失败只记一行日志；远端 Orca 也查不到标题
   （未进索引、CLI/索引不可用）时才写 `Untitled session`；Windows 现场远端索引只覆盖少数命中（`open=20 indexed=4`），其余历史会话因此仍是 `Untitled session`。
 - 面板没有工作区 id 时，远端选择只在本次运行内有效（不写 `storage:own`）。
+- worker 激活只注册 handler、读设置后立即返回（不等首次读取），避免 Orca 10 秒 worker-ready 超时；首次读取（包括远端工作区解析、开终端、上传 helper）在后台启动，完成后再发布状态栏并开始轮询。所有读取串行排队；`deactivate` 后停止发布与调度，远端 `closeAll` 中止进行中的读取并关闭终端。
 
 日志仍在插件 worker 那台：`orca plugin logs local.magic-context`，每轮读会打 `read startup|poll|mc.snapshot|mc.refresh — …`、
 `mc: remote <host> reader ready (python|node, terminal …)`、远端失败和字段错误（去重）。
@@ -221,7 +222,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 208/208 测试与真实库渲染；1.4.308（Windows）此前复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 208/208，真实本机 CLI 输出已核对）并复核 `f8bdf23`：Windows 1.4.308 远端 MediaNexus `mc.snapshot` `project=git:f54f39d0…`、rows 20，开放 tab「MN 管理者」`titleSource=history` 映射成功，日志 `remote session titles runtime:94479a73… — open=20 indexed=4`；其余历史会话因远端 Orca 搜索索引仅覆盖少数命中仍为 `Untitled session`（已知边界），无新增问题。1.4.259–1.4.294 没有跑过。**
+跑过 212/212 测试与真实库渲染；1.4.308（Windows）此前复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 212/212，真实本机 CLI 输出已核对）并复核 `f8bdf23`：Windows 1.4.308 远端 MediaNexus `mc.snapshot` `project=git:f54f39d0…`、rows 20，开放 tab「MN 管理者」`titleSource=history` 映射成功，日志 `remote session titles runtime:94479a73… — open=20 indexed=4`；其余历史会话因远端 Orca 搜索索引仅覆盖少数命中仍为 `Untitled session`（已知边界），无新增问题。本轮修复 worker ready 超时（首次远端读取移到后台、并发读串行、停用中止、同工作区遗留 `mc-reader` 终端清理），本地 212/212，Windows 1.4.308 待复核。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

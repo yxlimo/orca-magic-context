@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
-import activate, { deactivate } from '../worker/main.mjs'
+import activateWorker, { deactivate } from '../worker/main.mjs'
 import { directoryIdentity } from './mc/identity.mjs'
 import { readPanelData } from './mc/query.mjs'
 import { fixtureDb, PROJECT, SESSION, tempDir } from './mc/test-fixture.mjs'
@@ -144,6 +144,31 @@ const panelContext = {
 
 /** Lets queued promise jobs run: the timers are mocked, `setImmediate` is not. */
 const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+/** Waits for the worker's background startup read (deferred so ready never waits for a remote read). */
+async function waitForStartup(orca) {
+  for (let i = 0; i < 2000; i += 1) {
+    const line = orca.logs.find(
+      (entry) =>
+        entry.startsWith('mc: startup read complete') || entry.startsWith('mc: startup read failed')
+    )
+    if (line) {
+      await settle()
+      if (!line.startsWith('mc: startup read complete')) {
+        throw new Error(line)
+      }
+      return
+    }
+    await settle()
+  }
+  throw new Error('startup read did not finish')
+}
+
+/** Existing tests exercise the worker after its first read; the slow-read test uses activateWorker. */
+async function activate(orca, options) {
+  await activateWorker(orca, options)
+  await waitForStartup(orca)
+}
 
 test('activation publishes the status line and answers a panel', async (t) => {
   const { dbPath, cleanup } = tempDir()
@@ -2281,5 +2306,146 @@ test('a focus move noticed on the poll replaces the old project even when no wor
   } finally {
     await deactivate()
     cleanup()
+  }
+})
+
+
+test('a slow remote startup read does not block worker ready, then updates status bar and snapshot', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  let guardTimer = null
+  let resolveFirst = null
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    let reads = 0
+    const remote = {
+      readRemote: async () => {
+        reads += 1
+        if (reads === 1) {
+          return await new Promise((resolve) => {
+            resolveFirst = resolve
+          })
+        }
+        return remoteAnswer(remoteDb.dbPath, 'git:remote-project')
+      },
+      closeAll: async () => {}
+    }
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath, pollSeconds: 2 },
+      workspaces: [REMOTE_WORKSPACE],
+      workspaceContext: {
+        workspaceId: 'folder:media',
+        branch: 'feat/strm',
+        displayName: 'MediaNexus',
+        terminals: [{ id: 't-remote' }]
+      },
+      agents: [
+        {
+          terminalId: 't-remote',
+          title: 'MediaNexus',
+          agent: 'pi',
+          state: 'working',
+          stateStartedAt: 9,
+          sessionId: SESSION
+        }
+      ]
+    })
+    const guard = new Promise((resolve) => {
+      guardTimer = setTimeout(() => resolve('timeout'), 1000)
+      guardTimer.unref?.()
+    })
+    const outcome = await Promise.race([
+      activateWorker(orca, { remote, remoteTitles: quietRemoteTitles }).then(() => 'ready'),
+      guard
+    ])
+    assert.equal(outcome, 'ready', 'activate resolves while the remote first read is still pending')
+    for (let i = 0; i < 500 && reads === 0; i += 1) await settle()
+    assert.equal(reads, 1, 'the background startup read has started the slow remote call')
+    assert.equal(orca.statusBarCalls.length, 0, 'the status bar waits for the first read')
+
+    const pendingSnapshot = orca.handlers.get('mc.snapshot')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    await settle()
+    assert.equal(reads, 1, 'a panel read waits behind the in-flight startup read')
+
+    resolveFirst(remoteAnswer(remoteDb.dbPath, 'git:remote-project'))
+    await waitForStartup(orca)
+    assert.ok(orca.statusBarCalls.length >= 1, 'the status bar is published once the read finishes')
+    assert.match(orca.statusBarCalls[0].text, /^mc: /)
+
+    const snapshot = await pendingSnapshot
+    assert.equal(snapshot.ok, true)
+    assert.equal(
+      snapshot.project.rows.find((row) => row.label === 'Project').value,
+      'git:remote-project'
+    )
+    assert.deepEqual(snapshot.sessions.rows.map((row) => row.id), [SESSION])
+    assert.ok(orca.statusBarCalls.length >= 2, 'the queued panel read updates the status bar again')
+    const refreshed = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    assert.equal(refreshed.ok, true)
+    assert.equal(orca.pushed.at(-1)?.name, 'mc.snapshot')
+  } finally {
+    clearTimeout(guardTimer)
+    if (resolveFirst) resolveFirst(remoteAnswer(remoteDb.dbPath, 'git:remote-project'))
+    await deactivate()
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('deactivate during a slow startup read closes the remote reader and publishes nothing afterwards', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  let resolveFirst = null
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    let reads = 0
+    let closed = 0
+    const remote = {
+      readRemote: async () => {
+        reads += 1
+        return await new Promise((resolve) => {
+          resolveFirst = resolve
+        })
+      },
+      closeAll: async () => {
+        closed += 1
+      }
+    }
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath },
+      workspaces: [REMOTE_WORKSPACE],
+      workspaceContext: {
+        workspaceId: 'folder:media',
+        branch: 'feat/strm',
+        displayName: 'MediaNexus',
+        terminals: [{ id: 't-remote' }]
+      },
+      agents: []
+    })
+    await activateWorker(orca, { remote, remoteTitles: quietRemoteTitles })
+    for (let i = 0; i < 500 && reads === 0; i += 1) await settle()
+    assert.equal(reads, 1)
+    await deactivate()
+    assert.equal(closed, 1)
+    resolveFirst(remoteAnswer(remoteDb.dbPath, 'git:remote-project'))
+    for (let i = 0; i < 20; i += 1) await settle()
+    assert.equal(orca.statusBarCalls.length, 0, 'a deactivated worker never publishes the status bar')
+    assert.equal(orca.pushed.length, 0)
+    assert.equal(orca.logs.some((line) => line.includes('startup read complete')), false)
+  } finally {
+    if (resolveFirst) resolveFirst(remoteAnswer(remoteDb.dbPath, 'git:remote-project'))
+    await deactivate()
+    local.cleanup()
+    remoteDb.cleanup()
   }
 })

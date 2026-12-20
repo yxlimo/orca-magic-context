@@ -55,6 +55,7 @@ export default async function activate(orca, options = {}) {
   const panels = new Set()
   let snapshot = null
   let timer = null
+  let readQueue = Promise.resolve()
   let statusBarVisible = null
   let settings = { ...SETTING_DEFAULTS }
   let settingsLine = null
@@ -333,7 +334,13 @@ export default async function activate(orca, options = {}) {
    *  - the session list: every session Magic Context holds for the project, subagent sessions
    *    excluded and only the last seven days, with the session on screen marked.
    */
-  async function read(why) {
+  function read(why) {
+    const task = readQueue.then(() => (disposed ? snapshot : performRead(why)))
+    readQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  async function performRead(why) {
     const dbPath = resolveDbPath(settings.dbPath)
     const now = Date.now()
     // Two questions about the agent list, because either one can be the one that works:
@@ -848,6 +855,7 @@ export default async function activate(orca, options = {}) {
   }
 
   async function publishStatusBar() {
+    if (disposed) return
     if (settings.statusBar === false) {
       if (statusBarVisible !== false) {
         const hidden = await hostCall('statusBar.update', { id: STATUS_BAR_ID, visible: false })
@@ -910,8 +918,11 @@ export default async function activate(orca, options = {}) {
     }
     try {
       await refreshSettings()
+      if (disposed) return
       await read('poll')
+      if (disposed) return
       await publishStatusBar()
+      if (disposed) return
       if (panels.size > 0) {
         orca.panels.post('mc.snapshot', snapshot)
       }
@@ -1054,8 +1065,10 @@ export default async function activate(orca, options = {}) {
     await refreshSettings()
     noteHint(input)
     await read('mc.refresh')
+    if (disposed) return snapshot
     await publishStatusBar()
-    if (panels.size > 0) {
+    if (disposed) return snapshot
+    if (!disposed && panels.size > 0) {
       orca.panels.post('mc.snapshot', snapshot)
     }
     schedule()
@@ -1092,8 +1105,10 @@ export default async function activate(orca, options = {}) {
     }
     await choose(workspaceId, sessionId, 'picked in the panel')
     await read('mc.select')
+    if (disposed) return snapshot
     await publishStatusBar()
-    if (panels.size > 0) {
+    if (disposed) return snapshot
+    if (!disposed && panels.size > 0) {
       orca.panels.post('mc.snapshot', snapshot)
     }
     schedule()
@@ -1172,9 +1187,26 @@ export default async function activate(orca, options = {}) {
   )
 
   await refreshSettings()
-  await read('startup')
-  await publishStatusBar()
-  schedule()
+  // The first read can be remote: resolving a paired workspace, opening a terminal and uploading
+  // the helper can take well over Orca's 10 s worker-ready limit. Handlers are already registered,
+  // so start the first read in the background and let Orca mark the worker ready now; the status
+  // bar and the poll start when that read finishes (or never fire if the worker is deactivated).
+  void (async () => {
+    try {
+      await read('startup')
+      if (disposed) return
+      await publishStatusBar()
+      if (disposed) return
+      schedule()
+      log('mc: startup read complete')
+    } catch (error) {
+      if (!disposed) {
+        log(
+          `mc: startup read failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
+        )
+      }
+    }
+  })()
 }
 
 /** Runs when Orca stops the worker: no more polling, no database handle left open. */

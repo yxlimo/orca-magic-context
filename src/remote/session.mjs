@@ -72,6 +72,9 @@ export function createRemoteReader({
   }
 
   const cli = async (state, args, { timeout = timeoutMs } = {}) => {
+    if (closed) {
+      throw new TransportError('the remote reader was closed')
+    }
     const result = await runCli(args, { ...cliOptions, timeoutMs: timeout })
     if (!result || result.ok !== true) {
       throw new TransportError(result?.error ?? 'orca CLI did not answer')
@@ -124,6 +127,9 @@ export function createRemoteReader({
     const collected = []
     const started = now()
     for (;;) {
+      if (closed) {
+        throw new TransportError('the remote reader was closed')
+      }
       const read = await readTerminal(state)
       collected.push(...read.lines)
       const answer = predicate(collected, read)
@@ -290,11 +296,58 @@ export function createRemoteReader({
     state.backend = candidate.backend
   }
 
+  const closeStaleReaders = async (state, options) => {
+    let answer
+    try {
+      answer = await cli(
+        state,
+        ['terminal', 'list', '--json', ...scopeArgs(state.hostId), '--limit', '100'],
+        { timeout: 5_000 }
+      )
+    } catch {
+      return
+    }
+    const rows = Array.isArray(answer?.terminals) ? answer.terminals : []
+    const sameWorkspace = (row) => {
+      if (row?.title !== 'mc-reader') return false
+      if (typeof options.workspaceId === 'string' && options.workspaceId !== '') {
+        if (row.worktreeId === options.workspaceId) return true
+        if (typeof row.ptyId === 'string' && row.ptyId.startsWith(`${options.workspaceId}@@`)) return true
+      }
+      if (typeof options.workspacePath === 'string' && options.workspacePath !== '') {
+        if (row.worktreePath === options.workspacePath) return true
+      }
+      return false
+    }
+    let closedCount = 0
+    for (const row of rows) {
+      if (!sameWorkspace(row) || typeof row.handle !== 'string' || row.handle === '') continue
+      try {
+        const result = await runCli(
+          ['terminal', 'close', '--json', ...scopeArgs(state.hostId), '--terminal', row.handle],
+          { ...cliOptions, timeoutMs: closeTimeoutMs }
+        )
+        if (result?.ok) closedCount += 1
+      } catch {
+        // A stale terminal that cannot be closed must not stop the new reader.
+      }
+    }
+    if (closedCount > 0) {
+      log(
+        `mc: remote ${state.hostId} closed ${closedCount} stale mc-reader terminal${closedCount === 1 ? '' : 's'}`
+      )
+    }
+  }
+
   const ensureReady = async (state, options) => {
+    if (closed) {
+      throw new TransportError('the remote reader was closed')
+    }
     if (state.terminalId !== null && state.backend !== null) {
       return
     }
     if (state.terminalId === null) {
+      await closeStaleReaders(state, options)
       await createTerminal(state, options)
       try {
         // Establish a cursor before anything is typed so old prompt text is not read as a response.
@@ -394,15 +447,24 @@ export function createRemoteReader({
         if (!error?.transport) {
           return { ok: false, error: error?.message ?? String(error) }
         }
+        if (closed) {
+          return { ok: false, error: 'the remote reader was closed' }
+        }
         // A terminal that exited or a helper that stopped answering is rebuilt once; a query that
         // merely failed (missing database, older schema) came back as a normal answer and is not here.
         log(`mc: remote ${hostId} read failed — ${error.message}`)
         await closeTerminal(state, { quiet: true })
+        if (closed) {
+          return { ok: false, error: 'the remote reader was closed' }
+        }
         try {
           return await attempt(state, options)
         } catch (retryError) {
-          log(`mc: remote ${hostId} read still failing — ${retryError?.message ?? retryError}`)
           await closeTerminal(state, { quiet: true })
+          if (closed) {
+            return { ok: false, error: 'the remote reader was closed' }
+          }
+          log(`mc: remote ${hostId} read still failing — ${retryError?.message ?? retryError}`)
           return { ok: false, error: retryError?.message ?? String(retryError) }
         }
       }
