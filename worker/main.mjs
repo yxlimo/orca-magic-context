@@ -319,8 +319,10 @@ export default async function activate(orca) {
     // does not exist, and two identical numbers would look like two answers that agreed.
     // `workspace.list` answers the directory behind the same workspace id.
     const namesWorkspace = hint.workspaceId !== null
-    const [workspaceList, contextList, focusedList] = await Promise.all([
-      namesWorkspace ? hostCall('workspace.list', {}, 'context') : Promise.resolve(undefined),
+    const [focusedContext, contextList, focusedList] = await Promise.all([
+      // Before the panel knows its workspace, ask the host which workspace is focused. This is only
+      // for resolving the project below — never to rename this panel's workspace or widen its agents.
+      namesWorkspace ? Promise.resolve(undefined) : hostCall('workspace.readContext', {}),
       namesWorkspace
         ? focusedAgent((method, params) => hostCall(method, params, 'context'), hint)
         : Promise.resolve(null),
@@ -329,6 +331,15 @@ export default async function activate(orca) {
         workspaceId: null
       })
     ])
+    // Only the workspace the host itself names is used: no workspace id, a failed `readContext`, or
+    // an id shape this host did not return means no guess (and so no borrowing another workspace).
+    const focusedWorkspaceId =
+      typeof focusedContext?.workspaceId === 'string' && focusedContext.workspaceId !== ''
+        ? focusedContext.workspaceId
+        : null
+    const projectWorkspaceId = namesWorkspace ? hint.workspaceId : focusedWorkspaceId
+    const workspaceList =
+      projectWorkspaceId === null ? undefined : await hostCall('workspace.list', {}, 'context')
     const found = contextList?.diagnostics ?? null
     const focusedFound = focusedList?.diagnostics ?? null
     // The panel's own workspace wins when Orca can name an agent in it: that is the workspace-correct
@@ -350,11 +361,12 @@ export default async function activate(orca) {
     // machine does not list) leaves the project unknown for now.
     // A row on another host (`ssh:…` / `runtime:…`) has a path this machine cannot turn into an
     // identity: only a local row (`hostId` `local` or null, the older hostless form) is used.
-    const projectRow = namesWorkspace
-      ? (Array.isArray(workspaceList?.workspaces) ? workspaceList.workspaces : []).find(
-          (row) => typeof row?.id === 'string' && row.id === hint.workspaceId
-        )
-      : undefined
+    const projectRow =
+      projectWorkspaceId === null
+        ? undefined
+        : (Array.isArray(workspaceList?.workspaces) ? workspaceList.workspaces : []).find(
+            (row) => typeof row?.id === 'string' && row.id === projectWorkspaceId
+          )
     const localRow = projectRow?.hostId === undefined || projectRow?.hostId === null || projectRow?.hostId === 'local'
     let projectPath =
       typeof projectRow?.path === 'string' && projectRow.path !== '' && localRow

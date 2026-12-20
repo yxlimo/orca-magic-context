@@ -32,6 +32,7 @@ function fakeOrca({
   failing = null,
   stored = null,
   workspaces = [],
+  workspaceContext = null,
   historySessions = []
 } = {}) {
   const pushed = []
@@ -47,14 +48,15 @@ function fakeOrca({
   const calls = []
   const implemented = new Set(
     statusBarMethod === false
-      ? ['agents.list', 'agent.listSessions', 'storage.get', 'storage.set', 'workspace.list']
+      ? ['agents.list', 'agent.listSessions', 'storage.get', 'storage.set', 'workspace.list', 'workspace.readContext']
       : [
           'statusBar.update',
           'agents.list',
           'agent.listSessions',
           'storage.get',
           'storage.set',
-          'workspace.list'
+          'workspace.list',
+          'workspace.readContext'
         ]
   )
   /** The plugin's private store: a real key/value bag, so a choice can be seen to survive a restart. */
@@ -94,6 +96,10 @@ function fakeOrca({
         const narrowed = only === undefined || (params?.workspaceId !== undefined && only.includes(params.workspaceId))
         if (failing !== null && failing.methods.includes(method) && failing.now && narrowed) {
           throw new Error(failing.message)
+        }
+        if (method === 'workspace.readContext') {
+          // The focused workspace's `workspaceId` (and terminals), or null when none is focused.
+          return typeof workspaceContext === 'function' ? workspaceContext(params ?? {}) : workspaceContext
         }
         if (method === 'workspace.list') {
           // Each row carries the directory behind a workspace id, which the worker turns into a
@@ -700,9 +706,17 @@ test('the workspace`s project decides the session list, read from the database',
   const orca = fakeOrca({ settings: { dbPath }, agents, workspaces: [workspace] })
   try {
     await activate(orca)
+    const readContextCallsAfterActivate = orca.calls.filter(
+      (call) => call.method === 'workspace.readContext'
+    ).length
     const snapshot = await orca.handlers.get('mc.refresh')(
       { workspaceId: workspace.id, terminalIds: ['t1'] },
       panelContext
+    )
+    assert.equal(
+      orca.calls.filter((call) => call.method === 'workspace.readContext').length,
+      readContextCallsAfterActivate,
+      'a panel-named workspace is never replaced by the focused one'
     )
     assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
     assert.equal(snapshot.sessions.project, project)
@@ -956,6 +970,68 @@ test('the list shows from the workspace`s project even when no session is identi
     assert.ok(snapshot.project.rows.some((row) => row.label === 'Memories active'))
     assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
     assert.equal(snapshot.projectNotice, null)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('without a panel workspace the focused context resolves the project even with no session', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'focused-w1')
+  addSession(dbPath, { sessionId: 'focused-history', project, harness: 'opencode', at: Date.now() - 1000 })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: [],
+    workspaces: [workspace],
+    workspaceContext: { workspaceId: workspace.id, branch: 'main', displayName: 'w1', terminals: [] }
+  })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.deepEqual(
+      orca.calls.filter((call) => call.method === 'workspace.readContext').map((call) => call.params),
+      [{}],
+      'the worker asks workspace.readContext because the panel sent no workspaceId'
+    )
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.notice.code, 'no-session-signal')
+    assert.equal(snapshot.sessions.project, project)
+    assert.equal(snapshot.sessions.from, 'workspace')
+    assert.deepEqual(snapshot.sessions.rows.map((row) => [row.id, row.current]), [['focused-history', false]])
+    assert.equal(snapshot.project.projectPath, project)
+    assert.equal(snapshot.projectNotice, null)
+    assert.ok(snapshot.project.rows.some((row) => row.label === 'Memories active'))
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('a failed focused workspace lookup leaves the project unknown instead of borrowing another workspace', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace: other, project: otherProject } = workspaceProject(dir, 'other-w1')
+  addSession(dbPath, { sessionId: 'other-history', project: otherProject, at: Date.now() - 1000 })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    agents: [],
+    workspaces: [other],
+    workspaceContext: { workspaceId: 'folder:not-present', branch: 'main', displayName: 'gone', terminals: [] }
+  })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
+    assert.ok(orca.calls.some((call) => call.method === 'workspace.readContext'))
+    assert.ok(orca.calls.some((call) => call.method === 'workspace.list'), 'it looks up the id the host named')
   } finally {
     await deactivate()
     cleanup()

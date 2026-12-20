@@ -132,7 +132,8 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
 权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`、`history:read`。
 
 - `workspace:read` 用来接收「工作区变了」事件（切换项目、开新终端），并查 `workspace.list` 拿到工作区目录：
-  会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）。
+  会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）。面板请求里还没带工作区 id 时，
+  worker 会额外调 `workspace.readContext` 问当前聚焦工作区的 id，只用来解析项目，不会冒称成面板自己的工作区。
 - `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 >
   聚焦工作区）。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
 - `history:read` 用来调 `agent.listSessions` 给项目里的历史会话补标题（Host API 1.9，需 orca 1.4.259 起）；
@@ -183,7 +184,7 @@ orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/
 
 点开**另一个**会话的折叠项就是切换：它展开并选中那个会话（`mc.select`），同时懒读一份该会话自己的状态（`mc.session`，只画该会话的板块，不重复项目共享信息）。折叠当前会话只是收起，不改变选择。折叠状态按会话各自记，重启后不保留。选中压过自动规则，也压过别的 agent 的事件；选中的会话离开项目的近 7 天列表（或换了项目）时自动回到自动答案。选中状态按**工作区**记住（重启 orca 后还在），点列表上方的 `Follow live conversation` 回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
 
-**项目共享的 MC 信息**（项目、Memories active、Smart notes ready、Project docs、Primers active、Dreamer 最近运行与失败/跳过任务/backlog）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示；项目算不出来（`project-unknown`）或项目读取失败时，这块明确写出原因，不会假装成空项目。全局/用户信息（`User Profile active`、`User Profile version`、`Config`，以及 `Dreamer blocked`）在顶部 `Global / user · all projects` 独立一块，不随会话或项目折叠。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
+**项目共享的 MC 信息**（项目、Memories active、Smart notes ready、Project docs、Primers active、Dreamer 最近运行与失败/跳过任务/backlog）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示；面板还不知道自己的工作区 id 时，worker 会用 `workspace.readContext` 返回的聚焦工作区 id 去 `workspace.list` 找本机目录并算项目，拿不到（无聚焦工作区、无 id、无匹配行或非本机）就保持 `project-unknown`，不会借用列表里别的工作区。项目算不出来（`project-unknown`）或项目读取失败时，这块明确写出原因，不会假装成空项目。全局/用户信息（`User Profile active`、`User Profile version`、`Config`，以及 `Dreamer blocked`）在顶部 `Global / user · all projects` 独立一块，不随会话或项目折叠。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
 
 代价说在前头：超过 7 天没响应的会话不在列表里，点不进。
 ## 支持的版本
@@ -200,8 +201,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过本轮 149/149 测试与真实库渲染；1.4.308（Windows）在上一提交 `ab6e6c0` 复核过 145/145、面板 shot `errors=[]`、
-真实库快照 7 行会话都有 tab 名，但本轮把会话/项目/全局作用域拆开的改动尚未在 Windows 复核；1.4.259–1.4.294 没有跑过。**
+跑过 151/151 测试与真实库渲染；1.4.308（Windows）已复核 `34ab928`：149/149、面板 shot `errors=[]`、会话/项目/全局作用域拆分后的行与数值正确；本轮新增的聚焦工作区回退尚未在 Windows 复核；1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。
