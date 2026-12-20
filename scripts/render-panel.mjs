@@ -10,7 +10,15 @@
 // is printed as text.
 
 import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
-import { PROJECT_WINDOW_DAYS, readProject, readStatus, resolveDbPath } from '../src/mc/read.mjs'
+import {
+  PROJECT_WINDOW_DAYS,
+  projectPathForSession,
+  readGlobalStatus,
+  readProject,
+  readProjectStatus,
+  readStatus,
+  resolveDbPath
+} from '../src/mc/read.mjs'
 import { buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
 import { renderPanel } from '../src/panel/render.mjs'
@@ -43,12 +51,27 @@ if (useFixture) {
 const started = performance.now()
 const now = Date.now()
 const workspaceProject = workspaceDir !== null ? projectIdentityForDirectory(workspaceDir) : null
-const status = readStatus(dbPath, { sessionId, projectPath: workspaceProject })
+const status = readStatus(dbPath, { sessionId })
 const project =
-  workspaceProject ?? (status.ok ? (status.session?.projectPath ?? null) : null)
+  workspaceProject ??
+  (status.ok && status.session ? projectPathForSession(dbPath, [status.session.sessionId]) : null)
 const projectFrom = project === null ? null : workspaceDir !== null ? 'workspace' : 'session'
 const projectRead = project === null ? null : readProject(dbPath, project, { now })
 const projectFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
+const projectStatus = project === null ? null : readProjectStatus(dbPath, project)
+const globalStatus = readGlobalStatus(dbPath)
+const projectNotice =
+  project === null
+    ? {
+        code: 'project-unknown',
+        message: 'No local workspace directory or session binding named a Magic Context project.'
+      }
+    : projectStatus === null || !projectStatus.ok
+      ? {
+          code: 'project-read-failed',
+          message: `Project-shared Magic Context data for ${project} could not be read.`
+        }
+      : null
 const sessions =
   project === null || projectFailed
     ? null
@@ -64,7 +87,10 @@ const sessions =
 const snapshot = buildSnapshot(status, now, {
   version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
   sessions,
-  errors: projectRead?.errors ?? []
+  errors: projectRead?.errors ?? [],
+  project: projectStatus,
+  projectNotice,
+  globalStatus
 })
 const elapsed = performance.now() - started
 

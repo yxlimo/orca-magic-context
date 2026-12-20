@@ -6,7 +6,7 @@
 // process is absent here and prints as a dash; nothing is approximated into a number.
 
 import { historianState, statusLine, statusTooltip, toneFor } from './text.mjs'
-import { buildProjectView, buildStatusView } from './view.mjs'
+import { buildGlobalView, buildProjectView, buildStatusView } from './view.mjs'
 
 /** `just now`, `3m ago`, `2h ago`, `4d ago` — coarse on purpose: the panel refreshes every few seconds. */
 export function ageLabel(timestamp, now) {
@@ -108,22 +108,47 @@ export function buildSessions({
 export function buildSnapshot(
   status,
   now = Date.now(),
-  { version = '', sessions = null, sessionSource = null, orcaSessionId = null, errors = [] } = {}
+  {
+    version = '',
+    sessions = null,
+    sessionSource = null,
+    orcaSessionId = null,
+    errors = [],
+    project = null,
+    projectNotice = null,
+    globalStatus = null
+  } = {}
 ) {
   const session = status.ok ? status.session : null
+  const projectState = project !== null && project !== undefined && project.ok ? project : null
+  const noticeForProject =
+    projectNotice ??
+    (project !== null && project !== undefined && project.ok === false
+      ? {
+          code: 'project-read-failed',
+          message: project.error ?? 'Project-shared Magic Context data could not be read.'
+        }
+      : null)
   const base = {
     ok: status.ok,
     generatedAt: now,
     dbPath: status.dbPath,
     error: status.ok ? null : status.error,
-    errors: mergeErrors(status.errors ?? [], errors),
+    errors: mergeErrors(
+      [...(status.errors ?? []), ...(project?.errors ?? []), ...(globalStatus?.errors ?? [])],
+      errors
+    ),
     statusLine: statusLine(status, now),
     tone: toneFor(status),
     tooltip: statusTooltip(status),
     session: null,
     view: null,
+    /** Global/user Magic Context information: outside both session folds and the project card. */
+    global: globalStatus?.ok ? buildGlobalView(globalStatus, { now }) : null,
     /** Project-wide Magic Context information, shared by every session in the project. */
-    project: status.ok ? buildProjectView(status.project, { now }) : null,
+    project: projectState ? buildProjectView(projectState, { now }) : null,
+    /** Why the project card is absent, when a project path was expected but not available. */
+    projectNotice: projectState ? null : noticeForProject,
     /** The project's sessions, with the one on screen marked; null when the project is unknown. */
     sessions,
     /**
@@ -150,7 +175,6 @@ export function buildSnapshot(
     session: {
       shortId: session.sessionId.slice(0, 8),
       harness: session.harness,
-      projectPath: session.projectPath,
       lastResponseAge: ageLabel(session.lastResponseTime, now),
       contextPercent: session.usagePercentage,
       contextLabel: `${Math.round(session.usagePercentage)}%`,

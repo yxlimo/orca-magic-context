@@ -9,7 +9,7 @@ import { readFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { CONFIG_RELATIVE_PATH, readConfig } from './config.mjs'
+import { CONFIG_RELATIVE_PATH, readConfig, readConfigState } from './config.mjs'
 import { m0BlockTokens } from './m0.mjs'
 
 /** Output reserve: a catalog output ceiling is not requested output, so reserve at most a quarter. */
@@ -148,54 +148,13 @@ export function compactionMarkerFor(row) {
   return { code: 'MC-C11', attempts, lastError }
 }
 
-/** The dreamer's most recent failure per task, from the run log. */
-export function dreamerFailuresFor(db, projectPath) {
-  if (projectPath === null) return null
-  const rows = db
-    .prepare(
-      `select tasks_json from dream_runs
-        where project_path = ? and tasks_failed > 0
-        order by finished_at desc limit 3`
-    )
-    .all(projectPath)
-  const failures = []
-  const seen = new Set()
-  for (const row of rows) {
-    let tasks
-    try {
-      tasks = JSON.parse(String(row.tasks_json ?? '[]'))
-    } catch {
-      continue
-    }
-    if (!Array.isArray(tasks)) continue
-    for (const task of tasks) {
-      if (task === null || typeof task !== 'object') continue
-      if (task.status !== 'failed' || typeof task.name !== 'string') continue
-      if (seen.has(task.name)) continue
-      seen.add(task.name)
-      failures.push({ task: task.name, error: String(task.error ?? '') })
-    }
-  }
-  return failures
-}
-
-/** The one warning Magic Context shows when maintenance keeps failing on its schedule. */
-function dreamerWarnings(failures) {
-  if (failures === null || failures.length === 0) return []
-  return [
-    {
-      text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
-      tone: 'warning'
-    }
-  ]
-}
-
 /**
- * Assembles the view source. `row` is the session_meta row, `counts` the per-session counts already
- * read, `storageDir` where Magic Context keeps its catalog, and `now` the clock the relative times
- * are measured against.
+ * Assembles the session-scoped view source. `row` is the session_meta row, `counts` the per-session
+ * counts already read, `storageDir` where Magic Context keeps its catalog, and `now` the clock the
+ * relative times are measured against. Project-wide and global/user data are deliberately absent:
+ * they are read separately so a session fold can never show fields that are not its own.
  */
-export function buildSource({ db, row, counts, storageDir, projectPath, config, now = Date.now() }) {
+export function buildSource({ row, counts, storageDir, config, now = Date.now() }) {
   const harness = row.harness ?? 'pi'
   const catalog = readCatalog(storageDir, harness)
   const modelKey = row.last_observed_model_key ?? null
@@ -224,8 +183,8 @@ export function buildSource({ db, row, counts, storageDir, projectPath, config, 
   // give the same split. Without a materialized m[0] the buckets are unknown, not zero.
   const systemPromptTokens = Number(row.system_prompt_tokens ?? 0)
   const toolCallTokens = Number(row.tool_call_tokens ?? 0)
-  // Tool schema cost is measured per provider/model/agent; the newest measurement is the one the next
-  // request pays.
+  // Tool schema cost is measured per provider/model/agent; only the route matching this session's
+  // observed model may be attributed to it.
   const toolDefinitionTokens = counts.toolDefinitions?.tokens ?? null
   const m0Known = m0 !== null
   const compartmentTokens = m0Known ? m0.compartments : null
@@ -271,17 +230,6 @@ export function buildSource({ db, row, counts, storageDir, projectPath, config, 
     typeof configuredCacheTtl === 'string' && configuredCacheTtl !== '' ? 'config' : 'builtin'
   const cacheRemainingMs = cacheRemaining(cacheTtl, Number(row.last_response_time ?? 0), now)
   const cacheExpired = Number(row.last_response_time ?? 0) > 0 && cacheRemainingMs === 0
-  // A pre-Dreamer-V2 database has no run log at all: no failures to report, not a failed read.
-  const dreamerFailures =
-    projectPath === null
-      ? null
-      : (() => {
-          try {
-            return dreamerFailuresFor(db, projectPath)
-          } catch {
-            return null
-          }
-        })()
 
   return {
     generatedAt: now,
@@ -328,17 +276,8 @@ export function buildSource({ db, row, counts, storageDir, projectPath, config, 
     historyBlockTokens,
     compressionBudget,
     compressionUsage,
-    lastDreamerRunAt: counts.lastDreamerRunAt ?? null,
-    dreamerFailures,
-    dreamerSkipped: null,
-    hiddenModelSkips: null,
-    memoryCount: counts.memories ?? 0,
     sessionNoteCount: counts.sessionNotes ?? 0,
-    readySmartNoteCount: counts.smartNotes ?? 0,
-    archivedCompartmentCount: counts.compartments ?? 0,
-    // The config generation lives in Magic Context's running process; no file records it.
-    configGeneration: undefined,
-    warnings: dreamerWarnings(dreamerFailures)
+    archivedCompartmentCount: counts.compartments ?? 0
   }
 }
 
@@ -350,6 +289,11 @@ export function buildSource({ db, row, counts, storageDir, projectPath, config, 
  */
 export function readMagicContextConfig(home = homedir()) {
   return readConfig(join(home, CONFIG_RELATIVE_PATH))
+}
+
+/** The same config with whether a file existed and why it could not be used, for the global area. */
+export function readMagicContextConfigState(home = homedir()) {
+  return readConfigState(join(home, CONFIG_RELATIVE_PATH))
 }
 
 /**

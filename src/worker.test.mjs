@@ -159,6 +159,8 @@ test('activation publishes the status line and answers a panel', async (t) => {
     const memory = snapshot.view.sections.find((entry) => entry.title === 'Memory')
     assert.equal(memory.rows.find((row) => row.label === 'Injected').value, '3')
     assert.equal(snapshot.project.rows.find((row) => row.label === 'Memories active').value, '2')
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile version').value, '19')
     assert.equal(snapshot.view.sections.length, 7)
     assert.deepEqual(snapshot.errors, [])
   } finally {
@@ -952,6 +954,30 @@ test('the list shows from the workspace`s project even when no session is identi
     // With no session identified, project-wide Magic Context data is still answered for the panel.
     assert.equal(snapshot.project.projectPath, project)
     assert.ok(snapshot.project.rows.some((row) => row.label === 'Memories active'))
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
+    assert.equal(snapshot.projectNotice, null)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+test('an unknown project says so and still answers global/user data', async (t) => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({ settings: { dbPath }, agents: [], workspaces: [] })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.match(snapshot.projectNotice.message, /No local workspace directory or session binding/)
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
+    assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile version').value, '19')
   } finally {
     await deactivate()
     cleanup()

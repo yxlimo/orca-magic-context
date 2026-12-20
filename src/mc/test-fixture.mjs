@@ -21,7 +21,13 @@ export const ALL_TABLES = [
   'tool_definition_measurements',
   'dream_runs',
   'session_facts',
-  'project_state'
+  'project_state',
+  'user_memories',
+  'project_key_files',
+  'project_key_files_version',
+  'primers',
+  'task_schedule_state',
+  'schema_migrations_meta'
 ]
 
 /**
@@ -95,6 +101,12 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ${has('dream_runs') ? 'create table dream_runs (id integer primary key, project_path text, started_at integer, finished_at integer, tasks_succeeded integer, tasks_failed integer, smart_notes_surfaced integer, smart_notes_pending integer, tasks_json text);' : ''}
     ${has('session_facts') ? 'create table session_facts (id integer primary key, session_id text, category text, content text);' : ''}
     ${has('project_state') ? 'create table project_state (project_path text primary key, project_user_profile_version integer);' : ''}
+    ${has('user_memories') ? 'create table user_memories (id integer primary key, status text, content text);' : ''}
+    ${has('project_key_files') ? 'create table project_key_files (project_path text, path text, content text, content_hash text, local_token_estimate integer, generated_at integer, generated_by_model text, generation_config_hash text, stale_reason text, primary key (project_path, path));' : ''}
+    ${has('project_key_files_version') ? 'create table project_key_files_version (project_path text primary key, version integer);' : ''}
+    ${has('primers') ? 'create table primers (id integer primary key, project_path text, question text, answer text, status text, last_observed_at integer, answer_refreshed_at integer);' : ''}
+    ${has('task_schedule_state') ? 'create table task_schedule_state (project_path text, task text, last_run_at integer, next_due_at integer, schedule text, last_status text, last_error text, retry_count integer, primary key (project_path, task));' : ''}
+    ${has('schema_migrations_meta') ? 'create table schema_migrations_meta (key text primary key, value text);' : ''}
   `)
   if (!seed) {
     db.close()
@@ -160,7 +172,10 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
   insert('insert into session_projects values (?,?,?,?)', [[SESSION, 'pi', project, 1_700_000_000_000]])
   if (has('project_state')) {
     // Global, as Magic Context stores it: the cached m0 version matches, so nothing is stale.
-    insert('insert into project_state values (?,?)', [['__global__', 19]])
+    insert('insert into project_state values (?,?)', [
+      ['__global__', 19],
+      [project, 42]
+    ])
   }
 
   if (has('compartments')) {
@@ -215,20 +230,19 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ])
   }
   if (has('dream_runs')) {
+    // A retired run log row, newer than any schedule row and carrying a different failure task: the
+    // status read must use `task_schedule_state`, never this historical JSON.
     insert('insert into dream_runs values (?,?,?,?,?,?,?,?,?)', [
       [
         1,
         project,
         1_699_000_000_000,
-        1_699_500_000_000,
+        1_700_000_000_000,
         3,
         1,
         2,
         1,
-        JSON.stringify([
-          { name: 'verify', status: 'completed' },
-          { name: 'curate', status: 'failed', error: 'provider 429' }
-        ])
+        JSON.stringify([{ name: 'legacy-dream-run', status: 'failed', error: 'legacy error' }])
       ]
     ])
   }
@@ -236,6 +250,42 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     insert('insert into session_facts values (?,?,?,?)', [
       [1, SESSION, 'CONSTRAINTS', 'fact a'],
       [2, SESSION, 'PROJECT_RULES', 'fact b']
+    ])
+  }
+  if (has('user_memories')) {
+    insert('insert into user_memories values (?,?,?)', [
+      [1, 'active', 'global user preference a'],
+      [2, 'active', 'global user preference b'],
+      [3, 'archived', 'old preference']
+    ])
+  }
+  if (has('project_key_files')) {
+    insert('insert into project_key_files values (?,?,?,?,?,?,?,?,?)', [
+      [project, 'docs/architecture.md', '# Architecture', 'h1', 120, 1_699_000_000_000, 'model-a', 'cfg', null],
+      [project, 'README.md', '# Readme', 'h2', 80, 1_699_000_100_000, 'model-a', 'cfg', null],
+      ['/elsewhere', 'docs/other.md', '# Other', 'h3', 50, 1_699_000_000_000, 'model-a', 'cfg', null]
+    ])
+  }
+  if (has('project_key_files_version')) {
+    insert('insert into project_key_files_version values (?,?)', [
+      [project, 3],
+      ['/elsewhere', 99]
+    ])
+  }
+  if (has('primers')) {
+    insert('insert into primers values (?,?,?,?,?,?,?)', [
+      [1, project, 'q1', 'a1', 'active', 1_699_000_000_000, 1_699_000_000_000],
+      [2, project, 'q2', 'a2', 'active', 1_699_000_000_000, 1_699_000_000_000],
+      [3, project, 'q3', 'a3', 'archived', 1_699_000_000_000, 1_699_000_000_000],
+      [4, '/elsewhere', 'q4', 'a4', 'active', 1_699_000_000_000, 1_699_000_000_000]
+    ])
+  }
+  if (has('task_schedule_state')) {
+    insert('insert into task_schedule_state values (?,?,?,?,?,?,?,?)', [
+      [project, 'curate', 1_699_500_000_000, null, 'cron', 'failed', 'provider 429', 2],
+      [project, 'verify', 1_699_400_000_000, null, 'cron', 'completed', null, 0],
+      [project, 'evaluate-smart-notes', 1_699_300_000_000, null, 'cron', 'skipped', 'smart notes disabled', 0],
+      ['/elsewhere', 'curate', 1_700_000_100_000, null, 'cron', 'failed', 'other project error', 1]
     ])
   }
   db.close()

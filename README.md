@@ -12,8 +12,7 @@ mc: 120.5K (16%) · idle
 
 面板正文就是 MC 自己 `/ctx-status` 的那一屏：同样的标题、同样的行、同样的顺序和数字格式，所以两边
 不会对不上。面板按会话折叠：每个会话一项，标题用 Orca 的 tab 名（历史会话用 Orca 的历史记录补，取不到写
-`Untitled session`，不拿 id 当标题），当前会话默认展开；底部 `Project shared (all sessions)` 是项目共享信息，
-始终只画一次，没有识别出会话时也照样显示。
+`Untitled session`，不拿 id 当标题），当前会话默认展开。每个折叠项只放这个会话自己的状态；底部 `Project shared (all sessions)` 是项目共享信息，始终只画一次，没有识别出会话时也照样显示；`Global / user · all projects` 是全局/用户信息，单独一块，不塞进任何会话或项目。
 
 | 位置 | 里面有什么 |
 | --- | --- |
@@ -27,11 +26,11 @@ mc: 120.5K (16%) · idle
 | Context Details | 受保护 tag 数、是否子代理、分母、窗口来源 |
 | Cache TTL | 配置的 TTL、上次响应时间、剩余时间、自动执行的阈值 |
 | History Compression | history 块大小、预算与占用比 |
-| Config | 配置代次与采用时间（MC 运行时才有，没写盘时不显示这一节） |
 | Memory | 注入到记忆块里的条数（`Injected`） |
 
-以上都是**单个会话**自己的状态，画在对应会话的折叠项里。下面这些是**项目共享**的信息，画在面板底部 `Project shared (all sessions) · Magic Context` 一块，只出现一次，没有识别出会话时也照常显示：`Project`、`Memories active`、`Smart notes ready`、`Dreamer last run` 和失败/跳过的任务。
+以上都是**单个会话**自己的状态，画在对应会话的折叠项里。下面这些是**项目共享**的信息，画在面板底部 `Project shared (all sessions) · Magic Context` 一块，只出现一次，没有识别出会话时也照常显示：`Project`、`Memories active`、`Smart notes ready`、`Project docs`、`Primers active`、`Dreamer last run` 和失败/跳过的任务、`Dreamer backlog`。
 
+全局/用户信息画在顶部的 `Global / user · all projects` 一块，既不属于某个会话也不属于某个项目：`User Profile active`、`User Profile version`、`Config`（配置能读 / 没配 / 读不了），以及 `Dreamer blocked`（有维护任务 tick 阻塞时）。
 图里那种「A background maintenance task keeps failing on its schedule」的告警也会照原样出现在底部的项目共享块里。
 
 
@@ -40,7 +39,7 @@ mc: 120.5K (16%) · idle
 
 MC 有两项数字只在它自己的进程里存在，写不进数据库，所以面板这两行是 `—`：`Context Details` 的
 **Protected tags**（受保护的是哪些 tag，由运行中的 transform 决定）和 **Hygiene**（tail hygiene
-基线是内存里的扫描结果）。`Config` 这一节同理，MC 没把配置代次写盘时整节不显示。
+基线是内存里的扫描结果）。面板不显示 MC 运行时的配置代次；全局块里的 `Config` 行只说明配置文件能否读取。
 
 面板读的是 MC 自己的数据库，只读：不写、不 checkpoint、不 vacuum，不联网，也不显示记忆和笔记的正文。
 
@@ -184,7 +183,7 @@ orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/
 
 点开**另一个**会话的折叠项就是切换：它展开并选中那个会话（`mc.select`），同时懒读一份该会话自己的状态（`mc.session`，只画该会话的板块，不重复项目共享信息）。折叠当前会话只是收起，不改变选择。折叠状态按会话各自记，重启后不保留。选中压过自动规则，也压过别的 agent 的事件；选中的会话离开项目的近 7 天列表（或换了项目）时自动回到自动答案。选中状态按**工作区**记住（重启 orca 后还在），点列表上方的 `Follow live conversation` 回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
 
-**项目共享的 MC 信息**（项目、Memories active、Smart notes ready、Dreamer 最近运行与失败告警）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
+**项目共享的 MC 信息**（项目、Memories active、Smart notes ready、Project docs、Primers active、Dreamer 最近运行与失败/跳过任务/backlog）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示；项目算不出来（`project-unknown`）或项目读取失败时，这块明确写出原因，不会假装成空项目。全局/用户信息（`User Profile active`、`User Profile version`、`Config`，以及 `Dreamer blocked`）在顶部 `Global / user · all projects` 独立一块，不随会话或项目折叠。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
 
 代价说在前头：超过 7 天没响应的会话不在列表里，点不进。
 ## 支持的版本
@@ -201,8 +200,8 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过本轮测试与真实库渲染；1.4.308（Windows）已在 `ab6e6c0` 复核：145/145 通过，面板 shot `errors=[]`，真实库快照 7 行会话全有 tab 名（`titleSource=history`、`missing=0`），项目共享区独立输出；
-1.4.259–1.4.294 没有跑过。**
+跑过本轮 149/149 测试与真实库渲染；1.4.308（Windows）在上一提交 `ab6e6c0` 复核过 145/145、面板 shot `errors=[]`、
+真实库快照 7 行会话都有 tab 名，但本轮把会话/项目/全局作用域拆开的改动尚未在 Windows 复核；1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

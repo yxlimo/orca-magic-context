@@ -6,9 +6,9 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { readStatus } from '../mc/read.mjs'
+import { readGlobalStatus, readProjectStatus, readStatus } from '../mc/read.mjs'
 import { buildSnapshot } from '../mc/snapshot.mjs'
-import { SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
+import { PROJECT, SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
 import { renderPanel, renderToText } from './render.mjs'
 
 const NOW = 1_700_000_180_000
@@ -33,8 +33,14 @@ function snapshotOf(
   orcaSessionId = null
 ) {
   // A host names the session; the panel never picks one itself.
-  return buildSnapshot(readStatus(dbPath, { sessionId: SESSION, now: NOW, config }), NOW, {
+  const status = readStatus(dbPath, { sessionId: SESSION, now: NOW, config })
+  const project = readProjectStatus(dbPath, PROJECT, { config })
+  const globalStatus = readGlobalStatus(dbPath, { config })
+  return buildSnapshot(status, NOW, {
     version: '0.49.132',
+    project,
+    globalStatus,
+    projectNotice: project?.ok === false ? { code: 'project-read-failed', message: project.error } : null,
     sessionSource,
     orcaSessionId
   })

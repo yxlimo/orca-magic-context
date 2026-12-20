@@ -9,7 +9,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { readStatus } from './read.mjs'
+import { readGlobalStatus, readProjectStatus, readStatus } from './read.mjs'
 import { buildSessions, buildSnapshot } from './snapshot.mjs'
 import { fixtureDb, PROJECT, SESSION, tempDir } from './test-fixture.mjs'
 
@@ -31,12 +31,22 @@ function setup(options = {}) {
 }
 
 function snapshotOf(dbPath, options = {}) {
-  const status = readStatus(dbPath, {
-    sessionId: SESSION,
-    now: NOW,
-    config: options.config === undefined ? { execute_threshold_percentage: 30 } : options.config
+  const config = options.config === undefined ? { execute_threshold_percentage: 30 } : options.config
+  const status = readStatus(dbPath, { sessionId: SESSION, now: NOW, config })
+  const projectPath = options.projectPath === undefined ? PROJECT : options.projectPath
+  const project = projectPath === null ? null : readProjectStatus(dbPath, projectPath, { config })
+  const globalStatus = readGlobalStatus(dbPath, { config })
+  return buildSnapshot(status, NOW, {
+    version: '0.49.132',
+    project,
+    globalStatus,
+    projectNotice:
+      projectPath === null
+        ? { code: 'project-unknown', message: 'unknown project' }
+        : project?.ok === false
+          ? { code: 'project-read-failed', message: project.error }
+          : null
   })
-  return buildSnapshot(status, NOW, { version: '0.49.132' })
 }
 
 /** The section titles, in the order the panel draws them. */
@@ -115,9 +125,18 @@ test('the sections and their rows are Magic Context`s, in its order', (t) => {
       `Project: ${PROJECT}`,
       'Memories active: 2',
       'Smart notes ready: 1',
+      'Project docs: 2 files · v3',
+      'Primers active: 2',
       'Dreamer last run: last 5d ago',
-      'Dreamer failing: curate'
+      'Dreamer failing: curate',
+      'Dreamer skipped: evaluate-smart-notes: smart notes disabled',
+      'Dreamer backlog: —'
     ]
+  )
+  // The global/user layer is separate from both the session view and the project card.
+  assert.deepEqual(
+    snapshot.global.rows.map((row) => `${row.label}: ${row.value}`),
+    ['User Profile active: 2', 'User Profile version: 19', 'Config: loaded']
   )
 })
 
@@ -171,6 +190,36 @@ test('a failing maintenance task is named, not hidden behind a blank row', (t) =
   ])
 })
 
+test('global/user rows stay outside the session and project layers, with tick failure named', (t) => {
+  const { dbPath, cleanup } = setup()
+  t.after(cleanup)
+  const db = new DatabaseSync(dbPath)
+  db.prepare('insert into schema_migrations_meta values (?,?)').run(
+    'dreamer_tick_last_failure',
+    JSON.stringify({ at: NOW - 3 * 60_000, stage: 'tick', message: 'provider 429' })
+  )
+  db.close()
+  const config = { execute_threshold_percentage: 30 }
+  const snapshot = buildSnapshot(readStatus(dbPath, { sessionId: SESSION, now: NOW, config }), NOW, {
+    version: '0.49.132',
+    project: readProjectStatus(dbPath, PROJECT, { config }),
+    globalStatus: readGlobalStatus(dbPath, { config })
+  })
+  assert.deepEqual(
+    snapshot.global.rows.map((row) => `${row.label}: ${row.value}`),
+    [
+      'User Profile active: 2',
+      'User Profile version: 19',
+      'Config: loaded',
+      'Dreamer blocked: tick failed 3m ago'
+    ]
+  )
+  // The session view has no global/project counters; User Profile there is only the m[0] token bucket.
+  assert.equal(JSON.stringify(snapshot.view).includes('User Profile active'), false)
+  assert.equal(JSON.stringify(snapshot.view).includes('Memories active'), false)
+  assert.equal(JSON.stringify(snapshot.view).includes('Dreamer blocked'), false)
+})
+
 test('a database with no catalog entry still shows the count it recorded', (t) => {
   const { dbPath, cleanup } = setup({ catalog: false })
   t.after(cleanup)
@@ -221,7 +270,11 @@ test('a count that could not be read shows a dash, never a zero', (t) => {
   t.after(cleanup)
 
   const status = readStatus(dbPath, { sessionId: SESSION, now: NOW })
-  const snapshot = buildSnapshot(status, NOW, { version: '0.49.132' })
+  const snapshot = buildSnapshot(status, NOW, {
+    version: '0.49.132',
+    project: readProjectStatus(dbPath, PROJECT),
+    globalStatus: readGlobalStatus(dbPath)
+  })
   const view = snapshot.view
   assert.deepEqual(rows(view, 'Tags'), ['Active: —', 'Dropped: —', 'Total: —'])
   assert.ok(status.errors.some((error) => error.field === 'tags'))
@@ -279,8 +332,12 @@ test('a compacted session swaps to Magic Context`s knowledge view', (t) => {
       `Project: ${PROJECT}`,
       'Memories active: 2',
       'Smart notes ready: 1',
+      'Project docs: 2 files · v3',
+      'Primers active: 2',
       'Dreamer last run: last 5d ago',
-      'Dreamer failing: curate'
+      'Dreamer failing: curate',
+      'Dreamer skipped: evaluate-smart-notes: smart notes disabled',
+      'Dreamer backlog: —'
     ]
   )
 })

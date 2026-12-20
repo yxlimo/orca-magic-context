@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { readStatus } from '../mc/read.mjs'
+import { readGlobalStatus, readProjectStatus, readStatus } from '../mc/read.mjs'
 import { buildSessions, buildSnapshot } from '../mc/snapshot.mjs'
 import { PROJECT, SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
 import { mountPanel, renderToText } from './render.mjs'
@@ -46,15 +46,22 @@ function projectSessions({ current = SESSION, from = 'workspace', more = 0, rows
 function snapshotWith(sessions, sessionSource = null, sessionId = SESSION, projectPath = PROJECT) {
   const temp = tempDir()
   fixtureDb(temp.dbPath)
+  const config = { execute_threshold_percentage: 30 }
+  const project = projectPath === null ? null : readProjectStatus(temp.dbPath, projectPath, { config })
+  const globalStatus = readGlobalStatus(temp.dbPath, { config })
+  const projectNotice =
+    projectPath === null
+      ? {
+          code: 'project-unknown',
+          message: 'No local workspace directory or session binding named a Magic Context project.'
+        }
+      : project?.ok === false
+        ? { code: 'project-read-failed', message: project.error }
+        : null
   const snapshot = buildSnapshot(
-    readStatus(temp.dbPath, {
-      sessionId,
-      projectPath,
-      now: NOW,
-      config: { execute_threshold_percentage: 30 }
-    }),
+    readStatus(temp.dbPath, { sessionId, now: NOW, config }),
     NOW,
-    { version: '0.49.132', sessions, sessionSource }
+    { version: '0.49.132', sessions, sessionSource, project, globalStatus, projectNotice }
   )
   return { snapshot, cleanup: temp.cleanup }
 }
@@ -252,35 +259,41 @@ test('an empty project list still shows the current session as its own fold and 
   assert.match(text, /Memories active/)
 })
 
-test('an unknown project draws no session list but still shows current status and project rows', async (t) => {
-  const unknown = snapshotWith(null)
+test('an unknown project draws no session list and says why instead of faking project rows', async (t) => {
+  const unknown = snapshotWith(null, null, SESSION, null)
   t.after(unknown.cleanup)
   const text = renderToText((await mount(unknown.snapshot)).tree())
   assert.doesNotMatch(text, /Sessions in this workspace/)
   assert.match(text, /\[fold\] Current session — pi · 3m ago/)
   assert.match(text, /42\.5% \/ 30%/)
   assert.match(text, /Project shared \(all sessions\) · Magic Context/)
-  assert.match(text, /Memories active/)
+  assert.match(text, /No local workspace directory or session binding named a Magic Context project\./)
+  assert.doesNotMatch(text, /Memories active/)
 })
 
-test('with no session identified the list still draws and project-wide information stays visible', async (t) => {
+test('with no session identified the list still draws and project/global information stays visible', async (t) => {
   const temp = tempDir()
   t.after(temp.cleanup)
   fixtureDb(temp.dbPath)
-  const snapshot = buildSnapshot(
-    readStatus(temp.dbPath, { now: NOW, projectPath: PROJECT }),
-    NOW,
-    { version: '0.49.132', sessions: projectSessions({ current: null }).rows ? projectSessions({ current: null }) : null }
-  )
+  const config = { execute_threshold_percentage: 30 }
+  const snapshot = buildSnapshot(readStatus(temp.dbPath, { now: NOW, config }), NOW, {
+    version: '0.49.132',
+    sessions: projectSessions({ current: null }),
+    project: readProjectStatus(temp.dbPath, PROJECT, { config }),
+    globalStatus: readGlobalStatus(temp.dbPath, { config })
+  })
   assert.equal(snapshot.session, null, 'the fixture must be the no-session state')
   const text = renderToText((await mount(snapshot)).tree())
   assert.match(text, /No session identified/)
   assert.match(text, /\[fold:closed\] Fix login bug — pi · just now/)
   assert.match(text, /\[fold:closed\] Old investigation — opencode · 2h ago/)
   assert.doesNotMatch(text, /\[current\]/)
-  // No current session status, but the project-wide Magic Context rows are still there.
+  // No current session status, but the project-wide and global Magic Context rows are still there.
   assert.doesNotMatch(text, /42\.5% \/ 30%/)
   assert.match(text, /Project shared \(all sessions\) · Magic Context/)
   assert.match(text, /Memories active/)
   assert.match(text, /Smart notes ready/)
+  assert.match(text, /Global \/ user · all projects/)
+  assert.match(text, /User Profile active {2}2/)
+  assert.match(text, /User Profile version {2}19/)
 })

@@ -16,7 +16,9 @@ import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
 import {
   PROJECT_WINDOW_DAYS,
   projectPathForSession,
+  readGlobalStatus,
   readProject,
+  readProjectStatus,
   readStatus,
   resolveDbPath
 } from '../src/mc/read.mjs'
@@ -458,7 +460,25 @@ export default async function activate(orca) {
       log(`mc: workspace ${agentLineNow}`)
     }
     const asked = ids[0] ?? null
-    const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1), projectPath })
+    const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
+    // Project and global/user data are separate reads: neither depends on the session row above.
+    const projectStatus = projectPath === null ? null : readProjectStatus(dbPath, projectPath)
+    const globalStatus = readGlobalStatus(dbPath)
+    const projectNotice =
+      projectPath === null
+        ? {
+            code: 'project-unknown',
+            message:
+              'No local workspace directory or session binding named a Magic Context project.'
+          }
+        : projectStatus === null || !projectStatus.ok
+          ? {
+              code: 'project-read-failed',
+              message:
+                `Project-shared Magic Context data for ${projectPath} could not be read` +
+                (projectStatus?.error ? `: ${projectStatus.error}.` : '.')
+            }
+          : null
     // A project read that failed proves nothing about its sessions, so the panel gets no list rather
     // than an empty one it would read as "no sessions recorded" — the failure goes to the log.
     const sessionsFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
@@ -508,7 +528,10 @@ export default async function activate(orca) {
       orcaSessionId: orcaShown,
       // A project read that fails (no `session_projects` table yet, a locked database) is reported
       // like any other failed field: those rows show as absent and the log says why, once.
-      errors: projectRead?.errors ?? []
+      errors: projectRead?.errors ?? [],
+      project: projectStatus,
+      projectNotice,
+      globalStatus
     })
 
     const line = snapshot.ok ? null : snapshot.error

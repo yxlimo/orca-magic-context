@@ -532,8 +532,27 @@ function standaloneCurrent(data) {
 }
 
 /** Project-wide Magic Context information, once at the bottom, outside every session's fold. */
+function globalBlock(data) {
+  const global = data.global
+  if (global === null || global === undefined) {
+    return null
+  }
+  return h(Stack, { gap: 'xs' }, [
+    h(Text, { muted: true, size: 'xs', weight: 'medium' }, [global.title]),
+    ...global.rows.map((row) => rowline(row)),
+    ...(global.warnings ?? []).map((warning) =>
+      h(Text, { key: warning.text, size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [
+        warning.text
+      ])
+    )
+  ])
+}
+
+/** Project-wide Magic Context information, once at the bottom, outside every session's fold. */
 function projectBlock(data) {
-  if (data.project === null || data.project === undefined) {
+  const project = data.project
+  const notice = data.projectNotice
+  if ((project === null || project === undefined) && notice === null) {
     return null
   }
   return h(Stack, { gap: 'xs' }, [
@@ -541,8 +560,11 @@ function projectBlock(data) {
     h(Text, { muted: true, size: 'xs', weight: 'medium' }, [
       'Project shared (all sessions) · Magic Context'
     ]),
-    ...data.project.rows.map((row) => rowline(row)),
-    ...data.project.warnings.map((warning) =>
+    project === null || project === undefined
+      ? h(Text, { size: 'xs', tone: 'warning' }, [notice?.message ?? 'Project-shared information is unknown.'])
+      : null,
+    ...(project?.rows ?? []).map((row) => rowline(row)),
+    ...(project?.warnings ?? []).map((warning) =>
       h(Text, { key: warning.text, size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [
         warning.text
       ])
@@ -600,6 +622,7 @@ export default function Panel() {
 
   return h(Stack, { gap: 'md' }, [
     header,
+    globalBlock(data),
     // Which session these numbers are, said out loud: "nothing here" and "the wrong conversation"
     // look the same unless the id is on screen. The source says when the host did not name it itself.
     sessionLine(data),

@@ -20,13 +20,43 @@ export function parseJsonc(text) {
   return JSON.parse(withoutComments)
 }
 
-/** The parsed config, or null when there is none or it cannot be read. */
-export function readConfig(path) {
+/**
+ * Reads the config file and keeps why it is absent, so the panel can say "not configured" or
+ * "unreadable" instead of treating both as defaults. `config` stays null unless parsing produced
+ * an object.
+ */
+export function readConfigState(path) {
+  let text
   try {
-    const text = readFileSync(path, 'utf8')
-    const parsed = parseJsonc(text)
-    return parsed !== null && typeof parsed === 'object' ? parsed : null
-  } catch {
-    return null
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { ok: false, exists: false, config: null, error: null }
+    }
+    return {
+      ok: false,
+      exists: true,
+      config: null,
+      error: error instanceof Error ? error.message : String(error)
+    }
   }
+  try {
+    const parsed = parseJsonc(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, exists: true, config: null, error: 'config is not a JSON object' }
+    }
+    return { ok: true, exists: true, config: parsed, error: null }
+  } catch (error) {
+    return {
+      ok: false,
+      exists: true,
+      config: null,
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+/** The parsed config, or null when there is no usable file. Kept for callers that only need values. */
+export function readConfig(path) {
+  return readConfigState(path).config
 }

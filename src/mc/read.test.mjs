@@ -8,7 +8,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { sessionIdsFor } from '../host-session.mjs'
 import {
   DB_RELATIVE_PATH,
+  readGlobalStatus,
   readProject,
+  readProjectStatus,
   projectPathForSession,
   readStatus,
   resolveDbPath
@@ -37,7 +39,8 @@ test('the status bar figures come from the session row', () => {
   assert.equal(status.session.contextLimit, 200_000)
   assert.equal(status.session.modelKey, 'buddy/coder-b')
   assert.equal(status.session.cacheTtl, '5m')
-  assert.equal(status.session.projectPath, PROJECT)
+  assert.equal('projectPath' in status.session, false)
+  assert.equal('project' in status, false)
 })
 
 test('every count is read from the table Magic Context keeps it in', () => {
@@ -48,9 +51,9 @@ test('every count is read from the table Magic Context keeps it in', () => {
     title: 'second',
     createdAt: 1_700_000_000_000
   })
-  assert.equal(counts.memories, 2)
+  assert.equal('memories' in counts, false, 'project memories must not be on a session read')
   assert.equal(counts.sessionNotes, 2)
-  assert.equal(counts.smartNotes, 1)
+  assert.equal('smartNotes' in counts, false, 'project smart notes must not be on a session read')
   assert.equal(counts.sessionFacts, 2)
   assert.deepEqual(counts.tags.counts, { active: 2, dropped: 1, compacted: 1 })
   assert.deepEqual(counts.tags.tokens, { active: 1_200, dropped: 2_000, compacted: 300 })
@@ -71,8 +74,8 @@ test('every count is read from the table Magic Context keeps it in', () => {
   assert.equal(counts.toolDefinitions.tokens, 4_000)
   assert.equal(counts.toolDefinitions.tools, 2)
   assert.equal(counts.toolDefinitions.model, 'coder-b')
-  assert.equal(counts.dream.tasksSucceeded, 3)
-  assert.equal(counts.dream.tasksFailed, 1)
+  assert.equal('dream' in counts, false, 'dreamer scheduling is project state, not session state')
+  assert.equal('profileVersion' in counts, false, 'the global profile version is outside the session')
 })
 
 test('an empty database is a session-less read, not a failure', () => {
@@ -132,7 +135,7 @@ test('a column this database does not have yet does not take the whole read down
   }
 })
 
-test('a session with no project row says so instead of reading zero memories', () => {
+test('the session read is independent of project bindings and carries no project fields', () => {
   const { dbPath, cleanup } = tempDir()
   try {
     fixtureDb(dbPath)
@@ -140,14 +143,18 @@ test('a session with no project row says so instead of reading zero memories', (
     db.exec('delete from session_projects')
     db.close()
     const status = readStatus(dbPath, { sessionId: SESSION })
-    assert.equal(status.session.projectPath, null)
-    assert.equal(status.session.counts.memories, null)
-    assert.equal(status.session.counts.smartNotes, null)
-    assert.equal(status.session.counts.dream, null)
-    assert.ok(
-      status.errors.some((error) => error.field === 'projectPath'),
-      'a missing project binding has to be reported'
-    )
+    assert.equal(status.ok, true)
+    assert.equal(status.errors.length, 0)
+    assert.equal(status.session.sessionId, SESSION)
+    assert.equal(status.session.counts.compartments, 2)
+    assert.equal('projectPath' in status.session, false)
+    // Project and global data are their own reads and do not need a session binding.
+    const project = readProjectStatus(dbPath, PROJECT)
+    assert.equal(project.ok, true)
+    assert.equal(project.memoriesActive, 2)
+    const global = readGlobalStatus(dbPath)
+    assert.equal(global.ok, true)
+    assert.equal(global.userProfile.activeCount, 2)
   } finally {
     cleanup()
   }
@@ -453,4 +460,71 @@ test('a session`s own project binding answers which project it belongs to', (t) 
   assert.equal(projectPathForSession(dbPath, ['not-bound', 'recent-other']), PROJECT)
   assert.equal(projectPathForSession(dbPath, ['not-bound-at-all']), null)
   assert.equal(projectPathForSession(dbPath, []), null)
+})
+
+test('the project read uses only project tables and never touches session tables', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    db.exec(
+      'drop table session_meta; drop table session_projects; drop table compartments; ' +
+        'drop table tags; drop table pending_ops; drop table historian_runs; ' +
+        'drop table session_facts; drop table dream_runs'
+    )
+    db.close()
+    const project = readProjectStatus(dbPath, PROJECT, {
+      config: { execute_threshold_percentage: 30 }
+    })
+    assert.equal(project.ok, true)
+    assert.deepEqual(project.errors, [])
+    assert.equal(project.memoriesActive, 2)
+    assert.equal(project.smartNotesReady, 1)
+    assert.equal(project.projectDocsFiles, 2)
+    assert.equal(project.projectDocsVersion, 3)
+    assert.equal(project.primersActive, 2)
+    // Dreamer state comes from task_schedule_state, not the retired dream_runs row (which was newer).
+    assert.equal(project.lastDreamerRunAt, 1_699_500_000_000)
+    assert.deepEqual(project.dreamerFailing, [{ task: 'curate', error: 'provider 429' }])
+    assert.deepEqual(project.dreamerSkipped, ['evaluate-smart-notes: smart notes disabled'])
+    assert.equal(project.dreamerBacklog, null)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the global read uses only global tables and reports the tick failure and config state', () => {
+  const { dbPath, cleanup } = tempDir()
+  try {
+    fixtureDb(dbPath)
+    const db = new DatabaseSync(dbPath)
+    db.exec(
+      'drop table session_meta; drop table session_projects; drop table compartments; ' +
+        'drop table memories; drop table notes; drop table primers; drop table project_key_files'
+    )
+    db.prepare('insert into schema_migrations_meta values (?,?)').run(
+      'dreamer_tick_last_failure',
+      JSON.stringify({ at: 1_699_600_000_000, stage: 'curate', message: 'provider 429' })
+    )
+    db.close()
+    const global = readGlobalStatus(dbPath, {
+      config: { execute_threshold_percentage: 30 }
+    })
+    assert.equal(global.ok, true)
+    assert.deepEqual(global.errors, [])
+    assert.deepEqual(global.userProfile, { activeCount: 2, version: 19 })
+    assert.deepEqual(global.tickFailure, {
+      at: 1_699_600_000_000,
+      stage: 'curate',
+      message: 'provider 429'
+    })
+    assert.deepEqual(global.config, { status: 'loaded', error: null })
+
+    const missingConfig = readGlobalStatus(dbPath, {
+      configState: { ok: false, exists: false, config: null, error: null }
+    })
+    assert.deepEqual(missingConfig.config, { status: 'missing', error: null })
+  } finally {
+    cleanup()
+  }
 })

@@ -218,46 +218,6 @@ function cacheRows(source, now) {
   return rows
 }
 
-function dreamerUnsupportedRows(source) {
-  const unsupported = source.dreamerUnsupportedTasks ?? []
-  const skipped = (source.dreamerSkipped ?? []).map((value) => ({
-    label: 'Dreamer skipped',
-    value,
-    tone: TONES.muted
-  }))
-  if (unsupported.length === 0) return skipped
-  return [
-    ...skipped,
-    {
-      label: 'Dreamer unavailable',
-      value: unsupported.join(', '),
-      tone: TONES.warning
-    }
-  ]
-}
-
-function dreamerFailureRows(source) {
-  const quotas = [...new Set((source.dreamerFailures ?? []).map((failure) => failure.task))].map(
-    (task) => ({ label: 'Dreamer failing', value: task, tone: TONES.warning })
-  )
-  quotas.push(
-    ...(source.hiddenModelSkips ?? []).map((value) => ({
-      label: 'Hidden model quota',
-      value,
-      tone: TONES.warning
-    }))
-  )
-  const failure = source.dreamerTickFailure
-  if (!failure) return quotas
-  return [
-    ...quotas,
-    {
-      label: 'Dreamer blocked',
-      value: `${failure.stage} failed ${formatRelativeTime(failure.at, source.generatedAt)}`,
-      tone: TONES.error
-    }
-  ]
-}
 
 function historyRows(source, now) {
   const rows = [
@@ -294,27 +254,7 @@ function knowledgeSections(source, now) {
  * left, odd right), a narrow one draws the same list in one column.
  */
 export function statusSections(source, now) {
-  const configSection =
-    source.configGeneration === undefined || source.configGeneration === null
-      ? []
-      : [
-          {
-            title: 'Config',
-            labelWidth: 12,
-            rows: [
-              {
-                label: 'Generation',
-                value: `${source.configGeneration} · adopted ${
-                  source.configAdoptedAt
-                    ? new Date(source.configAdoptedAt).toLocaleString()
-                    : 'unknown'
-                }`,
-                tone: TONES.muted
-              }
-            ]
-          }
-        ]
-  if (!compactionEnabled(source)) return [...knowledgeSections(source, now), ...configSection]
+  if (!compactionEnabled(source)) return knowledgeSections(source, now)
   return [
     { title: 'Tags', labelWidth: 8, rows: tagRows(source) },
     {
@@ -372,7 +312,6 @@ export function statusSections(source, now) {
     },
     { title: 'Cache TTL', labelWidth: 14, rows: cacheRows(source, now) },
     { title: 'History Compression', labelWidth: 14, rows: historyRows(source, now) },
-    ...configSection,
     {
       title: 'Memory',
       labelWidth: 9,
@@ -463,10 +402,20 @@ export function buildStatusView(source, { now = Date.now(), version = '' } = {})
 export function buildProjectView(project, { now = Date.now() } = {}) {
   if (project === null || project === undefined) return null
   const countText = (value) => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '—')
+  const docsValue = (() => {
+    const files = project.projectDocsFiles
+    const version = project.projectDocsVersion
+    if (typeof files !== 'number' && typeof version !== 'number') return '—'
+    const filesText = typeof files === 'number' && Number.isFinite(files) ? `${files} files` : '— files'
+    const versionText = typeof version === 'number' && Number.isFinite(version) ? `v${version}` : 'v—'
+    return `${filesText} · ${versionText}`
+  })()
   const rows = [
     { label: 'Project', value: typeof project.projectPath === 'string' ? project.projectPath : '—', tone: TONES.muted },
-    { label: 'Memories active', value: countText(project.memoryCount), tone: TONES.accent },
-    { label: 'Smart notes ready', value: countText(project.readySmartNoteCount), tone: TONES.muted },
+    { label: 'Memories active', value: countText(project.memoriesActive), tone: TONES.accent },
+    { label: 'Smart notes ready', value: countText(project.smartNotesReady), tone: TONES.muted },
+    { label: 'Project docs', value: docsValue, tone: TONES.muted },
+    { label: 'Primers active', value: countText(project.primersActive), tone: TONES.muted },
     {
       label: 'Dreamer last run',
       value:
@@ -476,22 +425,80 @@ export function buildProjectView(project, { now = Date.now() } = {}) {
       tone: TONES.muted
     }
   ]
-  const failures = Array.isArray(project.dreamerFailures) ? project.dreamerFailures : []
-  for (const failure of failures) {
-    if (failure !== null && typeof failure === 'object' && typeof failure.task === 'string') {
-      rows.push({ label: 'Dreamer failing', value: failure.task, tone: TONES.warning })
+  const failures = project.dreamerFailing
+  if (failures === null || failures === undefined) {
+    rows.push({ label: 'Dreamer failing', value: '—', tone: TONES.muted })
+  } else if (failures.length === 0) {
+    rows.push({ label: 'Dreamer failing', value: 'none', tone: TONES.muted })
+  } else {
+    for (const failure of failures) {
+      if (failure !== null && typeof failure === 'object' && typeof failure.task === 'string') {
+        rows.push({ label: 'Dreamer failing', value: failure.task, tone: TONES.warning })
+      }
     }
   }
+  const skipped = project.dreamerSkipped
+  if (skipped === null || skipped === undefined) {
+    rows.push({ label: 'Dreamer skipped', value: '—', tone: TONES.muted })
+  } else if (skipped.length === 0) {
+    rows.push({ label: 'Dreamer skipped', value: 'none', tone: TONES.muted })
+  } else {
+    for (const item of skipped) {
+      if (typeof item === 'string' && item !== '') {
+        rows.push({ label: 'Dreamer skipped', value: item, tone: TONES.muted })
+      }
+    }
+  }
+  rows.push({ label: 'Dreamer backlog', value: countText(project.dreamerBacklog), tone: TONES.muted })
   const warnings =
-    failures.length === 0
-      ? []
-      : [
+    Array.isArray(failures) && failures.length > 0
+      ? [
           {
             text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
             tone: 'warning'
           }
         ]
+      : []
   return { projectPath: project.projectPath ?? null, rows, warnings }
+}
+
+/** Global/user information, drawn once outside both the session folds and the project card. */
+export function buildGlobalView(globalStatus, { now = Date.now() } = {}) {
+  if (globalStatus === null || globalStatus === undefined || !globalStatus.ok) return null
+  const countText = (value) => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '—')
+  const config = globalStatus.config ?? { status: 'missing', error: null }
+  const configValue =
+    config.status === 'loaded'
+      ? 'loaded'
+      : config.status === 'missing'
+        ? 'not configured (built-in defaults)'
+        : `unreadable: ${config.error ?? 'parse failed'}`
+  const rows = [
+    {
+      label: 'User Profile active',
+      value: countText(globalStatus.userProfile?.activeCount),
+      tone: TONES.accent
+    },
+    {
+      label: 'User Profile version',
+      value: countText(globalStatus.userProfile?.version),
+      tone: TONES.muted
+    },
+    {
+      label: 'Config',
+      value: configValue,
+      tone: config.status === 'error' ? TONES.warning : TONES.muted
+    }
+  ]
+  const tick = globalStatus.tickFailure
+  if (tick !== null && tick !== undefined) {
+    rows.push({
+      label: 'Dreamer blocked',
+      value: `${tick.stage} failed ${formatRelativeTime(tick.at, now)}`,
+      tone: TONES.error
+    })
+  }
+  return { title: 'Global / user · all projects', rows, warnings: [] }
 }
 /** A row of the view, laid out as Magic Context prints it: label column, value flush right. */
 export function formatRowText(row, labelWidth, width) {

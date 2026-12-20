@@ -62,9 +62,15 @@ export type View = {
   sections: Section[]
   warnings: Warning[]
 }
-/** Project-wide Magic Context information, shared by every session in the project. */
 export type ProjectView = {
   projectPath: string | null
+  rows: StatusRow[]
+  warnings: Warning[]
+}
+
+/** Global / user Magic Context information, outside both session folds and the project card. */
+export type GlobalView = {
+  title: string
   rows: StatusRow[]
   warnings: Warning[]
 }
@@ -85,7 +91,6 @@ export type Snapshot = {
   session: {
     shortId: string
     harness: string
-    projectPath: string | null
     lastResponseAge: string
     contextPercent: number
     contextLabel: string
@@ -102,8 +107,12 @@ export type Snapshot = {
   notice: { code: string; message: string } | null
   /** The status view the panel draws; null when there is no session to describe. */
   view: View | null
+  /** Global/user Magic Context rows drawn outside both the session folds and the project card. */
+  global: GlobalView | null
   /** Project-wide Magic Context rows drawn once at the bottom, outside every session fold. */
   project: ProjectView | null
+  /** Why the project card is absent when a project path was expected (unknown project or failed read). */
+  projectNotice: { code: string; message: string } | null
   /**
    * The sessions Magic Context holds for this workspace's project (from the database's
    * `session_projects` binding to the workspace's directory), with the one on screen marked. Null

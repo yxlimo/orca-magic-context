@@ -12,7 +12,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { buildSource, dreamerFailuresFor, readMagicContextConfig } from './source.mjs'
+import {
+  buildSource,
+  readMagicContextConfig,
+  readMagicContextConfigState
+} from './source.mjs'
 
 /** Where Magic Context keeps its database, relative to the home directory. */
 export const DB_RELATIVE_PATH = '.local/share/cortexkit/magic-context/context.db'
@@ -198,7 +202,47 @@ function attempt(errors, field, fallback, read) {
   }
 }
 
-function readCounts(db, sessionId, projectPath, errors) {
+function toolDefinitionsFor(db, modelKey) {
+  // The measurement table is global and keyed by provider/model/agent. Attribution to a session is
+  // only legitimate when the session's observed model matches a measured route; with no match the
+  // session's Tool Defs cost is unknown (null), never another model's newest row.
+  if (typeof modelKey !== 'string' || modelKey === '') return null
+  const slash = modelKey.indexOf('/')
+  if (slash <= 0 || slash === modelKey.length - 1) return null
+  const provider = modelKey.slice(0, slash)
+  const model = modelKey.slice(slash + 1)
+  const newest = db
+    .prepare(
+      `select provider_id, model_id, agent_name, max(recorded_at) as at
+         from tool_definition_measurements
+        where provider_id = ? and model_id = ?
+        group by provider_id, model_id, agent_name
+        order by at desc limit 1`
+    )
+    .get(provider, model)
+  if (!newest) return null
+  const sum = db
+    .prepare(
+      `select count(*) as tools, coalesce(sum(token_count), 0) as tokens
+         from tool_definition_measurements
+        where provider_id = ? and model_id = ? and agent_name = ?`
+    )
+    .get(newest.provider_id, newest.model_id, newest.agent_name)
+  return {
+    provider: String(newest.provider_id ?? ''),
+    model: String(newest.model_id ?? ''),
+    agent: String(newest.agent_name ?? ''),
+    tools: sum?.tools ?? 0,
+    tokens: sum?.tokens ?? 0,
+    recordedAt: newest.at ?? 0
+  }
+}
+
+/**
+ * Session-scoped counts only. Project counts (memories, smart notes, dreamer), global user-profile
+ * state, and config/runtime diagnostics are read by `readProjectStatus` / `readGlobalStatus`.
+ */
+function readCounts(db, sessionId, modelKey, errors) {
   const counts = {}
 
   counts.compartments = attempt(errors, 'compartments', null, () => {
@@ -216,14 +260,6 @@ function readCounts(db, sessionId, projectPath, errors) {
     }
     return { sequence: row.sequence ?? 0, title: row.title ?? '', createdAt: row.created_at ?? 0 }
   })
-  counts.memories = projectPath
-    ? attempt(errors, 'memories', null, () => {
-        const row = db
-          .prepare("select count(*) as count from memories where project_path = ? and status = 'active'")
-          .get(projectPath)
-        return row?.count ?? 0
-      })
-    : null
   counts.sessionNotes = attempt(errors, 'sessionNotes', null, () => {
     const row = db
       .prepare(
@@ -232,28 +268,9 @@ function readCounts(db, sessionId, projectPath, errors) {
       .get(sessionId)
     return row?.count ?? 0
   })
-  counts.smartNotes = projectPath
-    ? attempt(errors, 'smartNotes', null, () => {
-        const row = db
-          .prepare(
-            "select count(*) as count from notes where project_path = ? and type = 'smart' and status = 'ready'"
-          )
-          .get(projectPath)
-        return row?.count ?? 0
-      })
-    : null
   counts.sessionFacts = attempt(errors, 'sessionFacts', null, () => {
     const row = db.prepare('select count(*) as count from session_facts where session_id = ?').get(sessionId)
     return row?.count ?? 0
-  })
-  // The user-profile block is measured in Magic Context's own process, so its token count is not
-  // stored anywhere. Its *version* is: the project's current one, and the one the cached m0 was
-  // built from, so a stale profile block is visible from the database alone.
-  counts.profileVersion = attempt(errors, 'profileVersion', null, () => {
-    const row = db
-      .prepare('select project_user_profile_version from project_state where project_path = ?')
-      .get(GLOBAL_PROFILE_PROJECT_PATH)
-    return row?.project_user_profile_version ?? null
   })
 
   // Tags are every message part Magic Context numbered: `dropped` ones are what reductions took out
@@ -288,15 +305,6 @@ function readCounts(db, sessionId, projectPath, errors) {
       .get(sessionId)
     return row?.bytes ?? 0
   })
-  counts.lastDreamerRunAt = projectPath
-    ? attempt(errors, 'lastDreamerRunAt', null, () => {
-        const row = db
-          .prepare('select max(finished_at) as at from dream_runs where project_path = ?')
-          .get(projectPath)
-        return row?.at ?? null
-      })
-    : null
-
 
   counts.pendingOps = attempt(errors, 'pendingOps', null, () => {
     const rows = db
@@ -337,88 +345,16 @@ function readCounts(db, sessionId, projectPath, errors) {
     }
   })
 
-  // Tool schema cost is measured globally by Magic Context's own hook, keyed by provider/model/agent;
-  // the newest measurement group is the one the next request will pay.
-  counts.toolDefinitions = attempt(errors, 'toolDefinitions', null, () => {
-    const newest = db
-      .prepare(
-        'select provider_id, model_id, agent_name, max(recorded_at) as at from tool_definition_measurements group by provider_id, model_id, agent_name order by at desc limit 1'
-      )
-      .get()
-    if (!newest) {
-      return null
-    }
-    const sum = db
-      .prepare(
-        'select count(*) as tools, coalesce(sum(token_count), 0) as tokens from tool_definition_measurements where provider_id = ? and model_id = ? and agent_name = ?'
-      )
-      .get(newest.provider_id, newest.model_id, newest.agent_name)
-    return {
-      provider: String(newest.provider_id ?? ''),
-      model: String(newest.model_id ?? ''),
-      agent: String(newest.agent_name ?? ''),
-      tools: sum?.tools ?? 0,
-      tokens: sum?.tokens ?? 0,
-      recordedAt: newest.at ?? 0
-    }
-  })
-
-  counts.dream = projectPath
-    ? attempt(errors, 'dream', null, () => {
-        const row = db
-          .prepare(
-            'select started_at, finished_at, tasks_succeeded, tasks_failed, smart_notes_surfaced, smart_notes_pending from dream_runs where project_path = ? order by finished_at desc limit 1'
-          )
-          .get(projectPath)
-        return row
-          ? {
-              startedAt: row.started_at ?? 0,
-              finishedAt: row.finished_at ?? 0,
-              tasksSucceeded: row.tasks_succeeded ?? 0,
-              tasksFailed: row.tasks_failed ?? 0,
-              smartNotesSurfaced: row.smart_notes_surfaced ?? 0,
-              smartNotesPending: row.smart_notes_pending ?? 0
-            }
-          : null
-      })
-    : null
+  counts.toolDefinitions = attempt(errors, 'toolDefinitions', null, () =>
+    toolDefinitionsFor(db, modelKey)
+  )
 
   return counts
 }
 
 /**
- * The project-wide facts Magic Context keeps for every session of one project. Read this way when
- * there is no session row (the workspace still names the project): project shared numbers do not
- * depend on picking a conversation.
- */
-function readProjectShared(db, projectPath, errors) {
-  if (typeof projectPath !== 'string' || projectPath === '') {
-    return null
-  }
-  return {
-    projectPath,
-    memoryCount: attempt(errors, 'memories', null, () => {
-      const row = db
-        .prepare("select count(*) as count from memories where project_path = ? and status = 'active'")
-        .get(projectPath)
-      return row?.count ?? 0
-    }),
-    readySmartNoteCount: attempt(errors, 'smartNotes', null, () => {
-      const row = db
-        .prepare("select count(*) as count from notes where project_path = ? and type = 'smart' and status = 'ready'")
-        .get(projectPath)
-      return row?.count ?? 0
-    }),
-    lastDreamerRunAt: attempt(errors, 'lastDreamerRunAt', null, () => {
-      const row = db.prepare('select max(finished_at) as at from dream_runs where project_path = ?').get(projectPath)
-      return row?.at ?? null
-    }),
-    dreamerFailures: attempt(errors, 'dreamerFailures', null, () => dreamerFailuresFor(db, projectPath))
-  }
-}
-
-/**
- * One read of the database as plain data: no formatting, no settings. A missing or unreadable
+ * One session-scoped read: the session row, its own counts, and the session-scoped view source.
+ * Nothing here looks up or computes a project or global/user field. A missing or unreadable
  * database returns `{ ok: false }` rather than throwing, because the panel shows the failure.
  * `options.sessionId` is the session the host identified, and `options.aliases` the other forms of
  * that same id (pi reports a transcript path where this table stores the id inside the name); see
@@ -459,25 +395,12 @@ export function readStatus(path, options = {}) {
         session: null,
         reason,
         footprint: readFootprint(db, named, errors),
-        project: readProjectShared(db, options.projectPath, errors),
         errors
       }
     }
 
     const sessionId = session.session_id
-    const project = attempt(errors, 'projectPath', null, () =>
-      db.prepare('select project_path from session_projects where session_id = ?').get(sessionId)
-    )
-    const projectPath = project?.project_path ?? null
-    if (projectPath === null) {
-      // Memory and smart-note counts are per project: without the binding they read 0 for a reason
-      // the panel has to state, or it looks like this project has no memories at all.
-      errors.push({
-        field: 'projectPath',
-        message: 'no session_projects row for this session, so project-scoped counts are unavailable'
-      })
-    }
-
+    const modelKey = session.last_observed_model_key || null
     const result = {
       ok: true,
       dbPath: path,
@@ -492,7 +415,7 @@ export function readStatus(path, options = {}) {
         usagePercentage: session.last_context_percentage ?? 0,
         contextLimit: session.detected_context_limit ?? 0,
         contextLimitProvenance: session.detected_context_limit_provenance || null,
-        modelKey: session.last_observed_model_key || null,
+        modelKey,
         systemPromptTokens: session.system_prompt_tokens ?? 0,
         conversationTokens: session.conversation_tokens ?? 0,
         toolCallTokens: session.tool_call_tokens ?? 0,
@@ -507,37 +430,21 @@ export function readStatus(path, options = {}) {
         historianFailureCount: session.historian_failure_count ?? 0,
         historianLastFailureAt: session.historian_last_failure_at ?? 0,
         historianLastError: session.historian_last_error || null,
-        /** The m0 build's user-profile version: older than the project's means the block is stale. */
+        /** The m0 build's user-profile version: a session-frozen value, not the global version. */
         cachedProfileVersion: session.cached_m0_project_user_profile_version ?? null,
         lastTransformError: session.last_transform_error || null,
-        projectPath,
-        counts: readCounts(db, sessionId, projectPath, errors)
+        counts: readCounts(db, sessionId, modelKey, errors)
       }
     }
-    // The status view's input is assembled here, while the connection is open: the dreamer's failed
-    // tasks and the m[0] token attribution are both read from this database.
+    // The session view's input is assembled while the connection is open: the m[0] token attribution
+    // and session counts come from this database. Project/global data is read separately.
     result.source = buildSource({
-      db,
       row: session,
       counts: result.session.counts,
       storageDir: dirname(path),
-      projectPath,
       config: options.config ?? readMagicContextConfig(),
       now: options.now ?? Date.now()
     })
-    // Project-wide data is shared by every session of this project; it is not a session's own row.
-    // Kept beside the status so the panel can draw it once at the bottom instead of repeating it
-    // inside each session's fold.
-    result.project =
-      projectPath === null
-        ? null
-        : {
-            projectPath,
-            memoryCount: result.session.counts.memories,
-            readySmartNoteCount: result.session.counts.smartNotes,
-            lastDreamerRunAt: result.session.counts.lastDreamerRunAt,
-            dreamerFailures: result.source.dreamerFailures
-          }
     return result
   } catch (error) {
     return {
@@ -555,6 +462,208 @@ export function readStatus(path, options = {}) {
   }
 }
 
+/** Reserved sentinel path Magic Context uses for its global user profile. */
+const GLOBAL_TICK_FAILURE_KEY = 'dreamer_tick_last_failure'
+
+function parseTickFailure(value) {
+  if (typeof value !== 'string' || value === '') return null
+  try {
+    const parsed = JSON.parse(value)
+    if (parsed === null || typeof parsed !== 'object') return null
+    if (typeof parsed.at !== 'number' || !Number.isFinite(parsed.at)) return null
+    if (typeof parsed.stage !== 'string' || typeof parsed.message !== 'string') return null
+    return { at: parsed.at, stage: parsed.stage, message: parsed.message }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Project-scoped read. It only needs a project path; it never opens a session, looks up
+ * `session_projects`, or touches session defaults. A missing table leaves its field `null` (the
+ * panel prints a dash and the log names the failure), never a fabricated zero.
+ */
+export function readProjectStatus(path, projectPath, options = {}) {
+  if (typeof projectPath !== 'string' || projectPath === '') {
+    return null
+  }
+  let db = null
+  const errors = []
+  try {
+    db = openReadOnly(path)
+    const config = options.config ?? readMagicContextConfig()
+    const smartNotesEnabled = config?.smart_notes?.enabled !== false
+    const trackableTask = (task) => smartNotesEnabled || task !== 'evaluate-smart-notes'
+    const scheduleRows = attempt(errors, 'dreamerSchedule', null, () =>
+      db
+        .prepare(
+          'select task, last_run_at, last_status, last_error from task_schedule_state where project_path = ? order by task'
+        )
+        .all(projectPath)
+    )
+    const lastDreamerRunAt =
+      scheduleRows === null
+        ? null
+        : scheduleRows.reduce((latest, row) => {
+            const at = Number(row.last_run_at ?? 0)
+            return Number.isFinite(at) && at > latest ? at : latest
+          }, 0) || null
+    const dreamerFailing =
+      scheduleRows === null
+        ? null
+        : scheduleRows
+            .filter(
+              (row) =>
+                trackableTask(String(row.task ?? '')) &&
+                row.last_status === 'failed' &&
+                typeof row.last_error === 'string' &&
+                row.last_error !== ''
+            )
+            .map((row) => ({ task: String(row.task ?? ''), error: row.last_error }))
+    const dreamerSkipped =
+      scheduleRows === null
+        ? null
+        : scheduleRows
+            .filter(
+              (row) =>
+                trackableTask(String(row.task ?? '')) &&
+                row.last_status === 'skipped' &&
+                typeof row.last_error === 'string' &&
+                row.last_error !== ''
+            )
+            .map((row) => `${row.task}: ${row.last_error}`)
+
+    return {
+      ok: true,
+      dbPath: path,
+      projectPath,
+      errors,
+      memoriesActive: attempt(errors, 'memories', null, () => {
+        const row = db
+          .prepare("select count(*) as count from memories where project_path = ? and status = 'active'")
+          .get(projectPath)
+        return row?.count ?? 0
+      }),
+      smartNotesReady: attempt(errors, 'smartNotes', null, () => {
+        const row = db
+          .prepare("select count(*) as count from notes where project_path = ? and type = 'smart' and status = 'ready'")
+          .get(projectPath)
+        return row?.count ?? 0
+      }),
+      projectDocsFiles: attempt(errors, 'projectDocs', null, () => {
+        const row = db
+          .prepare('select count(*) as count from project_key_files where project_path = ?')
+          .get(projectPath)
+        return row?.count ?? 0
+      }),
+      projectDocsVersion: attempt(errors, 'projectDocsVersion', null, () => {
+        const row = db
+          .prepare('select version from project_key_files_version where project_path = ?')
+          .get(projectPath)
+        return row ? Number(row.version ?? 0) : null
+      }),
+      primersActive: attempt(errors, 'primers', null, () => {
+        const row = db
+          .prepare("select count(*) as count from primers where project_path = ? and status = 'active'")
+          .get(projectPath)
+        return row?.count ?? 0
+      }),
+      lastDreamerRunAt,
+      dreamerFailing,
+      dreamerSkipped,
+      // Dreamer backlog is a runtime task-gate computation (it spans many tables/config scopes), not
+      // a stored column. The DB-only read reports unknown rather than inventing a count.
+      dreamerBacklog: null
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    errors.push({ field: 'projectShared', message })
+    return {
+      ok: false,
+      dbPath: path,
+      projectPath,
+      errors,
+      error: message
+    }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // The connection is going out of scope either way.
+    }
+  }
+}
+
+/**
+ * Global / user / runtime read. These values have no project or session key: the user profile is
+ * global (`project_state.__global__`), user-profile rows are `user_memories`, the maintenance tick
+ * failure is process-shared, and config state comes from the user config file.
+ */
+export function readGlobalStatus(path, options = {}) {
+  const configState =
+    options.configState ??
+    (options.config !== undefined
+      ? { ok: true, exists: true, config: options.config, error: null }
+      : readMagicContextConfigState())
+  const config = configState.ok
+    ? { status: 'loaded', error: null }
+    : configState.exists
+      ? { status: 'error', error: configState.error ?? 'config could not be read' }
+      : { status: 'missing', error: null }
+  let db = null
+  const errors = []
+  try {
+    db = openReadOnly(path)
+    const activeCount = attempt(errors, 'userProfileActive', null, () => {
+      const row = db
+        .prepare("select count(*) as count from user_memories where status = 'active'")
+        .get()
+      return row?.count ?? 0
+    })
+    const version = attempt(errors, 'userProfileVersion', null, () => {
+      const row = db
+        .prepare('select project_user_profile_version from project_state where project_path = ?')
+        .get(GLOBAL_PROFILE_PROJECT_PATH)
+      return row ? Number(row.project_user_profile_version ?? 0) : null
+    })
+    const tickFailure = attempt(errors, 'dreamerTickFailure', null, () => {
+      const hasTable = db
+        .prepare("select 1 from sqlite_master where type = 'table' and name = 'schema_migrations_meta'")
+        .get()
+      if (!hasTable) return null
+      const row = db
+        .prepare('select value from schema_migrations_meta where key = ?')
+        .get(GLOBAL_TICK_FAILURE_KEY)
+      return parseTickFailure(row?.value)
+    })
+    return {
+      ok: true,
+      dbPath: path,
+      errors,
+      config,
+      userProfile: { activeCount, version },
+      tickFailure
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    errors.push({ field: 'globalStatus', message })
+    return {
+      ok: false,
+      dbPath: path,
+      errors,
+      error: message,
+      config,
+      userProfile: { activeCount: null, version: null },
+      tickFailure: null
+    }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // The connection is going out of scope either way.
+    }
+  }
+}
 /** How far back the project's session list looks: older sessions would bury the live ones. */
 export const PROJECT_WINDOW_DAYS = 7
 /** The most session rows one project list hands the panel; `total` carries how many were left out. */
