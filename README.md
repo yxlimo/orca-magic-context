@@ -203,7 +203,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 154/154 测试与真实库渲染；1.4.308（Windows）复核过 `34ab928` 与 `e44a3f5`：当时 151/151、面板 shot `errors=[]`、作用域拆分后的行与数值正确，`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效；本轮切项目修复后的 154/154 只在 Linux 跑过，Windows 1.4.308 尚未复核。1.4.259–1.4.294 没有跑过。**
+跑过 154/154 测试与真实库渲染；1.4.308（Windows）复核过 `34ab928`、`e44a3f5` 与 `f2e4590`：最新 154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。
