@@ -25,6 +25,7 @@ import {
 } from '../src/mc/read.mjs'
 import { assembleRemotePanel, queryParams } from '../src/mc/query.mjs'
 import { createRemoteReader } from '../src/remote/session.mjs'
+import { createRemoteWorkspaceLookup } from '../src/remote/workspace-lookup.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
 import { buildSessionDetail, buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
@@ -97,7 +98,9 @@ export default async function activate(orca, options = {}) {
 
   /** The remote reader: one terminal per remote host, speaking the read plan in `mc/query.mjs`. */
   const remote = options.remote ?? createRemoteReader({ log })
-
+  /** Resolves a workspace the plugin host's local `workspace.list` does not carry (a paired environment). */
+  const workspaceLookup = options.workspaceLookup ?? createRemoteWorkspaceLookup({ log })
+  let lookupTrouble = null
   /**
    * One host method call. The worker's `orca` has no `statusBar` or `agents` member — the whole host
    * surface is reached through `orca.host.call(name, params)`, and `has` says whether this Orca
@@ -488,12 +491,34 @@ export default async function activate(orca, options = {}) {
     // machine does not list) leaves the project unknown for now.
     // A row on another host (`ssh:…` / `runtime:…`) has a path this machine cannot turn into an
     // identity: only a local row (`hostId` `local` or null, the older hostless form) is used.
-    const projectRow =
+    let projectRow =
       projectWorkspaceId === null
         ? undefined
         : (Array.isArray(workspaceList?.workspaces) ? workspaceList.workspaces : []).find(
             (row) => typeof row?.id === 'string' && row.id === projectWorkspaceId
           )
+    // This plugin host's `workspace.list` only carries its own local catalog, so a workspace on a
+    // paired environment is missing from it even when `workspace.readContext` names it. The Orca CLI
+    // asks each saved environment for its worktree list; those rows carry the `runtime:<environment>`
+    // host id and remote directory the remote reader needs. A local row always wins when present.
+    if (projectRow === undefined && projectWorkspaceId !== null) {
+      try {
+        const remoteRow = await workspaceLookup.find({
+          workspaceId: projectWorkspaceId,
+          branch: hint.branch ?? focusedBranch,
+          displayName: hint.displayName ?? focusedDisplayName
+        })
+        if (remoteRow) {
+          projectRow = remoteRow
+        }
+      } catch (error) {
+        const line = `mc: remote workspace lookup failed — ${error instanceof Error ? error.message : String(error)}`
+        if (lookupTrouble !== line) {
+          lookupTrouble = line
+          log(line)
+        }
+      }
+    }
     const projectHostId =
       typeof projectRow?.hostId === 'string' && projectRow.hostId !== '' ? projectRow.hostId : null
     const localRow = projectHostId === null || projectHostId === 'local'

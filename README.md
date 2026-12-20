@@ -125,6 +125,10 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
   状态栏、轮询和切项目都走远端读；远端读失败时面板写 `project-read-failed` 并带上远端错误，**不会**退回读本地库。
 - 远端工作区的原始 id 可能被 Orca 从面板事件里剥成 `null`：worker 用面板报告的分支名和显示名与
   `workspace.readContext` 的聚焦工作区匹配来认出它；标签不匹配就保持 `project-unknown`，不借用本机聚焦工作区。
+- 本机插件宿主的 `workspace.list` 只列本机目录，配对环境（`runtime:<id>`）的工作区常常不在里面：这时 worker 用 Orca CLI
+  `environment list --json` 和每个环境的 `worktree list --environment <id> --limit 10000 --json` 找到对应工作区（先按
+  `workspace.readContext` 的 id，其次按 `branch`/`displayName`，只在唯一匹配时采用），用 `runtime:<环境 id>` 作为 host 交给远端读；
+  结果缓存 60 秒。`workspace.list` 有行时照旧优先、不查 CLI；查不到保持 `project-unknown`，不借用别的工作区。
 - 远端会话标题仍可能写 `Untitled session`：`agent.listSessions` 只列本机历史，远端 DB 里没有标题列。
   面板没有工作区 id 时，远端选择只在本次运行内有效（不写 `storage:own`）。
 
@@ -145,7 +149,7 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
   `workspace.readContext` 当前聚焦工作区：这样即使 `workspace.changed` 没到、或原始 workspaceId 被 Orca 从帧里剥掉，
   也能发现切了项目。每次 `workspace.changed` 都按工作区报告重读，并显式发 `workspaceId: null` / `sessionId: null`
   清掉旧工作区和旧事件会话。会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）；面板不知道自己的
-  workspace id 时（例如 `workspace.changed` 报来 `workspaceId: null` 且没有本机终端），worker 先看 `workspace.list` 里这个 id 是否属于别的 host（`ssh:` / `runtime:`）：是就用远端只读 helper 读那台的库；如果原始 id 被剥掉、连 id 都没有，就用面板报告的分支名/显示名和聚焦工作区匹配，匹配上才算同一个工作区，匹配不上保持 `project-unknown`，不跟随本机聚焦工作区、也不借用别的 workspace 的活跃 session。只有面板还没收到任何工作区报告时，worker 才用 `workspace.readContext` 的聚焦工作区 id 回退解析项目。
+  workspace id 时（例如 `workspace.changed` 报来 `workspaceId: null` 且没有本机终端），worker 先看 `workspace.list` 里这个 id 是否属于别的 host（`ssh:` / `runtime:`）：是就用远端只读 helper 读那台的库；如果原始 id 被剥掉、连 id 都没有，就用面板报告的分支名/显示名和聚焦工作区匹配，匹配上才算同一个工作区，匹配不上保持 `project-unknown`，不跟随本机聚焦工作区、也不借用别的 workspace 的活跃 session。只有面板还没收到任何工作区报告时，worker 才用 `workspace.readContext` 的聚焦工作区 id 回退解析项目；这个 id 在 `workspace.list` 里找不到本机行时，再用 Orca CLI 查配对环境的工作区（见「远程工作区」），查不到仍保持 `project-unknown`。
 - `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 > 聚焦工作区）。面板点名工作区时只问本工作区；面板未报告工作区，或聚焦工作区与面板的终端/工作区 id 吻合时才多问一次聚焦工作区，都是本地调用，不读库。
 - `history:read` 用来调 `agent.listSessions` 给项目里的历史会话补标题（Host API 1.9，需 orca 1.4.259 起）；
   被拒绝时列表仍然显示，只是没标题的会话写成 `Untitled session`。
@@ -212,7 +216,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 154/154 测试与真实库渲染；1.4.308（Windows）复核过 `34ab928`、`e44a3f5` 与 `f2e4590`：最新 154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。1.4.259–1.4.294 没有跑过。**
+跑过 195/195 测试与真实库渲染；1.4.308（Windows）最近复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端 workspace 的 CLI 解析回退（本地 195/195），Windows 1.4.308 待复核。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

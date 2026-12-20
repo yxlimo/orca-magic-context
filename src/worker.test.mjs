@@ -1376,6 +1376,202 @@ function remoteAnswer(dbPath, projectPath, { version = '0.50.1' } = {}) {
   }
 }
 
+test('a paired-environment workspace missing from workspace.list is resolved through the Orca CLI lookup', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const RAW_ID = 'cb7d4d24-4189-43ee-bc81-6ddf346acfc7::/home/shay/projects/agentfacade'
+    const ENV_ID = '94479a73-6977-481c-a841-2954f35e65d5'
+    const lookupCalls = []
+    const workspaceLookup = {
+      find: async (query) => {
+        lookupCalls.push(query)
+        return {
+          id: `identity:wt2:remote:${ENV_ID}`,
+          rawId: RAW_ID,
+          identityKey: `wt2:remote:${ENV_ID}`,
+          kind: 'worktree',
+          name: 'agentfacade: main',
+          displayName: 'agentfacade: main',
+          path: '/home/shay/projects/agentfacade',
+          branch: 'main',
+          hostId: `runtime:${ENV_ID}`,
+          environmentId: ENV_ID
+        }
+      }
+    }
+    const calls = []
+    const remote = {
+      readRemote: async (options) => {
+        calls.push(options)
+        return remoteAnswer(remoteDb.dbPath, 'git:remote-project')
+      },
+      closeAll: async () => {}
+    }
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath },
+      workspaces: [
+        {
+          id: 'folder:local-research',
+          path: '/home/shay/research',
+          hostId: 'local',
+          kind: 'folder',
+          name: 'research',
+          branch: 'main'
+        }
+      ],
+      workspaceContext: {
+        workspaceId: RAW_ID,
+        branch: 'main',
+        displayName: 'agentfacade',
+        terminals: []
+      },
+      agents: []
+    })
+    await activate(orca, { remote, workspaceLookup })
+    calls.length = 0
+    lookupCalls.length = 0
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      {
+        workspaceId: null,
+        terminalIds: [],
+        sessionId: null,
+        branch: 'main',
+        displayName: 'agentfacade'
+      },
+      panelContext
+    )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session, null, 'no session is identified without an agent signal')
+    assert.equal(snapshot.projectNotice, null)
+    assert.equal(
+      snapshot.project.rows.find((row) => row.label === 'Project').value,
+      'git:remote-project'
+    )
+    assert.equal(snapshot.sessions.rows.length, 1)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].hostId, `runtime:${ENV_ID}`)
+    assert.equal(calls[0].workspaceId, RAW_ID)
+    assert.equal(calls[0].workspacePath, '/home/shay/projects/agentfacade')
+    assert.equal(lookupCalls.length, 1)
+    assert.equal(lookupCalls[0].workspaceId, RAW_ID)
+    assert.equal(lookupCalls[0].branch, 'main')
+    assert.equal(lookupCalls[0].displayName, 'agentfacade')
+  } finally {
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('a workspace.list row wins, so the CLI lookup is not consulted for a known workspace', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const lookupCalls = []
+    const workspaceLookup = {
+      find: async (query) => {
+        lookupCalls.push(query)
+        return null
+      }
+    }
+    const calls = []
+    const remote = {
+      readRemote: async (options) => {
+        calls.push(options)
+        return remoteAnswer(remoteDb.dbPath, 'git:remote-project')
+      },
+      closeAll: async () => {}
+    }
+    const orca = remoteOrca({ dbPath: local.dbPath, remote })
+    await activate(orca, { remote, workspaceLookup })
+    lookupCalls.length = 0
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.projectNotice, null)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].hostId, 'ssh:nas-1')
+    assert.equal(lookupCalls.length, 0)
+  } finally {
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('an unresolved remote workspace stays unknown when the CLI lookup finds no match', async () => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  const RAW_ID = 'cb7d4d24-4189-43ee-bc81-6ddf346acfc7::/home/shay/projects/agentfacade'
+  const lookupCalls = []
+  const workspaceLookup = {
+    find: async (query) => {
+      lookupCalls.push(query)
+      return null
+    }
+  }
+  let remoteCalls = 0
+  const remote = {
+    readRemote: async () => {
+      remoteCalls += 1
+      return { ok: false, error: 'must not be called' }
+    },
+    closeAll: async () => {}
+  }
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [
+      {
+        id: 'folder:local-research',
+        path: '/home/shay/research',
+        hostId: 'local',
+        kind: 'folder',
+        name: 'research',
+        branch: 'main'
+      }
+    ],
+    workspaceContext: {
+      workspaceId: RAW_ID,
+      branch: 'main',
+      displayName: 'agentfacade',
+      terminals: []
+    },
+    agents: []
+  })
+  try {
+    await activate(orca, { remote, workspaceLookup })
+    lookupCalls.length = 0
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      {
+        workspaceId: null,
+        terminalIds: [],
+        sessionId: null,
+        branch: 'main',
+        displayName: 'agentfacade'
+      },
+      panelContext
+    )
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.equal(remoteCalls, 0)
+    assert.equal(lookupCalls.length, 1)
+    assert.equal(lookupCalls[0].workspaceId, RAW_ID)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
 const REMOTE_WORKSPACE = {
   id: 'folder:media',
   path: '/home/shay/projects/media-nexus',
