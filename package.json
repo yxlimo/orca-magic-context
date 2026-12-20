@@ -5,7 +5,7 @@
   "description": "Magic Context panel and status bar item for Orca",
   "type": "module",
   "scripts": {
-    "test": "node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs",
+    "test": "node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs src/remote/*.test.mjs",
     "render": "node scripts/render-panel.mjs",
     "validate": "orca plugin validate ."
   }

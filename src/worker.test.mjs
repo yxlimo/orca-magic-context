@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import activate, { deactivate } from '../worker/main.mjs'
 import { directoryIdentity } from './mc/identity.mjs'
+import { readPanelData } from './mc/query.mjs'
 import { fixtureDb, PROJECT, SESSION, tempDir } from './mc/test-fixture.mjs'
 
 /** The agent the fixture's session belongs to, as `agents.list` reports it. */
@@ -1227,21 +1228,167 @@ test('a remote workspace with its own panes stays unknown when focus is on anoth
   }
 })
 
-test('a named workspace on another host is project-unknown, not the focused local project', async (t) => {
+test('a remote worktree whose raw id Orca stripped is resolved by its reported branch and name', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const RAW_ID = '4c301d2c-7d78-4676-9254-4b433a9a752a::/home/shay/projects/media-nexus'
+    const calls = []
+    const remote = {
+      readRemote: async (options) => {
+        calls.push(options)
+        return remoteAnswer(remoteDb.dbPath, 'git:remote-project')
+      },
+      closeAll: async () => {}
+    }
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath },
+      workspaces: [
+        {
+          id: RAW_ID,
+          path: '/home/shay/projects/media-nexus',
+          hostId: 'runtime:nas-1',
+          kind: 'worktree',
+          name: 'MediaNexus',
+          branch: 'feat/strm'
+        }
+      ],
+      workspaceContext: {
+        workspaceId: RAW_ID,
+        branch: 'feat/strm',
+        displayName: 'MediaNexus',
+        terminals: []
+      },
+      agents: []
+    })
+    await activate(orca, { remote })
+    calls.length = 0
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      {
+        workspaceId: null,
+        terminalIds: [],
+        sessionId: null,
+        branch: 'feat/strm',
+        displayName: 'MediaNexus'
+      },
+      panelContext
+    )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session, null, 'no agent signal names a remote session automatically')
+    assert.deepEqual(
+      snapshot.sessions.rows.map((row) => row.id),
+      [SESSION]
+    )
+    assert.equal(
+      snapshot.project.rows.find((row) => row.label === 'Project').value,
+      'git:remote-project'
+    )
+    assert.equal(snapshot.projectNotice, null)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].hostId, 'runtime:nas-1')
+    assert.equal(calls[0].workspaceId, RAW_ID)
+    assert.equal(calls[0].workspacePath, '/home/shay/projects/media-nexus')
+
+    const picked = await orca.handlers.get('mc.select')(
+      { workspaceId: null, sessionId: SESSION },
+      panelContext
+    )
+    assert.equal(picked.session.shortId, SESSION.slice(0, 8))
+    assert.equal(calls.length, 2, 'the pick re-reads the same remote host')
+  } finally {
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('a stripped remote workspace does not borrow a focused workspace with a different label', async () => {
   const { dbPath, cleanup } = tempDir()
   fixtureDb(dbPath)
   addSession(dbPath, { sessionId: SESSION, project: PROJECT, at: Date.now() - 1000 })
+  let remoteCalls = 0
   const remote = {
-    id: 'folder:media',
-    path: '/home/shay/projects/media-nexus',
-    hostId: 'ssh:nas-1',
-    kind: 'folder',
-    name: 'MediaNexus',
-    branch: 'feat/strm'
+    readRemote: async () => {
+      remoteCalls += 1
+      return { ok: false, error: 'must not be called' }
+    },
+    closeAll: async () => {}
   }
   const orca = fakeOrca({
     settings: { dbPath },
-    workspaces: [remote],
+    workspaces: [
+      {
+        id: 'folder:research',
+        path: '/home/shay/research',
+        hostId: 'local',
+        kind: 'folder',
+        name: 'research',
+        branch: 'main'
+      }
+    ],
+    workspaceContext: {
+      workspaceId: 'folder:research',
+      branch: 'main',
+      displayName: 'research',
+      terminals: []
+    },
+    agents: []
+  })
+  try {
+    await activate(orca, { remote })
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      {
+        workspaceId: null,
+        terminalIds: [],
+        sessionId: null,
+        branch: 'feat/strm',
+        displayName: 'MediaNexus'
+      },
+      panelContext
+    )
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.project, null)
+    assert.equal(snapshot.sessions, null)
+    assert.equal(snapshot.projectNotice.code, 'project-unknown')
+    assert.equal(remoteCalls, 0, 'the local focused workspace must not be read as the remote one')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+/** A remote helper's answer built from a real local fixture database, with remote file metadata. */
+function remoteAnswer(dbPath, projectPath, { version = '0.50.1' } = {}) {
+  const panel = readPanelData(dbPath, { sessionId: SESSION, projectPath, now: Date.now() })
+  return {
+    ok: true,
+    dbPath: '/home/shay/.local/share/cortexkit/magic-context/context.db',
+    queries: panel.queries,
+    projectPath,
+    projectFrom: 'workspace',
+    files: {
+      config: { exists: false, text: null, error: null },
+      version: { exists: true, text: JSON.stringify({ version }), error: null },
+      catalog: { exists: false, text: null, error: null }
+    }
+  }
+}
+
+const REMOTE_WORKSPACE = {
+  id: 'folder:media',
+  path: '/home/shay/projects/media-nexus',
+  hostId: 'ssh:nas-1',
+  kind: 'folder',
+  name: 'MediaNexus',
+  branch: 'feat/strm'
+}
+
+function remoteOrca({ dbPath, remote }) {
+  return fakeOrca({
+    settings: { dbPath },
+    workspaces: [REMOTE_WORKSPACE],
     workspaceContext: {
       workspaceId: 'folder:research',
       branch: 'main',
@@ -1249,8 +1396,18 @@ test('a named workspace on another host is project-unknown, not the focused loca
       terminals: [{ id: 't-research' }]
     },
     agents: (params) =>
-      params.workspaceId === undefined
+      params.workspaceId === 'folder:media'
         ? [
+            {
+              terminalId: 't-remote',
+              title: 'MediaNexus',
+              agent: 'pi',
+              state: 'working',
+              stateStartedAt: 9,
+              sessionId: SESSION
+            }
+          ]
+        : [
             {
               terminalId: 't-research',
               agent: 'pi',
@@ -1259,22 +1416,80 @@ test('a named workspace on another host is project-unknown, not the focused loca
               sessionId: SESSION
             }
           ]
-        : []
   })
+}
+
+test('a named workspace on another host is read from that host, never from the local database', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
   try {
-    await activate(orca)
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const calls = []
+    const closed = []
+    const remote = {
+      readRemote: async (options) => {
+        calls.push(options)
+        return remoteAnswer(remoteDb.dbPath, 'git:remote-project')
+      },
+      closeAll: async () => {
+        closed.push(true)
+      }
+    }
+    const orca = remoteOrca({ dbPath: local.dbPath, remote })
+    await activate(orca, { remote })
     const snapshot = await orca.handlers.get('mc.refresh')(
       { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
       panelContext
     )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.view.version, 'v0.50.1')
+    assert.equal(
+      snapshot.project.rows.find((row) => row.label === 'Project').value,
+      'git:remote-project'
+    )
+    assert.equal(snapshot.sessions.rows.length, 1)
+    assert.equal(snapshot.projectNotice, null)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].hostId, 'ssh:nas-1')
+    assert.equal(calls[0].workspaceId, 'folder:media')
+    assert.equal(calls[0].workspacePath, '/home/shay/projects/media-nexus')
+    assert.equal(calls[0].params.c0, SESSION)
+    await deactivate()
+    assert.equal(closed.length, 1)
+  } finally {
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('a failed remote read is reported on the panel and never falls back to the local project', async () => {
+  const local = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    const remote = {
+      readRemote: async () => ({ ok: false, error: 'remote terminal is gone' }),
+      closeAll: async () => {}
+    }
+    const orca = remoteOrca({ dbPath: local.dbPath, remote })
+    await activate(orca, { remote })
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    assert.equal(snapshot.ok, false)
+    assert.match(snapshot.error, /remote terminal is gone/)
     assert.equal(snapshot.session, null)
     assert.equal(snapshot.project, null)
     assert.equal(snapshot.sessions, null)
-    assert.equal(snapshot.projectNotice.code, 'project-unknown')
-    assert.deepEqual(orca.agentCalls.slice(-1), [{ workspaceId: 'folder:media' }])
+    assert.equal(snapshot.projectNotice.code, 'project-read-failed')
+    assert.match(snapshot.projectNotice.message, /ssh:nas-1/)
+    assert.match(snapshot.projectNotice.message, /remote terminal is gone/)
   } finally {
     await deactivate()
-    cleanup()
+    local.cleanup()
   }
 })
 

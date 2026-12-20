@@ -14,6 +14,7 @@ import { focusedAgent } from '../src/host.mjs'
 import { sessionIdsFor } from '../src/host-session.mjs'
 import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
 import {
+  PROJECT_SESSION_LIMIT,
   PROJECT_WINDOW_DAYS,
   projectPathForSession,
   readGlobalStatus,
@@ -22,6 +23,8 @@ import {
   readStatus,
   resolveDbPath
 } from '../src/mc/read.mjs'
+import { assembleRemotePanel, queryParams } from '../src/mc/query.mjs'
+import { createRemoteReader } from '../src/remote/session.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
 import { buildSessionDetail, buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
@@ -45,7 +48,7 @@ const STALE_MS = 2000
 let teardown = null
 
 /** @type {import('orca/worker').Activate} */
-export default async function activate(orca) {
+export default async function activate(orca, options = {}) {
   /** Open panel ids, each removed when Orca aborts its request signal (the panel closed). */
   const panels = new Set()
   let snapshot = null
@@ -60,7 +63,14 @@ export default async function activate(orca) {
    * workspace id from what frames see — so the terminal list is the usable half: it names the panes
    * of the panel's own workspace and lets `agents.list` answers be checked against them.
    */
-  let hint = { workspaceId: null, sessionId: null, terminalIds: null, orcaSessionId: null }
+  let hint = {
+    workspaceId: null,
+    sessionId: null,
+    terminalIds: null,
+    orcaSessionId: null,
+    branch: null,
+    displayName: null
+  }
   /**
    * The focused workspace id `workspace.readContext` reported on the last read. Comparing it with the
    * next answer is what lets this worker notice a project switch even when `workspace.changed` never
@@ -72,6 +82,8 @@ export default async function activate(orca) {
   /** `undefined` until the first read, so the startup read reports whether the database is there. */
   let lastErrorLine = undefined
   let disposed = false
+  /** The remote host the last read used, so opening a session fold reads that host too. */
+  let lastRemote = null
   /** Read failures already logged, so a poll every 5 s does not repeat the same line. */
   const loggedFailures = new Set()
 
@@ -82,6 +94,9 @@ export default async function activate(orca) {
       // A missing logger never changes what the panel shows.
     }
   }
+
+  /** The remote reader: one terminal per remote host, speaking the read plan in `mc/query.mjs`. */
+  const remote = options.remote ?? createRemoteReader({ log })
 
   /**
    * One host method call. The worker's `orca` has no `statusBar` or `agents` member — the whole host
@@ -414,10 +429,30 @@ export default async function activate(orca) {
           { ...hint, workspaceId: null }
         )
       : null
+    const focusedBranch =
+      typeof focusedContext?.branch === 'string' && focusedContext.branch !== ''
+        ? focusedContext.branch
+        : null
+    const focusedDisplayName =
+      typeof focusedContext?.displayName === 'string' && focusedContext.displayName !== ''
+        ? focusedContext.displayName
+        : null
+    // A remote worktree's raw id is path-bearing, so Orca strips it from the frame: the panel reports
+    // `workspaceId: null` but keeps the path-free branch and display name. `workspace.readContext`
+    // returns the focused workspace with its raw id; when those labels match the panel's report, that
+    // focused workspace is the same one, not a neighbour being borrowed. Matching only labels keeps the
+    // "remote panel stays unknown while focus is elsewhere" guard intact.
+    const sameReportedWorkspace =
+      panelUnresolved &&
+      hint.workspaceId === null &&
+      focusedWorkspaceId !== null &&
+      (hint.branch !== null || hint.displayName !== null) &&
+      hint.branch === focusedBranch &&
+      hint.displayName === focusedDisplayName
     const projectWorkspaceId =
       hint.workspaceId !== null
         ? hint.workspaceId
-        : focusedMatchesPanel || !panelKnowsOwnWorkspace
+        : focusedMatchesPanel || !panelKnowsOwnWorkspace || sameReportedWorkspace
           ? focusedWorkspaceId
           : null
     const workspaceList =
@@ -459,7 +494,10 @@ export default async function activate(orca) {
         : (Array.isArray(workspaceList?.workspaces) ? workspaceList.workspaces : []).find(
             (row) => typeof row?.id === 'string' && row.id === projectWorkspaceId
           )
-    const localRow = projectRow?.hostId === undefined || projectRow?.hostId === null || projectRow?.hostId === 'local'
+    const projectHostId =
+      typeof projectRow?.hostId === 'string' && projectRow.hostId !== '' ? projectRow.hostId : null
+    const localRow = projectHostId === null || projectHostId === 'local'
+    const remoteHostId = localRow ? null : projectHostId
     let projectPath =
       typeof projectRow?.path === 'string' && projectRow.path !== '' && localRow
         ? projectIdentityForDirectory(projectRow.path)
@@ -497,11 +535,54 @@ export default async function activate(orca) {
     let ids = sessionIdsFor(agent?.sessionId)
     // Without a workspace directory — before `workspace.changed` arrives, or a workspace this Orca
     // does not list — the session's own project binding answers the same question.
-    if (projectPath === null && ids.length > 0) {
-      projectPath = projectPathForSession(dbPath, ids)
-      projectFrom = projectPath === null ? null : 'session'
+    // A remote workspace keeps its Magic Context database on its own host: the same query plan runs
+    // there through a helper in a terminal, and this worker assembles the returned rows exactly as
+    // it does the local ones.
+    const remoteParams = (agentIds) =>
+      queryParams({
+        sessionId: agentIds[0] ?? null,
+        aliases: agentIds.slice(1),
+        now,
+        windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
+        limit: PROJECT_SESSION_LIMIT
+      })
+    const readRemotePanel = async (agentIds) => {
+      const raw = await remote.readRemote({
+        hostId: remoteHostId,
+        workspaceId: projectWorkspaceId ?? projectRow?.id ?? null,
+        workspacePath: typeof projectRow?.path === 'string' ? projectRow.path : '',
+        params: remoteParams(agentIds)
+      })
+      return assembleRemotePanel(raw, {
+        sessionId: agentIds[0] ?? null,
+        aliases: agentIds.slice(1),
+        now,
+        windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
+        limit: PROJECT_SESSION_LIMIT
+      })
     }
-    let projectRead = projectPath === null ? null : readProject(dbPath, projectPath, { now })
+    let remotePanel = null
+    let projectRead
+    if (remoteHostId !== null) {
+      lastRemote = {
+        hostId: remoteHostId,
+        workspaceId: projectWorkspaceId ?? projectRow?.id ?? null,
+        workspacePath: typeof projectRow?.path === 'string' ? projectRow.path : ''
+      }
+      remotePanel = await readRemotePanel(ids)
+      projectPath = remotePanel.projectPath ?? null
+      projectFrom = remotePanel.projectFrom ?? (projectPath === null ? null : 'workspace')
+      projectRead = remotePanel.projectRead
+    } else {
+      lastRemote = null
+      // Without a workspace directory — before `workspace.changed` arrives, or a workspace this Orca
+      // does not list — the session's own project binding answers the same question.
+      if (projectPath === null && ids.length > 0) {
+        projectPath = projectPathForSession(dbPath, ids)
+        projectFrom = projectPath === null ? null : 'session'
+      }
+      projectRead = projectPath === null ? null : readProject(dbPath, projectPath, { now })
+    }
 
     // A pick only means something while it is one of the sessions this project lists. When the list
     // was read cleanly and the pick is not in it (it aged out of the window, or the workspace now
@@ -517,7 +598,12 @@ export default async function activate(orca) {
       selection = await choose(hint.workspaceId, null, 'no longer among this project`s sessions')
       agent = agentFor(selection)
       ids = sessionIdsFor(agent?.sessionId)
-      if (projectFrom === 'session') {
+      if (remoteHostId !== null) {
+        remotePanel = await readRemotePanel(ids)
+        projectPath = remotePanel.projectPath ?? null
+        projectFrom = remotePanel.projectFrom ?? (projectPath === null ? null : 'workspace')
+        projectRead = remotePanel.projectRead
+      } else if (projectFrom === 'session') {
         projectPath = projectPathForSession(dbPath, ids)
         projectFrom = projectPath === null ? null : 'session'
         projectRead = projectPath === null ? null : readProject(dbPath, projectPath, { now })
@@ -564,16 +650,37 @@ export default async function activate(orca) {
       log(`mc: workspace ${agentLineNow}`)
     }
     const asked = ids[0] ?? null
-    const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
+    const status =
+      remoteHostId !== null
+        ? remotePanel.status
+        : readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
     // Project and global/user data are separate reads: neither depends on the session row above.
-    const projectStatus = projectPath === null ? null : readProjectStatus(dbPath, projectPath)
-    const globalStatus = readGlobalStatus(dbPath)
-    const projectNotice =
-      projectPath === null
+    const projectStatus =
+      remoteHostId !== null
+        ? remotePanel.projectStatus
+        : projectPath === null
+          ? null
+          : readProjectStatus(dbPath, projectPath)
+    const globalStatus = remoteHostId !== null ? remotePanel.globalStatus : readGlobalStatus(dbPath)
+    const mcVersion =
+      remoteHostId !== null
+        ? (remotePanel.version ?? '')
+        : readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+    const remoteFailed = remoteHostId !== null && remotePanel !== null && remotePanel.ok !== true
+    const projectNotice = remoteFailed
+      ? {
+          code: 'project-read-failed',
+          message:
+            `Remote Magic Context data on ${remoteHostId} could not be read: ` +
+            `${remotePanel.error ?? 'unknown error'}.`
+        }
+      : projectPath === null
         ? {
             code: 'project-unknown',
             message:
-              'No local workspace directory or session binding named a Magic Context project.'
+              remoteHostId !== null
+                ? 'No remote workspace directory or session binding named a Magic Context project.'
+                : 'No local workspace directory or session binding named a Magic Context project.'
           }
         : projectStatus === null || !projectStatus.ok
           ? {
@@ -622,7 +729,7 @@ export default async function activate(orca) {
             windowDays: PROJECT_WINDOW_DAYS
           })
     snapshot = buildSnapshot(status, now, {
-      version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
+      version: mcVersion,
       sessions,
       // Where the session id came from: a panel should be able to say "this is the focused agent's
       // session because Orca does not know my workspace" rather than implying Orca named it.
@@ -639,12 +746,14 @@ export default async function activate(orca) {
       globalStatus
     })
 
+    const shownDbPath =
+      remoteHostId !== null ? remotePanel?.dbPath || `${remoteHostId}:context.db` : dbPath
     const line = snapshot.ok ? null : snapshot.error
     if (line !== lastErrorLine) {
       log(
         line === null
-          ? `mc: context.db readable (${dbPath})`
-          : `mc: context.db unavailable (${dbPath}): ${line}`
+          ? `mc: context.db readable (${shownDbPath})`
+          : `mc: context.db unavailable (${shownDbPath}): ${line}`
       )
       lastErrorLine = line
     }
@@ -796,10 +905,25 @@ export default async function activate(orca) {
     // `workspaceId: null` is the panel reporting a workspace whose raw id Orca strips from the frame:
     // that is authoritative news too, so the old workspace (and any event session tied to it) ends.
     // An absent key alone is "no news", which keeps what this worker already knew.
+    const hasBranchKey = typeof input === 'object' && input !== null && 'branch' in input
+    const hasDisplayNameKey =
+      typeof input === 'object' && input !== null && 'displayName' in input
+    const askedBranch = hasBranchKey
+      ? typeof input.branch === 'string' && input.branch !== ''
+        ? input.branch
+        : null
+      : hint.branch
+    const askedDisplayName = hasDisplayNameKey
+      ? typeof input.displayName === 'string' && input.displayName !== ''
+        ? input.displayName
+        : null
+      : hint.displayName
+    const contextChanged = askedBranch !== hint.branch || askedDisplayName !== hint.displayName
     const workspaceMoved = hasWorkspaceKey && askedWorkspace !== hint.workspaceId
     // Two workspaces whose raw ids Orca strips both arrive as `workspaceId: null`; a change in the
-    // terminal list is then the only sign the panel moved. Drop the id-less in-memory pick with it.
-    const rawWorkspaceMoved = hint.workspaceId === null && terminalsChanged
+    // terminal list or in the path-free branch/display name is then the sign the panel moved. Drop
+    // the id-less in-memory pick with it.
+    const rawWorkspaceMoved = hint.workspaceId === null && (terminalsChanged || contextChanged)
     // A session named for the old workspace cannot be this one's. When the same request names both,
     // the panel has already checked that they belong together, so the session stands.
     const sessionId = sessionGiven
@@ -816,6 +940,7 @@ export default async function activate(orca) {
     // explanation is out of date even when the session itself did not move.
     const changed =
       workspaceMoved ||
+      contextChanged ||
       (sessionGiven && input.sessionId !== hint.sessionId) ||
       (sessionCleared && hint.sessionId !== null) ||
       terminalsChanged ||
@@ -830,7 +955,9 @@ export default async function activate(orca) {
       workspaceId: hasWorkspaceKey ? askedWorkspace : hint.workspaceId,
       sessionId,
       terminalIds: askedTerminals ?? hint.terminalIds,
-      orcaSessionId
+      orcaSessionId,
+      branch: hasBranchKey ? askedBranch : hint.branch,
+      displayName: hasDisplayNameKey ? askedDisplayName : hint.displayName
     }
     return changed
   }
@@ -891,9 +1018,9 @@ export default async function activate(orca) {
     // session an event named: without the first, the choice would be stored under one workspace and
     // looked up under another; without the second, going back to automatic would stay pinned.
     hint = {
+      ...hint,
       workspaceId: workspaceId ?? hint.workspaceId,
       sessionId: null,
-      terminalIds: hint.terminalIds,
       orcaSessionId: null
     }
     await choose(workspaceId, sessionId, 'picked in the panel')
@@ -919,12 +1046,38 @@ export default async function activate(orca) {
     if (asked === '') {
       return { ok: false, sessionId: null, contextPercent: null, view: null, error: 'no session id' }
     }
-    const dbPath = resolveDbPath(settings.dbPath)
     const ids = sessionIdsFor(asked)
-    const status = readStatus(dbPath, { sessionId: ids[0] ?? asked, aliases: ids.slice(1) })
-    const detail = buildSessionDetail(status, Date.now(), {
-      version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
-    })
+    let status
+    let version = ''
+    if (lastRemote !== null) {
+      const now = Date.now()
+      const raw = await remote.readRemote({
+        hostId: lastRemote.hostId,
+        workspaceId: lastRemote.workspaceId,
+        workspacePath: lastRemote.workspacePath,
+        params: queryParams({
+          sessionId: ids[0] ?? asked,
+          aliases: ids.slice(1),
+          now,
+          windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
+          limit: PROJECT_SESSION_LIMIT
+        })
+      })
+      const panel = assembleRemotePanel(raw, {
+        sessionId: ids[0] ?? asked,
+        aliases: ids.slice(1),
+        now,
+        windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
+        limit: PROJECT_SESSION_LIMIT
+      })
+      status = panel.status
+      version = panel.version ?? ''
+    } else {
+      const dbPath = resolveDbPath(settings.dbPath)
+      status = readStatus(dbPath, { sessionId: ids[0] ?? asked, aliases: ids.slice(1) })
+      version = readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+    }
+    const detail = buildSessionDetail(status, Date.now(), { version })
     if (detail.ok) {
       log(`mc: mc.session answered session=${detail.sessionId.slice(0, 8)}`)
     } else {
@@ -935,12 +1088,13 @@ export default async function activate(orca) {
   })
   // The manifest's status bar item is what starts this worker: read once so the item is right
   // immediately, then let the poll keep it current.
-  teardown = () => {
+  teardown = async () => {
     disposed = true
     if (timer !== null) {
       clearTimeout(timer)
       timer = null
     }
+    await remote.closeAll()
   }
 
   // Where this worker lives is the first thing to know when a panel shows nothing: the plugin host
@@ -958,6 +1112,6 @@ export default async function activate(orca) {
 
 /** Runs when Orca stops the worker: no more polling, no database handle left open. */
 export async function deactivate() {
-  teardown?.()
+  await teardown?.()
   teardown = null
 }

@@ -5,9 +5,10 @@
 ## 结构
 
 ```
-worker/main.mjs      唯一接触数据库的地方：轮询 → snapshot → 推面板 + 更新状态栏
+worker/main.mjs      轮询 → snapshot → 推面板 + 更新状态栏；远端工作区交给 src/remote
 src/mc/              ── 数据层：照抄 Magic Context 的读库代码，与 orca 无关 ──
-  read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）；readStatus 只读会话私有行，readProjectStatus 只读项目共享行，readGlobalStatus 只读全局/用户行，readProject 出项目会话列表
+  query.mjs          一份查询计划（queryBundle/queryParams/executeQueries/assemble*），本地与远端 helper 共用
+  read.mjs           本地入口：只读连接（一次读开一次关）+ 走 query.mjs；readStatus 只读会话私有行，readProjectStatus 只读项目共享行，readGlobalStatus 只读全局/用户行，readProject 出项目会话列表
   identity.mjs       项目身份：照抄 project-identity.ts（git 根提交 → `git:<sha>`，否则 `dir:` + md5）
   source.mjs         读取结果 → MC 视图要的输入（StatusViewSource）：窗口、阈值、cache、dreamer…
   view.mjs           MC 的视图模型（照抄 status-view.ts）：标题、标题行、token 条、各板块的行
@@ -16,10 +17,14 @@ src/mc/              ── 数据层：照抄 Magic Context 的读库代码，�
   text.mjs           状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
   snapshot.mjs       把上面两层接起来，出面板要的 JSON；`buildSessions` 出项目会话列表，`buildSessionDetail` 出单个会话的懒读
   test-fixture.mjs   造一个同形状的临时库
+src/remote/          ── 远端工作区：数据库留在别的 host，只回传行 ──
+  cli.mjs            调 orca CLI 的 terminal/file 命令（`--environment` / `--worktree` 选择器，Windows cmd.exe 引号规则）
+  session.mjs        每个 host 一个终端：探解释器 → 分块上传 helper → MCREQ/MC_RESP 行协议；串行队列、坏终端重建一次、停用时关闭
+  helper-scripts.mjs 内嵌的 python/node helper 源码：只读打开远端 context.db，算远端项目身份，跑同一套查询计划，返回行和小文件
 src/panel/           ── 渲染层：orca 侧 ──
   panel.mjs          面板 UI（orca components + `h()`），只画 view，不认识 SQLite
   render.mjs         真渲染器：把 `orca` 解析成替身模块，直接执行 panel.mjs，输出文本（无转译）
-src/host.mjs         问 orca 这个工作区有哪些 agent（agents.list），并给 workspace.list（工作区目录）
+src/host.mjs         问 orca 这个工作区有哪些 agent（agents.list），并给 workspace.list（工作区目录与 hostId）
 src/event-scope.mjs  判一个 agent 事件是不是本工作区的（workspaceListId 比对，三值）
 src/host-session.mjs 把宿主给的 session id 归一化成库里那个键（pi 报的是转录文件路径）
 src/session-titles.mjs 会话标题：打开的 tab 取 `agents.list.title`，历史取 `agent.listSessions`，都没有则 null
@@ -244,9 +249,9 @@ uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `ch
 
 `agents.list` 只答「聚焦工作区有哪些 agent」，答不出这些会话属于哪个 Magic Context 项目；而 MC 自己的数据本来就按项目归类（memories / project_state / session_projects 全按 `project_path`）。所以会话列表换个锚点：**面板所在工作区的项目**。
 
-1. `workspace.list`（`workspace:read`）的行给出这个工作区在磁盘上的目录；它的 `id` 与 `workspace.changed` 的 `context.workspaceId` 出自同一个 `pluginListedWorkspaceId`，所以对得上（见 `src/host.mjs`）。面板请求里还没有工作区 id（`hint.workspaceId === null`）时，worker 调 `workspace.readContext`（Host API 1.0，`workspace:read`）拿聚焦工作区的 `workspaceId`，再用同一个 id 去 `workspace.list` 找本机行并算项目；`readContext` 返回 null、无 `workspaceId` 或失败，或 `workspace.list` 没有这个 id / 该行非本机，都保持 `projectPath === null`（只认指名 id，绝不拿列表里别的行猜）。
+1. `workspace.list`（`workspace:read`）的行给出这个工作区在磁盘上的目录和 `hostId`；它的 `id` 与 `workspace.changed` 的 `context.workspaceId` 出自同一个 `pluginListedWorkspaceId`，所以对得上（见 `src/host.mjs`）。面板请求里还没有工作区 id（`hint.workspaceId === null`）时，worker 调 `workspace.readContext`（Host API 1.0，`workspace:read`）拿聚焦工作区的 `workspaceId`，再用同一个 id 去 `workspace.list` 精确找行；`readContext` 返回 null、无 `workspaceId` 或失败，或 `workspace.list` 没有这个 id 时保持 `projectPath === null`（只认指名 id，绝不拿列表里别的行猜）。行是本机（`hostId` 缺省 / `local`）就在本地算项目；是别的 host（`ssh:` / `runtime:`）就交给 `src/remote` 在远端算（见下面「远程工作区」）。面板报来 `workspaceId: null` 但带分支名/显示名时，若和聚焦工作区（`workspace.readContext`）完全一致，就认作同一个工作区并取它的 id，标签不一致则保持 unknown。
 2. 目录用 MC 自己的算法（`src/mc/identity.mjs`，照抄 `project-identity.ts`）算成 `project_path`：有 `.git` 且 `git rev-list --max-parents=0 HEAD` 列出根提交 → 取最小的那条 `git:<sha>`；否则 `dir:` + md5(`path.resolve(dir)`) 前 12 字节。同仓库的 worktree 与 clone 共享根提交，因此共享同一个项目列表。
-3. 算不出（工作区在别的主机上、`workspace.list` 没这一行）就用当前会话自己的 `session_projects.project_path`（`from: 'session'`）；连当前会话都没有项目绑定就是**没有列表**（`sessions: null`），不是「空项目」。
+3. 本机目录算不出（`workspace.list` 没这一行）就用当前会话自己的 `session_projects.project_path`（`from: 'session'`）；远端工作区由远端 helper 用远端目录算，算不出时也在远端库查当前会话绑定；连当前会话都没有项目绑定就是**没有列表**（`sessions: null`），不是「空项目」。
 4. 一个项目里**最近 7 天、非子代理**有响应的会话，按 `last_response_time` 倒序：`session_projects` join `session_meta`（`session_id` + `harness`），`coalesce(is_subagent, 0) = 0` 且 `last_response_time >= now - 7*86400000`。老库没有 `is_subagent` 列时不加子代理条件。超过 20 行只取前 20 行，`more` 报省下的数量。7 天窗口是硬条件：最大的项目全量有 806 个会话，不设窗口列表没法看。
 5. 标题不来自数据库，来自 Orca（`src/session-titles.mjs`）：打开的 tab 用 `agents.list` 的 `row.title`；旧会话用 `agent.listSessions({ limit: 200 })`（Host API 1.9，需 `history:read` 权限，orca ≥1.4.259）补；两处都拿不到就是 `title: null` / `titleSource: 'none'`。匹配和会话查询用同一套 `sessionIdsFor` 归一化。`agent.listSessions` 被拒或失败时保留开放 tab 标题，其余行只是没标题（`Untitled session`，不拿 id 当标题），日志按 `hostCall` 去重记一次，授权后恢复。
 
@@ -264,6 +269,18 @@ uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `ch
 - `mc.session` 是只读显示请求，不改变选择、不替换面板快照；它返回的 `view` 来自同一套 `buildStatusView`，但不含项目共享行。
 
 7 天窗口的代价要明说：一个超过 7 天没响应的会话不出现在列表里，因此也没法从面板点进去看它的数字。
+### 远程工作区（`src/remote/`）
+
+`workspace.list` 的行 `hostId` 不是本机（`ssh:…` / `runtime:…` 等）时，数据库在那台机器上，本地算不了目录身份，也不该读本地库。worker 走 Orca CLI 在远端执行同一套只读查询：
+
+1. **选路**（`cli.mjs`）：`hostId` 是 `runtime:<id>` 时加 `--environment <id>`（先 URI 解码）；`ssh:…` 由本地 Orca runtime 自己路由，不加 `--environment`。`terminal create` 的 `--worktree` 用 `workspace.list` 的工作区 id（`folder:…` / `identity:…`）；只有 `runtime:` host 在工作区 id 被拒时才退到 `path:<远端目录>`，`ssh:` host 绝不用本地 path 选择器（那会开到另一台 host 的工作区）。Windows 上 CLI 走 `cmd.exe /d /s /c`，整条命令行作为一个参数，含空格/元字符的参数加引号。命令路径顺序：`ORCA_CLI_COMMAND` → `~/.config/orca/cli/bin/orca(.cmd)` → `~/.local/bin/orca(.cmd)` → `%LOCALAPPDATA%/Programs/Orca/bin/orca.cmd` → PATH 里的 `orca`。
+2. **终端与传输**（`session.mjs`）：每个 host 一个终端（标题 `mc-reader`；Orca CLI 的 `terminal create` 没有后台模式，会开一个不抢焦点的终端），`terminal create --json` 拿 handle，`send --text … --enter` 键入命令，`read --cursor …` 增量取 tail。先探 `python3` / `python` / `node`（找不到就报出 host 与探针输出并关终端）；把 helper 源码 gzip+base64 后按块 `printf %s … >>` 写入远端 `/tmp/mc-reader-<pid>-<n>.*`，再 `exec python3 -u …` / `exec node …`。上传命令只用单引号、不含双引号：CLI 在本机 Windows 经 `cmd.exe` 解析一次，远端 POSIX shell 再解析一次，双引号需要两套不同的转义规则，容易只在一层对。请求/应答是 `MCREQ <base64>` / `MC_RESP <id> <part> <parts> <base64>` 行协议；同一 host 的请求串行排队；终端退出或 helper 不应答时重建一次，仍失败就把错误返回面板；worker 停用时 `closeAll()` 关掉所有终端。
+3. **远端 helper**（`helper-scripts.mjs`）：内嵌 python（stdlib sqlite3）与 node（`node:sqlite`）两份等价脚本，内嵌同一份 `queryBundle()` 查询计划；打开 `context.db` 用只读模式（python `file:…?mode=ro` + `pragma query_only`，node `{ readOnly: true }`），在远端用同一算法算项目身份（git 根提交 / `dir:` md5），查会话/项目/全局与配置/版本/catalog 文件，只回传查询行和这些小文本，**不传数据库文件**。全局/用户块的口径就是**远端那台**的 `context.db`。远端库路径固定用远端 home 下的默认路径（本地 `dbPath` 设置不传给远端）。
+4. **失败与归属**：远端读失败（终端打不开、无解释器、DB 不可读、查询错误）时快照 `ok: false`、`projectNotice.code = 'project-read-failed'` 并带 host 与远端错误，**绝不退回本地库**。远端读成功后 `lastRemote` 记住 host/workspace，`mc.session` 懒读也走同一 host。远端原始 workspace id 被 Orca 剥掉时（面板 hint `workspaceId: null` 但带 `branch`/`displayName`），worker 用这两个标签和 `workspace.readContext` 的聚焦工作区比对，完全一致才认作同一个工作区；不一致保持 `project-unknown`，不借用本机聚焦工作区（上一节那条防串项目规则在远端同样成立）。
+5. **边界**：远端会话列表标题仍可能是 `Untitled session`——`agent.listSessions` 是 Orca 本机历史接口，对远端工作区返回空（`plugin-host-agent-history-bindings.ts`），远端 MC 库也没有标题列。面板 hint 没有工作区 id 时，远端选择只在内存里，不写 `storage:own`。
+
+单测覆盖：`src/remote/cli.test.mjs`（选择器、Windows 引号、launcher 顺序、JSON/错误信封）、`src/remote/session.test.mjs`（fake CLI 串行/分块/重建/关闭，以及用真实 bash 执行上传的 python 与 node helper 端到端）、`src/remote/helper-scripts.test.mjs`（两种 helper 对 fixture 库的答案与只读）、`src/worker.test.mjs`（远端 host 读、失败不退回本地、stripped id 标签匹配与不匹配、远端 pick 重读同一 host）、`src/panel/events.test.mjs`（`branch`/`displayName` 随 hint 转发）、`src/source.test.mjs`（远端模块 import 与只读扫描）。
+
 ### 事件属于哪个工作区（`src/event-scope.mjs`）
 
 `agent.status.changed` 会发给**所有**订阅了的面板，不管你那个面板在哪个工作区。所以「事件带 `sessionId` 就
@@ -320,14 +337,16 @@ uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `ch
 
 ## 宿主进程在哪、日志在哪
 
-`worker/main.mjs` 跑在 **orca 的插件宿主（server 那台机器）**，面板只是它画的界面；远程环境
-（`--environment` / 配对码）时两者不在同一台机器上。因此 `dbPath`、`agents.list()`、数据库都是宿主那台的，
-日志也在宿主上（`orca plugin logs local.magic-context`）。
+`worker/main.mjs` 跑在 **装插件的 orca 插件宿主**上，面板只是它画的界面；用 `--environment` / 配对码连远端
+server 时若插件装在远端，两者不在同一台机器上，`dbPath`、`agents.list()`、数据库和日志都是宿主那台的
+（`orca plugin logs local.magic-context`）。本地插件读远端工作区时 worker 仍在本地，只有 `context.db` 留在远端，
+由 `src/remote` 的终端 helper 读取（日志在本地插件宿主）。
 
 worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / node / pid / `grantedCapabilities`）、
 设置变化、每次读的结论（`read startup|poll|mc.snapshot|mc.refresh — session=… source=… errors=… sections=… bytes=…`）、
 每个读失败的字段（**去重**，只报一次）、状态栏显示/隐藏、面板接入与断开、`mc.snapshot answered (fresh read|cached)`、
 轮询异常（带 stack）。
+远端读取另有 `mc: remote <host> reader ready (python|node, terminal <id>)`、`mc: remote <host> read failed — …`。
 
 **面板的回答必须是 JSON。** orca 用 `z.json()` 校验 `panels.handle` 的返回值
 （`src/main/plugins/panels/plugin-panel-bridge.ts`），而 JSON 里没有 `undefined`：只要有一行
@@ -337,7 +356,7 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 151 例，零依赖，不用先 install
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs src/remote/*.test.mjs   # 182 例，零依赖，不用先 install
 npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
@@ -438,7 +457,9 @@ SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走
 | 62 | 无会话 + 面板未带 workspaceId 时，worker 用 `workspace.readContext` 的聚焦工作区 id → `workspace.list` 本机目录 → 项目块照常读取；拿不到时保持 `project-unknown`，不借用别的工作区 | ✅ `src/worker.test.mjs`「without a panel workspace the focused context resolves the project even with no session」（`workspace.readContext` 恰好一次 `{}`、`session: null`、`project.projectPath`/`sessions.rows`/`projectNotice: null`/全局行都在）、「a failed focused workspace lookup leaves the project unknown instead of borrowing another workspace」（`folder:not-present` + 列表里只有别的 `other-w1` 行 → `project: null`、`sessions: null`、`project-unknown`，且不选 `other-w1`）；已知工作区用例断言面板指名后不再多调 `workspace.readContext`。变异：去掉 `focusedWorkspaceId` → 2 例红；无精确匹配时取 `workspace.list` 第一行 → 借用用例红；面板已指名仍调 `workspace.readContext` → 已知工作区用例红。本轮全树门禁：普通 loader 与模拟 orca loader 各 151/151，`orca plugin validate .` / `inspect .` 通过，真实库 `render-panel --workspace` 正常；Windows 1.4.308 已复核 `e44a3f5`：151/151、panel shot `errors=[]`，真实日志 `workspace - term=-` 时 `project=git:d79ad64169d7aaefc438(workspace)`（`workspace.readContext` 回退生效），`render-panel` 无 session 仍有 `Project shared` 数值且与真实库一致 |
 
 | 63 | 切换项目后面板跟着换项目、会话列表、当前会话与选择：`workspace.changed` 每报必读并显式清旧 workspace/session；worker 每轮 `workspace.readContext` 发现聚焦工作区移动后切到新项目；旧 picked 不跨项目；面板收到 `workspaceReset` 清本地旧 hint | ✅ `src/worker.test.mjs`「a project switch whose raw workspace id Orca stripped replaces project, list and picked session」「a focus move noticed on the poll replaces the old project even when no workspace event arrived」；`src/panel/events.test.mjs`「a workspace report refreshes even when its rendered context looks the same」「a snapshot saying the worker followed focus resets the panel workspace hint」及显式 `workspaceId`/`sessionId: null` 用例。变异：去掉 adopted focus 跟随 → 轮询用例红（旧项目）；`workspace.changed` 加回同形去重 → 同形刷新用例红；面板 `workspaceReset` 处理去掉 → reset 用例红。本轮门禁：普通 loader 与模拟 orca loader 各 154/154，`orca plugin validate .` / `inspect .` 通过，`git diff --check` 干净；Windows 1.4.308 已复核 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示；代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在。 |
-| 64 | 远程/无法解析项目的 workspace 面板认住自己的 workspace：`workspaceId: null` + 空终端保持 `project-unknown`；另一 workspace 的活跃事件和聚焦 `agents.list` 都不借用；focus 移动也不 adoption | ✅ `src/worker.test.mjs`「a remote workspace panel never borrows the focused workspace active session」（含 focus 移到别的 workspace 后 `workspaceReset: null`、`session: null`）、「a remote workspace with its own panes stays unknown when focus is on another workspace」（聚焦列表按终端过滤掉 research agent）、「a named workspace on another host is project-unknown, not the focused local project」；`src/panel/events.test.mjs`「a remote workspace with no local terminals still knows itself and never forwards another workspace session」。变异：去掉 `eventSession` 守卫 → 远程用例红；允许空终端 unresolved 走聚焦列表 → 远程用例红；`panelFollowsFocus` 去掉 `!panelUnresolvedBefore` → focus 移动用例红；面板 `knowsItself` 退回按长度判断 → 面板用例红。本轮门禁：普通 loader 与模拟 orca loader 各 157/157，`orca plugin validate .` / `inspect .` 通过，`git diff --check` 干净；Windows 1.4.308 待复核 |
+| 64 | 远程/无法解析项目的 workspace 面板认住自己的 workspace：`workspaceId: null` + 空终端保持 `project-unknown`；另一 workspace 的活跃事件和聚焦 `agents.list` 都不借用；focus 移动也不 adoption | ✅ `src/worker.test.mjs`「a remote workspace panel never borrows the focused workspace active session」（含 focus 移到别的 workspace 后 `workspaceReset: null`、`session: null`）、「a remote workspace with its own panes stays unknown when focus is on another workspace」（聚焦列表按终端过滤掉 research agent）、「a named workspace on another host is read from that host, never from the local database」（第 65 条起改为远端读取）；`src/panel/events.test.mjs`「a remote workspace with no local terminals still knows itself and never forwards another workspace session」。变异：去掉 `eventSession` 守卫 → 远程用例红；允许空终端 unresolved 走聚焦列表 → 远程用例红；`panelFollowsFocus` 去掉 `!panelUnresolvedBefore` → focus 移动用例红；面板 `knowsItself` 退回按长度判断 → 面板用例红。本轮门禁：普通 loader 与模拟 orca loader 各 157/157，`orca plugin validate .` / `inspect .` 通过，`git diff --check` 干净；Windows 1.4.308 待复核 |
+| 65 | 远程工作区（`workspace.list` 的 `hostId` 非 `local`）读远端数据库：会话列表/项目共享/全局与版本按远端库组装；失败写 `project-read-failed` 不退回本地；原始 workspace id 被剥掉时用 `branch`/`displayName` 与聚焦工作区匹配，不符保持 `project-unknown`；`mc.select`/`mc.session` 懒读仍走同一 host | ✅ `src/worker.test.mjs`「a named workspace on another host is read from that host, never from the local database」（断言 `remote.readRemote` 的 `hostId`/`workspaceId`/`workspacePath`/`params.c0`、`v0.50.1`、项目行与会话列表、停用时 `closeAll`）、「a failed remote read is reported on the panel and never falls back to the local project」、「a remote worktree whose raw id Orca stripped is resolved by its reported branch and name」、「a stripped remote workspace does not borrow a focused workspace with a different label」、「a named workspace on another host …」后的 `mc.select` 重读同 host 断言；`src/panel/events.test.mjs` 断言 `mc.refresh` 带 `branch`/`displayName`。变异：`remoteHostId` 强制 `null` → 远端读/失败 2 例红；标签比较改成恒真 → 不匹配用例红；面板转发 `input.branch` 改成 `null` → events 用例红。 |
+| 66 | 远端传输与 helper：CLI 选路/Windows `cmd.exe` 引号；每 host 一个终端、探解释器、分块上传、串行队列、坏终端重建一次、停用关闭；python/node helper 在真实 shell 端到端跑同一查询计划；只读打开远端库；上传命令不含双引号 | ✅ `src/remote/cli.test.mjs`（选择器、Windows 引号、launcher 顺序、JSON/错误信封）、`src/remote/session.test.mjs`（fake CLI 串行/分块/重建/关闭 + 真实 bash 执行 python 与 node helper）、`src/remote/helper-scripts.test.mjs`、`src/source.test.mjs`（`mode=ro` 字面量、`readOnly: true`、import 扫描覆盖 `src/remote/*`）。变异：上传命令加双引号 → `session.test.mjs` 红；`readOnly: true` 改 `false` → `source.test.mjs` 红；`?mode=ro` 改 `?mode=rw` → `source.test.mjs` 红（并把测试从匹配注释改为匹配代码字面量）。本轮门禁：普通 loader 与模拟 orca loader 各 182/182，`orca plugin validate .` / `inspect .` 通过，真实库 `render-panel --workspace /home/shay/extensions` 0 failed reads，`git diff --check` 干净 |
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
 `/home/shay/opt/resources/plugins/declarative/orca-test-register.mjs`，orca 自带的示例插件同样报错。
@@ -579,7 +600,9 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
 - **项目身份是仓库/目录，不是工作区**：`project-identity.ts` 用 git 根提交（多条取最小 sha）→ 同仓库的 worktree、clone
   全落到 `git:<sha>`；没有可提交的根才用 `dir:` + md5(目录)。所以列表标题写的是 workspace，口径是 MC 的「项目」——
   同仓库别的 worktree 的会话出现在列表里是正常的，不是串项目。`workspace.list` 里 `hostId` 不是本机（`ssh:` /
-  `runtime:`）的行给的是远端路径，本机算不了 git/dir，必须走当前会话绑定那条回退。
+  `runtime:`）的行给的是远端路径，本机算不了 git/dir；这种行必须走 `src/remote` 在远端算身份并读远端库，绝不能把远端路径交给本地 `identityForDirectory`，失败也不能退回本地库（见「远程工作区」）。
+- **远端上传命令不能带双引号**：CLI 在本机 Windows 经 `cmd.exe` 解析一次，远端 POSIX shell 再解析一次；双引号要两套不同转义，`session.test.mjs` 直接断言上传命令里没有 `"`。helper 里 python 用 `?mode=ro`、node 用 `{ readOnly: true }`，`source.test.mjs` 按代码字面量扫描（不能只匹配注释里的 `mode=ro`）。
+- **远端 workspace id 被剥掉时只认标签，不认「聚焦」本身**：面板 hint 是 `workspaceId: null` 且带 `branch`/`displayName`，只有和 `workspace.readContext` 的聚焦工作区标签完全一致才认作同一个；不一致就保持 `project-unknown`，绝不能拿本机聚焦工作区顶上。`mc.session` 也要用 `lastRemote` 记住的 host，否则懒读会跑到本地库。
 - **别拿 `agents.list` 的失败或答复结束一个选择**：选择是否还活着只看项目会话列表；列表读取失败（缺
   `session_projects` 表、锁库）时 `projectRead.ok` 可能还是 true 但 `errors` 非空——两个都要查，删掉
   `errors.length === 0` 闸门会当场误清（用例「a project read that fails keeps the pick…」）。

@@ -154,9 +154,9 @@ export function compactionMarkerFor(row) {
  * relative times are measured against. Project-wide and global/user data are deliberately absent:
  * they are read separately so a session fold can never show fields that are not its own.
  */
-export function buildSource({ row, counts, storageDir, config, now = Date.now() }) {
+export function buildSource({ row, counts, storageDir, config, catalog: catalogOverride, now = Date.now() }) {
   const harness = row.harness ?? 'pi'
-  const catalog = readCatalog(storageDir, harness)
+  const catalog = catalogOverride !== undefined ? catalogOverride : readCatalog(storageDir, harness)
   const modelKey = row.last_observed_model_key ?? null
   // The denominator is the usable window, not the raw one: Magic Context derives it from the model's
   // catalog entry (window minus the output reserve), and only falls back to the overflow detection
@@ -174,10 +174,13 @@ export function buildSource({ row, counts, storageDir, config, now = Date.now() 
   const inputTokens = Number(row.last_input_tokens ?? 0)
   const usagePercentage = Number(row.last_context_percentage ?? 0)
   const threshold = executeThresholdFor(config, modelKey)
-  const m0 = m0BlockTokens({
-    m0Bytes: row.cached_m0_bytes,
-    m1Bytes: row.cached_m1_bytes
-  })
+  const m0 =
+    row.__m0Tokens !== undefined
+      ? row.__m0Tokens
+      : m0BlockTokens({
+          m0Bytes: row.cached_m0_bytes,
+          m1Bytes: row.cached_m1_bytes
+        })
 
   // Token attribution: Magic Context tokenizes the cached m[0] blocks it wrote, so the same bytes
   // give the same split. Without a materialized m[0] the buckets are unknown, not zero.

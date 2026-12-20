@@ -107,19 +107,29 @@ orca plugin update yxlimo/orca-magic-context
 表现是面板报 `Failed to fetch dynamically imported module: orca-plugin-frame://…/panel.mjs` 或者干脆空白。
 这是 Orca 那边的 frame 生命周期，不是面板渲染的问题；关掉标签重开就会拿到新代码。
 
-### 面板和 worker 不在同一台机器上时
+### 插件 worker 跑在哪
 
-worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也就是 orca server 那台；面板只是那个 host 给你的
-窗口画的界面。远程连接（`orca --environment` / 配对码）时，面板在你面前的电脑上，worker 仍在远端，
-所以：
+worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上；面板只是那个宿主画给你的界面。
+所以 `orca --environment` / 配对码连到远端 server 时，若插件装在远端，面板在你面前、worker 在远端：
+`dbPath`、`agent:read`、状态栏数字和日志都是远端那台的；数据库不在远端默认位置时，要在**远端**的插件设置填 `dbPath`，不是本地的。
 
-- `dbPath`、`agent:read` 问到的 agent、状态栏的数字，全都是**远端那台**的；
-- 远端那台必须真的跑过 MC，否则状态栏就是 `mc: -- (--) · no session`；
-- 数据库在远端另一处时，要给**远端**的插件设置填 `dbPath`，不是本地的；
-- 出问题时日志也在远端：在那台机器上跑 `orca plugin logs local.magic-context`。
-  worker 会把每次读的结论打进去：`worker started on …`（平台、node、pid、已授予能力）、
-  `settings {...}`、`read startup — session=… source=… errors=… sections=… bytes=…`、
-  读不到的字段 `read failed — <字段>: <SQL 错误>`、面板接入/断开、`mc.snapshot answered (fresh read|cached)`。
+### 远程工作区（别的 host 上的目录）
+
+本地装的插件也能读别的 host 上的工作区（`workspace.list` 的 `hostId` 是 `ssh:…` / `runtime:…` 等非 `local`）：
+
+- 数据库留在远端。worker 用 orca CLI 在远端工作区开一个标题为 `mc-reader` 的终端，把只读 helper
+  （优先 `python3`/`python`，否则 `node`）分块上传后执行与本地同一套查询计划，只回传面板要的行和计数，
+  不下载数据库文件；worker 停用或终端失效重建时关掉这个终端。
+- 远端读取固定用远端 home 下的默认路径 `~/.local/share/cortexkit/magic-context/context.db`，本地 `dbPath` 设置不传给远端。
+- 会话列表（远端项目最近 7 天、非子代理）、项目共享块、全局/用户块（口径是**远端那台**的 `context.db`）、
+  状态栏、轮询和切项目都走远端读；远端读失败时面板写 `project-read-failed` 并带上远端错误，**不会**退回读本地库。
+- 远端工作区的原始 id 可能被 Orca 从面板事件里剥成 `null`：worker 用面板报告的分支名和显示名与
+  `workspace.readContext` 的聚焦工作区匹配来认出它；标签不匹配就保持 `project-unknown`，不借用本机聚焦工作区。
+- 远端会话标题仍可能写 `Untitled session`：`agent.listSessions` 只列本机历史，远端 DB 里没有标题列。
+  面板没有工作区 id 时，远端选择只在本次运行内有效（不写 `storage:own`）。
+
+日志仍在插件 worker 那台：`orca plugin logs local.magic-context`，每轮读会打 `read startup|poll|mc.snapshot|mc.refresh — …`、
+`mc: remote <host> reader ready (python|node, terminal …)`、远端失败和字段错误（去重）。
 
 ## 设置
 
@@ -135,7 +145,7 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
   `workspace.readContext` 当前聚焦工作区：这样即使 `workspace.changed` 没到、或原始 workspaceId 被 Orca 从帧里剥掉，
   也能发现切了项目。每次 `workspace.changed` 都按工作区报告重读，并显式发 `workspaceId: null` / `sessionId: null`
   清掉旧工作区和旧事件会话。会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）；面板不知道自己的
-  workspace id 时（例如 `workspace.changed` 报来 `workspaceId: null` 且没有本机终端），worker 把面板认作「自己知道是哪个工作区、只是本机叫不出名字」：保持 `project-unknown`，不跟随本机聚焦工作区，也不借用别的 workspace 的活跃 session。只有面板还没收到任何工作区报告时，worker 才用 `workspace.readContext` 的聚焦工作区 id 回退解析项目。
+  workspace id 时（例如 `workspace.changed` 报来 `workspaceId: null` 且没有本机终端），worker 先看 `workspace.list` 里这个 id 是否属于别的 host（`ssh:` / `runtime:`）：是就用远端只读 helper 读那台的库；如果原始 id 被剥掉、连 id 都没有，就用面板报告的分支名/显示名和聚焦工作区匹配，匹配上才算同一个工作区，匹配不上保持 `project-unknown`，不跟随本机聚焦工作区、也不借用别的 workspace 的活跃 session。只有面板还没收到任何工作区报告时，worker 才用 `workspace.readContext` 的聚焦工作区 id 回退解析项目。
 - `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 > 聚焦工作区）。面板点名工作区时只问本工作区；面板未报告工作区，或聚焦工作区与面板的终端/工作区 id 吻合时才多问一次聚焦工作区，都是本地调用，不读库。
 - `history:read` 用来调 `agent.listSessions` 给项目里的历史会话补标题（Host API 1.9，需 orca 1.4.259 起）；
   被拒绝时列表仍然显示，只是没标题的会话写成 `Untitled session`。

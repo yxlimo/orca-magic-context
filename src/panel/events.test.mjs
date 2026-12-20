@@ -63,7 +63,7 @@ test('the workspace it is in arrives at once, as `{ context }` with terminals bu
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1', 't-2'], sessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1', 't-2'], sessionId: null, branch: 'main', displayName: 'project' } }
   ])
 })
 
@@ -78,7 +78,7 @@ test('a workspace that does keep its id passes it on', async () => {
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: 'folder:work', terminalIds: ['t-1'], sessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: 'folder:work', terminalIds: ['t-1'], sessionId: null, branch: 'main', displayName: 'project' } }
   ])
 })
 
@@ -96,7 +96,7 @@ test('a workspace report refreshes even when its rendered context looks the same
   // Two projects can both arrive as the same path-free-less shape; suppressing the second report
   // would leave the panel on the old project forever.
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1'], sessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1'], sessionId: null, branch: 'main', displayName: 'project' } }
   ])
 })
 
@@ -113,7 +113,7 @@ test('an agent step in this workspace sends its session id down', async () => {
 
   assert.deepEqual(requests, [
     // `orcaSessionId: null` because `pane-1` is not a chat pane key, so Orca said no conversation id.
-    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: null, branch: 'main', displayName: 'project' } }
   ])
 })
 
@@ -155,7 +155,7 @@ test('a remote workspace with no local terminals still knows itself and never fo
   // The scope is unknown (the panel cannot name its own workspace), but the panel did report one,
   // so the event's session is not forwarded: the worker keeps the remote workspace unknown.
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: [], sessionId: null, orcaSessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: null, terminalIds: [], sessionId: null, orcaSessionId: null, branch: 'main', displayName: 'project' } }
   ])
 })
 
@@ -226,7 +226,7 @@ test('an identified workspace that cannot be compared drops the session, not the
   assert.deepEqual(requests, [
     {
       name: 'mc.refresh',
-      input: { workspaceId: 'identity:repo-abc', terminalIds: [], sessionId: null, orcaSessionId: null }
+      input: { workspaceId: 'identity:repo-abc', terminalIds: [], sessionId: null, orcaSessionId: null, branch: 'main', displayName: 'project' }
     }
   ])
 })
@@ -248,7 +248,7 @@ test('a workspace move forgets the session that belonged to the old one', async 
   await panel.settle()
 
   assert.deepEqual(requests, [
-    { name: 'mc.refresh', input: { workspaceId: 'folder:two', terminalIds: [], sessionId: null } }
+    { name: 'mc.refresh', input: { workspaceId: 'folder:two', terminalIds: [], sessionId: null, branch: 'main', displayName: 'project' } }
   ])
 })
 
@@ -283,7 +283,7 @@ test('a chat pane carries Orca`s own session id down with the agent event', asyn
   assert.deepEqual(requests, [
     {
       name: 'mc.refresh',
-      input: { workspaceId: null, terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: CHAT_SESSION }
+      input: { workspaceId: null, terminalIds: ['t-1'], sessionId: '01a11101-c', orcaSessionId: CHAT_SESSION, branch: 'main', displayName: 'project' }
     }
   ])
 })
@@ -340,7 +340,7 @@ test('a snapshot saying the worker followed focus resets the panel workspace hin
   assert.deepEqual(requests, [
     {
       name: 'mc.refresh',
-      input: { workspaceId: null, terminalIds: ['t-new'], sessionId: 'new-session', orcaSessionId: null }
+      input: { workspaceId: null, terminalIds: ['t-new'], sessionId: 'new-session', orcaSessionId: null, branch: null, displayName: null }
     }
   ])
 })

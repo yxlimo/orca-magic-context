@@ -193,6 +193,9 @@ export type SnapshotRequest = {
   sessionId?: string | null
   /** The panes of the panel's workspace, used to check an `agents.list` answer against them. */
   terminalIds?: string[]
+  /** The path-free branch and display name of the workspace report, used to match a stripped remote id. */
+  branch?: string | null
+  displayName?: string | null
   /**
    * Orca's own id for the same conversation, parsed out of the event's `paneKey`. `agents.list` rows
    * carry no `paneKey`, so this is absent whenever the session did not come from an event — the panel

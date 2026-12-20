@@ -76,7 +76,7 @@ function applySnapshot(next) {
   const terminalIds = Array.isArray(reset.terminalIds)
     ? reset.terminalIds.filter((id) => typeof id === 'string' && id !== '')
     : []
-  hint = { workspaceId: null, terminalIds, sessionId: null }
+  hint = { workspaceId: null, terminalIds, sessionId: null, branch: null, displayName: null }
 }
 /**
  * Asks the worker for a snapshot, telling it what this panel is looking at.
@@ -104,6 +104,12 @@ async function load(name, hint = {}) {
     }
     if (hint.terminalIds !== undefined) {
       input.terminalIds = hint.terminalIds
+    }
+    if (hint.branch !== undefined) {
+      input.branch = hint.branch
+    }
+    if (hint.displayName !== undefined) {
+      input.displayName = hint.displayName
     }
     // `null` is meaningful here ("this event named no Orca id I can vouch for"), so it is passed on
     // while an absent key stays absent: the worker must be able to tell "no news" from "forget it".
@@ -256,12 +262,20 @@ export function setup(ctx) {
           typeof context?.workspaceId === 'string' && context.workspaceId !== ''
             ? context.workspaceId
             : null
+        // The path-free label fields survive the frame's id stripping. They are what lets the worker
+        // recognise the focused workspace's raw id when a remote worktree's id was stripped: the
+        // same workspace reports the same branch and display name through `workspace.readContext`.
+        const branch = typeof context?.branch === 'string' && context.branch !== '' ? context.branch : null
+        const displayName =
+          typeof context?.displayName === 'string' && context.displayName !== ''
+            ? context.displayName
+            : null
         // Every `workspace.changed` is a workspace report, not just a terminal tweak: a project switch
         // can keep the same terminals shape, and for a workspace whose raw id Orca strips from frames
         // the payload carries no workspaceId at all. The hint replaces the old one wholesale and sends
         // explicit nulls — `null` means "forget the old workspace / session", where an absent key
         // would leave the worker pinned to the previous project.
-        hint = { workspaceId, terminalIds, sessionId: null }
+        hint = { workspaceId, terminalIds, sessionId: null, branch, displayName }
         void load('mc.refresh', hint)
       })
     )

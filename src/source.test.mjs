@@ -12,12 +12,14 @@ const read = (name) => readFileSync(join(here, name), 'utf8')
 
 // `mc/` is the copied Magic Context read layer; the rest is this plugin's Orca-side code.
 const sources = [
+  'mc/query.mjs',
   'mc/read.mjs',
   'mc/identity.mjs',
   'mc/text.mjs',
   'mc/snapshot.mjs',
   'settings.mjs',
-  'protocol.ts'
+  'protocol.ts',
+  'remote/helper-scripts.mjs'
 ]
 
 test('no module writes to the database', () => {
@@ -34,17 +36,26 @@ test('no module writes to the database', () => {
 })
 
 test('the only statements executed outside a prepared query are the read-only pragmas', () => {
-  const execs = [...read('mc/read.mjs').matchAll(/db\.exec\(([^)]*)\)/g)].map((m) => m[1])
+  const execs = [...read('mc/query.mjs').matchAll(/db\.exec\(([^)]*)\)/g)].map((m) => m[1])
   assert.deepEqual(execs, ["'pragma busy_timeout = 3000'", "'pragma query_only = 1'"])
 })
 
 test('the connection asks for read-only before anything is queried', () => {
-  const source = read('mc/read.mjs')
+  const source = read('mc/query.mjs')
   assert.match(source, /new DatabaseSync\(path, \{ readOnly: true \}\)/)
-  const readOnlyAt = source.indexOf('{ readOnly: true }')
-  const queryOnlyAt = source.indexOf("pragma query_only")
-  const firstSelectAt = source.indexOf('select ')
-  assert.ok(readOnlyAt < queryOnlyAt && queryOnlyAt < firstSelectAt, 'order: readOnly → query_only → queries')
+  const openAt = source.indexOf('function openReadOnly')
+  const body = source.slice(openAt, source.indexOf('\n}', openAt))
+  const readOnlyAt = body.indexOf('{ readOnly: true }')
+  const queryOnlyAt = body.indexOf('pragma query_only')
+  const firstSelectAt = body.indexOf('select ')
+  assert.ok(readOnlyAt >= 0 && readOnlyAt < queryOnlyAt && firstSelectAt === -1, 'order: readOnly → query_only → no query in open')
+})
+
+test('the remote helpers open the database read-only and never create it', () => {
+  const source = read('remote/helper-scripts.mjs')
+  assert.match(source, /'\?mode=ro'/)
+  assert.match(source, /pragma query_only = 1/)
+  assert.match(source, /new DatabaseSync\(dbPath, \{ readOnly: true \}\)/)
 })
 
 test('the worker never opens the database itself: it goes through the read module', () => {
@@ -94,6 +105,7 @@ test('the worker only reaches the orca members the worker API actually has', () 
 test('every module imports only orca, node builtins and relative files', () => {
   const files = [
     'mc/read.mjs',
+    'mc/query.mjs',
     'mc/identity.mjs',
     'mc/identity.test.mjs',
     'panel/sessions.test.mjs',
@@ -120,6 +132,11 @@ test('every module imports only orca, node builtins and relative files', () => {
     'host.test.mjs',
     'host-session.test.mjs',
     'event-scope.test.mjs',
+    'remote/cli.mjs',
+    'remote/helper-scripts.mjs',
+    'remote/helper-scripts.test.mjs',
+    'remote/session.mjs',
+    'remote/session.test.mjs',
     '../worker/main.mjs',
     '../scripts/render-panel.mjs'
   ]
