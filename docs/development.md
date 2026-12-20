@@ -207,8 +207,10 @@ uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `ch
 `structured-agent-session-2d3f7393-…:1257a0f8-a9f6-440a-a731-db3e9f84ddd5` 重算 leaf 完全吻合，这条写进了用例。
 
 `agents.list` 的行里**没有** `paneKey`（Orca 内部用它换 `terminalId`，而结构化 chat 的 `terminalId` 是 null），
-所以会话来自列表或你手动选的那一个时，面板写 `Orca —`，不从 pid、路径、转录文件名里猜。同一条也作为
-stablyai/orca#55425 的具体诉求提给了上游（行里带 `paneKey` 或 `orcaSessionId`）。
+所以会话来自列表或你手动选的那一个时，面板写 `Orca —`，不从 pid、路径、转录文件名里猜。**选中期间 live agent 的事件照常到达**，
+也带着它自己的 `sessionId` / `orcaSessionId`（`hint` 会记下），但快照只在 `sessionSource === 'event'` 时输出
+`orcaSessionId`：选中压过事件，此刻显示的不是那场 live 对话，若把事件的 id 印上去就是把另一场对话的 Orca 会话 id
+安到选中的会话头上。同一条也作为 stablyai/orca#55425 的具体诉求提给了上游（行里带 `paneKey` 或 `orcaSessionId`）。
 
 ### 工作区会话列表（按项目）
 
@@ -386,7 +388,8 @@ SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走
 | 45 | `render-panel.mjs` 用真实库按工作区目录走会话列表 | ✅ `node scripts/render-panel.mjs --workspace /home/shay/extensions` 输出 `sessions: 6 of 6 in 7d — dir:19a35d74c224 (workspace) [...]`，面板正文含 `Sessions in this workspace · last 7 days` |
 | 46 | 全树测试与 manifest 校验在新结构下通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 136/136；`orca plugin validate .` exit 0；`src/source.test.mjs` 的 import / 只读扫描已含 `mc/identity.mjs`、`mc/identity.test.mjs`、`panel/sessions.test.mjs` |
 | 47 | 面板 frame 可达的模块不 import 任何 `node:` 内置（CSP `script-src 'self'` 会拦） | ✅ `src/source.test.mjs`「modules the panel frame loads import no node builtins」沿 `panel/panel.mjs` 的 import 图递归检查 `panel/orca-ids.mjs`、`event-scope.mjs`；把 `import { createHash } from 'node:crypto'` 加回 `orca-ids.mjs` → 该例红（其余 6 例仍绿）。`src/panel/orca-ids.test.mjs` 纯 JS SHA-256 与 Node 的 `createHash` 在 `abc`、55/56/64 字节边界、UTF-8 多块、1000 字节输入上逐一对齐（含固定 `sha256("abc")` 向量）；把 padding 的 `+9` 改成 `+8` → 该例红 |
-| 48 | Windows Orca 1.4.308 真机面板加载失败（`Failed to fetch dynamically imported module …/src/panel/panel.mjs`，日志 `blocked script-src-elem node::`） | ⏳ 已改为纯 JS SHA-256、本地 136/136 与 validate 通过；待该机重载面板复核。修复前 `orca plugin check` 与 Node 测试全绿是因为它们都在 Node 进程里，见上面「为什么面板是 `.mjs`」 |
+| 48 | Windows Orca 1.4.308 真机面板加载失败（`Failed to fetch dynamically imported module …/src/panel/panel.mjs`，日志 `blocked script-src-elem node::`） | ✅ Windows Orca 1.4.308 该机复核：换成纯 JS SHA-256 后面板正常加载、会话列表 7 条、`[current]` 标记正确、点击切换 `picked` 生效（该机同时报出第 49 条）。修复前 `orca plugin check` 与 Node 测试全绿是因为它们都在 Node 进程里，见上面「为什么面板是 `.mjs`」 |
+| 49 | 选中（`picked`）期间 live agent 事件到达：不得把事件的 `orcaSessionId` 输出到选中的会话上 | ✅ `src/worker.test.mjs`「Orca`s own session id is reported for the session an event named, and only then」：先 `mc.select` 选中 `SESSION`，再发带另一会话 `sessionId` + `orcaSessionId: ORCA_SESSION` 的 `mc.refresh`，断言仍 `sessionSource === 'picked'`、`session.shortId` 为选中会话、`orcaSessionId === null`、日志 `orca=- from=picked`；变异：把输出守卫退回「直接用 `hint.orcaSessionId`」→ 该用例红 |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺

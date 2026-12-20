@@ -1110,6 +1110,23 @@ test('Orca`s own session id is reported for the session an event named, and only
     const picked = await orca.handlers.get('mc.snapshot')(undefined, panelContext)
     assert.equal(picked.sessionSource, 'picked')
     assert.equal(picked.orcaSessionId, null)
+
+    // A live agent event keeps arriving while the pick is on screen. It names its own session and
+    // Orca conversation, but a pick outranks events: the panel still shows the picked session, and
+    // that event's Orca id describes a different conversation, so it must not appear beside it.
+    const duringPick = await orca.handlers.get('mc.refresh')(
+      {
+        workspaceId: 'folder:w1',
+        terminalIds: ['t1'],
+        sessionId: 'other-live-session',
+        orcaSessionId: ORCA_SESSION
+      },
+      panelContext
+    )
+    assert.equal(duringPick.sessionSource, 'picked')
+    assert.equal(duringPick.session.shortId, SESSION.slice(0, 8))
+    assert.equal(duringPick.orcaSessionId, null, 'a live event cannot lend its Orca id to a picked session')
+    assert.match(orca.logs.join('\n'), /orca=- from=picked/)
   } finally {
     await deactivate()
     cleanup()

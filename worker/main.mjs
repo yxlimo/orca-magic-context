@@ -429,11 +429,16 @@ export default async function activate(orca) {
       answer?.answered === true
         ? `${diag?.rows}/${diag?.withSession}/${diag?.matched}`
         : hostReason('agents.list', scope)
-    // Orca's id is reported only when the session on screen is the one the event named. That invariant
-    // is held by `noteHint` (it stores the id only alongside a session from an event, and clears it
-    // when the session comes from a choice or the workspace moves), so there is nothing to re-check
-    // here — a second guard would be a branch no test could ever make differ.
-    const orcaShown = hint.orcaSessionId === '' ? null : (hint.orcaSessionId ?? null)
+    // Orca's id belongs to the event that carried it, so it is reported only when the session on
+    // screen IS that session (`event` is the only source that names the same one). `noteHint` does
+    // not know the persistent choice, and live events keep arriving while a picked session is
+    // shown: storing their id is fine, but lending it to the pick would print another
+    // conversation's Orca id beside the picked session. Picks and `agents.list` have no Orca id —
+    // dash instead.
+    const orcaShown =
+      sessionSource === 'event' && typeof hint.orcaSessionId === 'string' && hint.orcaSessionId !== ''
+        ? hint.orcaSessionId
+        : null
     const projectLabel = projectPath === null ? '-' : `${projectPath.slice(0, 24)}(${projectFrom})`
     const sessionCount =
       projectRead === null ? '-' : projectRead.ok ? `${projectRead.sessions.length}/${projectRead.total}` : 'error'
@@ -640,10 +645,10 @@ export default async function activate(orca) {
       : sessionCleared || workspaceMoved
         ? null
         : hint.sessionId
-    // Orca's own id for the conversation rides on the event that named the session, so it is only
-    // meaningful while that event's session is the one on screen. Once the session comes from
-    // anywhere else (a choice, `agents.list`, a workspace move) there is no Orca id to report — the
-    // panel writes a dash rather than leaving a stale one that describes a different conversation.
+    // Orca's own id rides on the event that named the session, so it is dropped as soon as an
+    // event stops naming one and on a workspace move. A pick is persistent state this function does
+    // not read: events keep arriving while a pick is shown, so `read` reports the stored id only
+    // when the event's session is actually the one on screen (`sessionSource === 'event'`).
     const orcaSessionId = sessionGiven && typeof input?.orcaSessionId === 'string' ? input.orcaSessionId : null
     // It is explained by the same answer as the session id, so a change in it means the displayed
     // explanation is out of date even when the session itself did not move.
