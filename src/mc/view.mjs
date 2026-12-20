@@ -274,23 +274,11 @@ function historyRows(source, now) {
       tone: TONES.text
     })
   }
-  if (source.lastDreamerRunAt) {
-    rows.push({
-      label: 'Dreamer',
-      value: `last ${formatRelativeTime(source.lastDreamerRunAt, now)}`,
-      tone: TONES.muted
-    })
-  }
-  rows.push(...dreamerUnsupportedRows(source))
-  rows.push(...dreamerFailureRows(source))
   return rows
 }
 
 function knowledgeSections(source, now) {
-  const rows = [
-    { label: 'Memories', value: String(source.memoryCount), tone: TONES.accent },
-    { label: 'Notes', value: String(source.sessionNoteCount ?? 0), tone: TONES.muted }
-  ]
+  const rows = [{ label: 'Notes', value: String(source.sessionNoteCount ?? 0), tone: TONES.muted }]
   if ((source.archivedCompartmentCount ?? 0) > 0) {
     rows.push({
       label: 'Archived compartments',
@@ -298,22 +286,6 @@ function knowledgeSections(source, now) {
       tone: TONES.muted
     })
   }
-  if ((source.readySmartNoteCount ?? 0) > 0) {
-    rows.push({
-      label: 'Smart Notes',
-      value: `${source.readySmartNoteCount} ready`,
-      tone: TONES.accent
-    })
-  }
-  if (source.lastDreamerRunAt) {
-    rows.push({
-      label: 'Dreamer',
-      value: `last ${formatRelativeTime(source.lastDreamerRunAt, now)}`,
-      tone: TONES.muted
-    })
-  }
-  rows.push(...dreamerUnsupportedRows(source))
-  rows.push(...dreamerFailureRows(source))
   return [{ title: 'Knowledge', labelWidth: 23, rows }]
 }
 
@@ -405,7 +377,6 @@ export function statusSections(source, now) {
       title: 'Memory',
       labelWidth: 9,
       rows: [
-        { label: 'Active', value: String(source.memoryCount), tone: TONES.accent },
         { label: 'Injected', value: String(source.memoryBlockCount), tone: TONES.muted }
       ]
     }
@@ -480,10 +451,48 @@ export function buildStatusView(source, { now = Date.now(), version = '' } = {})
         }
       : null,
     sections: statusSections(source, now),
-    warnings: source.warnings ?? []
+    warnings: []
   }
 }
 
+/**
+ * The project-wide half of Magic Context's information: memories, smart notes and dream runs that
+ * belong to the project, not to whichever conversation is on screen. Drawn once at the bottom of
+ * the panel, never inside a session's fold.
+ */
+export function buildProjectView(project, { now = Date.now() } = {}) {
+  if (project === null || project === undefined) return null
+  const countText = (value) => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '—')
+  const rows = [
+    { label: 'Project', value: typeof project.projectPath === 'string' ? project.projectPath : '—', tone: TONES.muted },
+    { label: 'Memories active', value: countText(project.memoryCount), tone: TONES.accent },
+    { label: 'Smart notes ready', value: countText(project.readySmartNoteCount), tone: TONES.muted },
+    {
+      label: 'Dreamer last run',
+      value:
+        typeof project.lastDreamerRunAt === 'number' && project.lastDreamerRunAt > 0
+          ? `last ${formatRelativeTime(project.lastDreamerRunAt, now)}`
+          : '—',
+      tone: TONES.muted
+    }
+  ]
+  const failures = Array.isArray(project.dreamerFailures) ? project.dreamerFailures : []
+  for (const failure of failures) {
+    if (failure !== null && typeof failure === 'object' && typeof failure.task === 'string') {
+      rows.push({ label: 'Dreamer failing', value: failure.task, tone: TONES.warning })
+    }
+  }
+  const warnings =
+    failures.length === 0
+      ? []
+      : [
+          {
+            text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
+            tone: 'warning'
+          }
+        ]
+  return { projectPath: project.projectPath ?? null, rows, warnings }
+}
 /** A row of the view, laid out as Magic Context prints it: label column, value flush right. */
 export function formatRowText(row, labelWidth, width) {
   const label = row.label.padEnd(labelWidth)

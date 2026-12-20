@@ -71,7 +71,8 @@ test('the sections and their rows are Magic Context`s, in its order', (t) => {
   const { dbPath, cleanup } = setup()
   t.after(cleanup)
 
-  const view = snapshotOf(dbPath).view
+  const snapshot = snapshotOf(dbPath)
+  const view = snapshot.view
   assert.deepEqual(titles(view), [
     'Tags',
     'Reductions',
@@ -105,10 +106,19 @@ test('the sections and their rows are Magic Context`s, in its order', (t) => {
     'History block: ~1K tok',
     // 745904 × 30% × 15% = 33565, printed the way Magic Context prints it.
     'Budget: ~34K tok (4% used)',
-    'Dreamer: last 5d ago',
-    'Dreamer failing: curate'
   ])
-  assert.deepEqual(rows(view, 'Memory'), ['Active: 2', 'Injected: 3'])
+  assert.deepEqual(rows(view, 'Memory'), ['Injected: 3'])
+  // Project-wide rows are not repeated inside the session's status: they sit in `project`.
+  assert.deepEqual(
+    snapshot.project.rows.map((row) => `${row.label}: ${row.value}`),
+    [
+      `Project: ${PROJECT}`,
+      'Memories active: 2',
+      'Smart notes ready: 1',
+      'Dreamer last run: last 5d ago',
+      'Dreamer failing: curate'
+    ]
+  )
 })
 
 test('the token bar is the attribution of the cached m[0] blocks', (t) => {
@@ -151,8 +161,9 @@ test('a failing maintenance task is named, not hidden behind a blank row', (t) =
   const { dbPath, cleanup } = setup()
   t.after(cleanup)
 
-  const view = snapshotOf(dbPath).view
-  assert.deepEqual(view.warnings, [
+  const snapshot = snapshotOf(dbPath)
+  assert.deepEqual(snapshot.view.warnings, [])
+  assert.deepEqual(snapshot.project.warnings, [
     {
       text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
       tone: 'warning'
@@ -210,11 +221,16 @@ test('a count that could not be read shows a dash, never a zero', (t) => {
   t.after(cleanup)
 
   const status = readStatus(dbPath, { sessionId: SESSION, now: NOW })
-  const view = buildSnapshot(status, NOW, { version: '0.49.132' }).view
+  const snapshot = buildSnapshot(status, NOW, { version: '0.49.132' })
+  const view = snapshot.view
   assert.deepEqual(rows(view, 'Tags'), ['Active: —', 'Dropped: —', 'Total: —'])
   assert.ok(status.errors.some((error) => error.field === 'tags'))
   // Every other section still draws: one unreadable table costs its own rows only.
-  assert.deepEqual(rows(view, 'Memory'), ['Active: 2', 'Injected: 3'])
+  assert.deepEqual(rows(view, 'Memory'), ['Injected: 3'])
+  assert.equal(
+    snapshot.project.rows.find((row) => row.label === 'Memories active')?.value,
+    '2'
+  )
 })
 
 test('an unreadable database says so instead of drawing a view', (t) => {
@@ -249,17 +265,24 @@ test('a compacted session swaps to Magic Context`s knowledge view', (t) => {
   const { dbPath, cleanup } = setup()
   t.after(cleanup)
 
-  const view = snapshotOf(dbPath, { config: { compaction_enabled: false } }).view
+  const snapshot = snapshotOf(dbPath, { config: { compaction_enabled: false } })
+  const view = snapshot.view
   assert.deepEqual(titles(view), ['Knowledge'])
   assert.deepEqual(rows(view, 'Knowledge'), [
-    'Memories: 2',
     'Notes: 2',
     // The fixture has compartments, so Magic Context lists them in the knowledge view too.
-    'Archived compartments: 2',
-    'Smart Notes: 1 ready',
-    'Dreamer: last 5d ago',
-    'Dreamer failing: curate'
+    'Archived compartments: 2'
   ])
+  assert.deepEqual(
+    snapshot.project.rows.map((row) => `${row.label}: ${row.value}`),
+    [
+      `Project: ${PROJECT}`,
+      'Memories active: 2',
+      'Smart notes ready: 1',
+      'Dreamer last run: last 5d ago',
+      'Dreamer failing: curate'
+    ]
+  )
 })
 
 test('the project session list marks the session on screen and says how many it left out', () => {

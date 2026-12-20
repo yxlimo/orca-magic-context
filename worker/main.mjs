@@ -21,8 +21,9 @@ import {
   resolveDbPath
 } from '../src/mc/read.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
-import { buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
+import { buildSessionDetail, buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
 import { readMcVersion } from '../src/mc/source.mjs'
+import { resolveSessionTitles, titleCounts } from '../src/session-titles.mjs'
 
 /** The status bar item this worker updates; it matches `contributes.statusBarItems[0].id`. */
 const STATUS_BAR_ID = 'context'
@@ -160,6 +161,7 @@ export default async function activate(orca) {
    * Logged once per database, and again whenever the answer changes (Magic Context filling in).
    */
   let footprintLine = null
+  let titlesLine = null
   function logFootprint(status) {
     const footprint = status?.footprint
     if (!footprint) {
@@ -456,17 +458,38 @@ export default async function activate(orca) {
       log(`mc: workspace ${agentLineNow}`)
     }
     const asked = ids[0] ?? null
-    const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
+    const status = readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1), projectPath })
     // A project read that failed proves nothing about its sessions, so the panel gets no list rather
     // than an empty one it would read as "no sessions recorded" — the failure goes to the log.
     const sessionsFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
+    const listReadable = projectPath !== null && !sessionsFailed
+    const rawSessions = listReadable && projectRead?.ok ? projectRead.sessions : []
+    // Labels come from Orca: open tabs name themselves in `agents.list`, past sessions in
+    // `agent.listSessions` (history:read). Matching uses the same id normaliser as the lookup.
+    const openTitleRows = [...(contextList?.all ?? []), ...(focusedList?.all ?? [])]
+    let titledSessions = resolveSessionTitles(rawSessions, { openAgents: openTitleRows })
+    if (listReadable && titledSessions.some((row) => row.title === null)) {
+      const historyAnswer = await hostCall('agent.listSessions', { limit: 200 }, 'titles')
+      titledSessions = resolveSessionTitles(rawSessions, {
+        openAgents: openTitleRows,
+        historySessions: Array.isArray(historyAnswer?.sessions) ? historyAnswer.sessions : []
+      })
+    }
+    if (listReadable) {
+      const named = titleCounts(titledSessions)
+      const lineNow = `${named.open}/${named.history}/${named.missing}`
+      if (lineNow !== titlesLine) {
+        titlesLine = lineNow
+        log(`mc: session titles open=${named.open} history=${named.history} missing=${named.missing}`)
+      }
+    }
     const sessions =
       projectPath === null || sessionsFailed
         ? null
         : buildSessions({
             project: projectPath,
             from: projectFrom,
-            sessions: projectRead?.ok ? projectRead.sessions : [],
+            sessions: titledSessions,
             total: projectRead?.ok ? projectRead.total : 0,
             // The row actually on screen — not the id that was asked for, which may have no row yet
             // (`not-written-yet`); then no row carries the marker.
@@ -739,6 +762,32 @@ export default async function activate(orca) {
     return snapshot
   })
 
+
+  /**
+   * One listed session's own status, read when its fold opens. This is a display read, not a pick:
+   * it changes neither the shown session nor any choice.
+   */
+  orca.panels.handle('mc.session', async (input, context) => {
+    subscribe(context)
+    await refreshSettings()
+    const asked = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
+    if (asked === '') {
+      return { ok: false, sessionId: null, contextPercent: null, view: null, error: 'no session id' }
+    }
+    const dbPath = resolveDbPath(settings.dbPath)
+    const ids = sessionIdsFor(asked)
+    const status = readStatus(dbPath, { sessionId: ids[0] ?? asked, aliases: ids.slice(1) })
+    const detail = buildSessionDetail(status, Date.now(), {
+      version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+    })
+    if (detail.ok) {
+      log(`mc: mc.session answered session=${detail.sessionId.slice(0, 8)}`)
+    } else {
+      log(`mc: mc.session failed session=${asked.slice(0, 8)} — ${detail.error}`)
+    }
+    schedule()
+    return detail
+  })
   // The manifest's status bar item is what starts this worker: read once so the item is right
   // immediately, then let the poll keep it current.
   teardown = () => {

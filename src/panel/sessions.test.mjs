@@ -1,45 +1,79 @@
 // The workspace's session list in the panel, driven the way a person uses it: the shipping
-// `panel.mjs` runs against the `orca` stand-in, a test presses a row and reads the request the
-// panel made.
+// `panel.mjs` runs against the `orca` stand-in, tests toggle folds, press buttons and read what is
+// drawn.
 //
-// The list is Magic Context's own record of this workspace's project (seven days, subagents
-// excluded), so it is there even when Orca has no live agent for the pane. Pressing a row shows
-// that session; while one is shown, "Live conversation" is the way back to the active agent.
+// Each session is its own fold, titled by Orca's tab name (never by an id), with that session's
+// Magic Context status inside. Project-wide information is drawn once at the bottom, outside all
+// folds, and stays visible even when no session is identified.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { readStatus } from '../mc/read.mjs'
 import { buildSessions, buildSnapshot } from '../mc/snapshot.mjs'
-import { SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
+import { PROJECT, SESSION, fixtureDb, tempDir } from '../mc/test-fixture.mjs'
 import { mountPanel, renderToText } from './render.mjs'
 
 const NOW = 1_700_000_180_000
 const OTHER = 'b0b0b0b0-1111-2222-3333-444444444444'
 
 /** Two sessions in the project: the one on screen, and one from two hours earlier. */
-function projectSessions({ current = SESSION, from = 'workspace', more = 0 } = {}) {
+function projectSessions({ current = SESSION, from = 'workspace', more = 0, rows = null } = {}) {
   return buildSessions({
     project: 'git:abc123',
     from,
     now: NOW,
     current,
     total: 2 + more,
-    sessions: [
-      { sessionId: SESSION, harness: 'pi', lastResponseTime: NOW },
-      { sessionId: OTHER, harness: 'opencode', lastResponseTime: NOW - 2 * 3600_000 }
+    sessions: rows ?? [
+      {
+        sessionId: SESSION,
+        harness: 'pi',
+        lastResponseTime: NOW,
+        title: 'Fix login bug',
+        titleSource: 'open'
+      },
+      {
+        sessionId: OTHER,
+        harness: 'opencode',
+        lastResponseTime: NOW - 2 * 3600_000,
+        title: 'Old investigation',
+        titleSource: 'history'
+      }
     ]
   })
 }
 
-function snapshotWith(sessions, sessionSource = null, sessionId = SESSION) {
+function snapshotWith(sessions, sessionSource = null, sessionId = SESSION, projectPath = PROJECT) {
   const temp = tempDir()
   fixtureDb(temp.dbPath)
   const snapshot = buildSnapshot(
-    readStatus(temp.dbPath, { sessionId, now: NOW, config: { execute_threshold_percentage: 30 } }),
+    readStatus(temp.dbPath, {
+      sessionId,
+      projectPath,
+      now: NOW,
+      config: { execute_threshold_percentage: 30 }
+    }),
     NOW,
     { version: '0.49.132', sessions, sessionSource }
   )
   return { snapshot, cleanup: temp.cleanup }
+}
+
+function historicalDetail(baseView) {
+  return {
+    ok: true,
+    sessionId: OTHER,
+    harness: 'opencode',
+    contextPercent: 12,
+    error: null,
+    view: {
+      ...baseView,
+      headline: {
+        left: { text: 'HISTORICAL 12.0% / 30%', tone: 'accent' },
+        right: { text: '20K / 200K tokens', tone: 'accent' }
+      }
+    }
+  }
 }
 
 /** The panel, primed with `snapshot`; requests it makes are collected in `requests`. */
@@ -48,87 +82,205 @@ async function mount(snapshot, requests = []) {
     initial: { snapshot },
     requestHandler: (name, input) => {
       requests.push({ name, input })
+      if (name === 'mc.session') {
+        return historicalDetail(snapshot.view)
+      }
       return snapshot
     }
   })
 }
 
-test('a project`s sessions are listed newest first, the one on screen marked, and the rest counted', async (t) => {
+test('sessions are folds titled by Orca tab name, never by short id', async (t) => {
   const listed = snapshotWith(projectSessions({ more: 3 }))
   t.after(listed.cleanup)
   const panel = await mount(listed.snapshot)
-
   const text = renderToText(panel.tree())
-  assert.match(text, /\[fold\] Sessions in this workspace · last 7 days/)
-  // The row whose numbers the panel is showing is the marked one; the harness and age say whose it is.
-  assert.match(text, /\[item\] \[current\] 01a25f8c — pi · just now/)
-  assert.match(text, /\[item\] b0b0b0b0 — opencode · 2h ago/)
-  assert.doesNotMatch(text, /\[current\] b0b0b0b0/)
-  // Sessions beyond the cap are counted, not silently dropped.
+
+  assert.match(text, /Sessions in this workspace · last 7 days/)
+  assert.match(text, /\[fold\] Fix login bug — current · pi · just now/)
+  assert.match(text, /\[fold:closed\] Old investigation — opencode · 2h ago/)
+  // The list rows never fall back to short ids.
+  const foldLines = text.split('\n').filter((line) => /\[fold/.test(line))
+  assert.equal(foldLines.length, 2)
+  assert.doesNotMatch(foldLines.join('\n'), /01a25f8c|b0b0b0b0/)
+  // The current fold is open: its own status is inside it. The closed one shows no status.
+  assert.match(text, /\[fold\] Fix login bug[\s\S]*42\.5% \/ 30%/)
+  assert.doesNotMatch(text, /HISTORICAL/)
   assert.match(text, /and 3 more in this window/)
-  // Automatic mode: there is no pick to go back from, so the way back is not offered.
-  assert.doesNotMatch(text, /Live conversation/)
 })
 
-test('pressing a session sends that session as the pick', async (t) => {
+test('project-shared Magic Context rows are drawn once at the bottom, outside every fold', async (t) => {
   const listed = snapshotWith(projectSessions())
   t.after(listed.cleanup)
   const requests = []
   const panel = await mount(listed.snapshot, requests)
 
-  await panel.press('b0b0b0b0')
+  // Open the historical fold; its detail must not duplicate the project-wide rows.
+  await panel.pressFold('Old investigation')
   await panel.settle()
-
-  const select = requests.find((request) => request.name === 'mc.select')
-  assert.ok(select, 'the panel asked the worker to switch')
-  assert.deepEqual(select.input, { sessionId: OTHER })
+  const text = renderToText(panel.tree())
+  assert.match(text, /HISTORICAL 12\.0% \/ 30%/)
+  assert.equal(text.match(/Project shared \(all sessions\) · Magic Context/g)?.length, 1)
+  assert.equal(text.match(/Memories active/g)?.length, 1)
+  assert.equal(text.match(/Smart notes ready/g)?.length, 1)
+  // Every fold sits above the project-shared block; the shared block is after all of them.
+  assert.ok(text.indexOf('Project shared') > text.lastIndexOf('[fold'))
 })
 
-test('a picked session offers the way back to the live conversation, and pressing it clears the pick', async (t) => {
+test('a historical fold reads and switches to its session, and its fold state is independent', async (t) => {
+  const listed = snapshotWith(projectSessions())
+  t.after(listed.cleanup)
+  const requests = []
+  const panel = await mount(listed.snapshot, requests)
+
+  // Closed: no detail request and no historical status content.
+  assert.equal(requests.filter((request) => request.name === 'mc.session').length, 0)
+  assert.doesNotMatch(renderToText(panel.tree()), /HISTORICAL/)
+
+  // Opening the historical fold reads that session and switches to it.
+  await panel.pressFold('Old investigation')
+  await panel.settle()
+  const sessionRequests = requests.filter((request) => request.name === 'mc.session')
+  assert.equal(sessionRequests.length, 1)
+  assert.deepEqual(sessionRequests[0].input, { sessionId: OTHER })
+  const selectRequests = requests.filter((request) => request.name === 'mc.select')
+  assert.equal(selectRequests.length, 1)
+  assert.deepEqual(selectRequests[0].input, { sessionId: OTHER })
+  assert.match(renderToText(panel.tree()), /\[fold\] Old investigation/)
+  assert.match(renderToText(panel.tree()), /HISTORICAL 12\.0% \/ 30%/)
+
+  // Collapsing the current fold does not close the historical one, and hides current status.
+  await panel.pressFold('Fix login bug')
+  const both = renderToText(panel.tree())
+  assert.match(both, /\[fold:closed\] Fix login bug/)
+  assert.match(both, /\[fold\] Old investigation/)
+  assert.match(both, /HISTORICAL 12\.0% \/ 30%/)
+  assert.doesNotMatch(both, /42\.5% \/ 30%/)
+
+  // Collapsing the historical fold hides its content; the request log is unchanged.
+  await panel.pressFold('Old investigation')
+  const closed = renderToText(panel.tree())
+  assert.match(closed, /\[fold:closed\] Old investigation/)
+  assert.doesNotMatch(closed, /HISTORICAL 12\.0% \/ 30%/)
+  assert.equal(requests.filter((request) => request.name === 'mc.session').length, 1)
+  assert.equal(requests.filter((request) => request.name === 'mc.select').length, 1)
+})
+
+test('opening another session fold switches to it; folding the current one selects nothing', async (t) => {
+  const listed = snapshotWith(projectSessions())
+  t.after(listed.cleanup)
+  const requests = []
+  const panel = await mount(listed.snapshot, requests)
+
+  // The current fold is open automatically; collapsing the current fold is only a fold.
+  await panel.pressFold('Fix login bug')
+  assert.equal(requests.filter((request) => request.name === 'mc.select').length, 0)
+  await panel.pressFold('Fix login bug')
+  assert.equal(requests.filter((request) => request.name === 'mc.select').length, 0)
+
+  // Opening another session is the click-to-switch gesture: select plus its own lazy read.
+  await panel.pressFold('Old investigation')
+  await panel.settle()
+  const selects = requests.filter((request) => request.name === 'mc.select')
+  assert.equal(selects.length, 1)
+  assert.deepEqual(selects[0].input, { sessionId: OTHER })
+  const details = requests.filter((request) => request.name === 'mc.session')
+  assert.equal(details.length, 1)
+  assert.deepEqual(details[0].input, { sessionId: OTHER })
+
+  // Collapsing it does not re-select or re-read.
+  await panel.pressFold('Old investigation')
+  await panel.settle()
+  assert.equal(requests.filter((request) => request.name === 'mc.select').length, 1)
+  assert.equal(requests.filter((request) => request.name === 'mc.session').length, 1)
+})
+
+test('a session Orca cannot name is Untitled session, never a short id', async (t) => {
+  const listed = snapshotWith(
+    buildSessions({
+      project: 'git:abc123',
+      from: 'workspace',
+      now: NOW,
+      current: SESSION,
+      total: 1,
+      sessions: [
+        { sessionId: SESSION, harness: 'pi', lastResponseTime: NOW, title: null, titleSource: 'none' }
+      ]
+    })
+  )
+  t.after(listed.cleanup)
+  const text = renderToText((await mount(listed.snapshot)).tree())
+  assert.match(text, /\[fold\] Untitled session — current · pi · just now · tab name unavailable/)
+  const foldLines = text.split('\n').filter((line) => /\[fold/.test(line))
+  assert.equal(foldLines.length, 1)
+  assert.doesNotMatch(foldLines[0], /01a25f8c/)
+})
+
+test('a picked session offers Follow live conversation and still shows exactly one current row', async (t) => {
   const listed = snapshotWith(projectSessions(), 'picked')
   t.after(listed.cleanup)
   const requests = []
   const panel = await mount(listed.snapshot, requests)
 
   const text = renderToText(panel.tree())
-  assert.match(text, /\[item\] Live conversation — follow the active agent again/)
-  // Still exactly one marked row: the live row is the way out, not a second current session.
-  assert.equal(text.match(/\[current\]/g)?.length, 1)
+  assert.match(text, /Live events will not switch a pinned session\./)
+  assert.match(text, /\[button:\] Follow live conversation/)
+  assert.match(text, /\[fold\] Fix login bug — current · pi · just now/)
+  assert.match(text, /\[fold:closed\] Old investigation — opencode · 2h ago/)
+  // No second current marker, and the current fold cannot "pin" something already pinned.
+  assert.equal(text.match(/Pinned session/g)?.length, 1)
+  assert.match(text, /Current session/)
+  assert.doesNotMatch(text, /Pin this session|Show this session/)
 
-  await panel.press('Live conversation')
+  await panel.pressButton('Follow live conversation')
   await panel.settle()
-  const select = requests.find((request) => request.name === 'mc.select')
-  assert.ok(select, 'the panel asked the worker to follow the agent again')
-  assert.deepEqual(select.input, { sessionId: null })
+  assert.deepEqual(requests.find((request) => request.name === 'mc.select')?.input, {
+    sessionId: null
+  })
 })
 
-test('an unknown project draws no list, and a known empty one says it is empty', async (t) => {
+test('an empty project list still shows the current session as its own fold and project rows', async (t) => {
+  const listed = snapshotWith(
+    buildSessions({ project: 'dir:abcdef123456', from: 'workspace', sessions: [], total: 0, now: NOW })
+  )
+  t.after(listed.cleanup)
+  const text = renderToText((await mount(listed.snapshot)).tree())
+  assert.match(text, /No sessions recorded for this project in that window/)
+  assert.match(text, /\[fold\] Current session — pi · 3m ago/)
+  assert.match(text, /42\.5% \/ 30%/)
+  assert.match(text, /Project shared \(all sessions\) · Magic Context/)
+  assert.match(text, /Memories active/)
+})
+
+test('an unknown project draws no session list but still shows current status and project rows', async (t) => {
   const unknown = snapshotWith(null)
   t.after(unknown.cleanup)
-  const unknownText = renderToText((await mount(unknown.snapshot)).tree())
-  assert.doesNotMatch(unknownText, /Sessions in this workspace/)
-  assert.doesNotMatch(unknownText, /\[item\]/)
-
-  const empty = snapshotWith(buildSessions({ project: 'dir:abcdef123456', from: 'session', sessions: [], total: 0, now: NOW }))
-  t.after(empty.cleanup)
-  const emptyText = renderToText((await mount(empty.snapshot)).tree())
-  assert.match(emptyText, /\[fold\] Sessions in this workspace · last 7 days/)
-  assert.match(emptyText, /No sessions recorded for this project in that window/)
-  assert.doesNotMatch(emptyText, /more in this window/)
+  const text = renderToText((await mount(unknown.snapshot)).tree())
+  assert.doesNotMatch(text, /Sessions in this workspace/)
+  assert.match(text, /\[fold\] Current session — pi · 3m ago/)
+  assert.match(text, /42\.5% \/ 30%/)
+  assert.match(text, /Project shared \(all sessions\) · Magic Context/)
+  assert.match(text, /Memories active/)
 })
 
-test('the list still draws when no session is identified for the pane', async (t) => {
+test('with no session identified the list still draws and project-wide information stays visible', async (t) => {
   const temp = tempDir()
   t.after(temp.cleanup)
   fixtureDb(temp.dbPath)
-  const snapshot = buildSnapshot(readStatus(temp.dbPath, { now: NOW }), NOW, {
-    version: '0.49.132',
-    sessions: projectSessions({ current: null })
-  })
+  const snapshot = buildSnapshot(
+    readStatus(temp.dbPath, { now: NOW, projectPath: PROJECT }),
+    NOW,
+    { version: '0.49.132', sessions: projectSessions({ current: null }).rows ? projectSessions({ current: null }) : null }
+  )
   assert.equal(snapshot.session, null, 'the fixture must be the no-session state')
   const text = renderToText((await mount(snapshot)).tree())
   assert.match(text, /No session identified/)
-  // The list is the workspace's, not the missing agent's: it still shows, with no row marked.
-  assert.match(text, /\[item\] 01a25f8c — pi · just now/)
+  assert.match(text, /\[fold:closed\] Fix login bug — pi · just now/)
+  assert.match(text, /\[fold:closed\] Old investigation — opencode · 2h ago/)
   assert.doesNotMatch(text, /\[current\]/)
+  // No current session status, but the project-wide Magic Context rows are still there.
+  assert.doesNotMatch(text, /42\.5% \/ 30%/)
+  assert.match(text, /Project shared \(all sessions\) · Magic Context/)
+  assert.match(text, /Memories active/)
+  assert.match(text, /Smart notes ready/)
 })

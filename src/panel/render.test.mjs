@@ -88,7 +88,7 @@ test('the panel draws Magic Context`s status view, section by section', async (t
   ]
   let cursor = -1
   for (const title of order) {
-    const at = text.indexOf(`\n${title}\n`)
+    const at = text.search(new RegExp(`^\\s*${title}\\s*$`, 'm'))
     assert.ok(at > cursor, `the ${title} section must be present and after the previous one`)
     cursor = at
   }
@@ -98,6 +98,7 @@ test('the panel draws Magic Context`s status view, section by section', async (t
   assert.match(text, /Last reduce anchor {2}175K tok/)
   assert.match(text, /Denominator {2}745904 tokens/)
   assert.match(text, /Injected {2}3/)
+  assert.match(text, /Memories active {2}2/)
   assert.match(text, /session 01a25f8c \(pi\)/)
 })
 
@@ -123,7 +124,8 @@ test('a field that cannot be read costs its own row only: the rest of the panel 
   // The section is still there, with a dash where the value is unknown.
   assert.match(text, /Total {2}—/)
   assert.match(text, /Drops {2}—/)
-  assert.match(text, /Memory\nActive {2}2/)
+  assert.match(text, /Memory\n  Injected {2}3/)
+  assert.match(text, /Memories active {2}2/)
   // ... and the panel does not become an error report: the log carries that.
   assert.equal(
     /read failed|no such table/i.test(text),

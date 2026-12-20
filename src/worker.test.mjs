@@ -31,7 +31,8 @@ function fakeOrca({
   agents = [defaultAgent],
   failing = null,
   stored = null,
-  workspaces = []
+  workspaces = [],
+  historySessions = []
 } = {}) {
   const pushed = []
   const handlers = new Map()
@@ -46,8 +47,15 @@ function fakeOrca({
   const calls = []
   const implemented = new Set(
     statusBarMethod === false
-      ? ['agents.list', 'storage.get', 'storage.set', 'workspace.list']
-      : ['statusBar.update', 'agents.list', 'storage.get', 'storage.set', 'workspace.list']
+      ? ['agents.list', 'agent.listSessions', 'storage.get', 'storage.set', 'workspace.list']
+      : [
+          'statusBar.update',
+          'agents.list',
+          'agent.listSessions',
+          'storage.get',
+          'storage.set',
+          'workspace.list'
+        ]
   )
   /** The plugin's private store: a real key/value bag, so a choice can be seen to survive a restart. */
   const store = new Map(Object.entries(stored ?? {}))
@@ -92,6 +100,9 @@ function fakeOrca({
           // Magic Context project identity; `hostId: 'local'` is the host this worker runs on.
           const rows = typeof workspaces === 'function' ? workspaces(params ?? {}) : workspaces
           return { workspaces: rows, truncated: false }
+        }
+        if (method === 'agent.listSessions') {
+          return { sessions: historySessions, truncated: false }
         }
         if (method === 'agents.list') {
           // A function of the params, so a test can make the panel's workspace and the focused one
@@ -146,7 +157,8 @@ test('activation publishes the status line and answers a panel', async (t) => {
     // The panel is fed the same view its own tests pin.
     assert.equal(snapshot.view.title, '⚡ Magic Context Status')
     const memory = snapshot.view.sections.find((entry) => entry.title === 'Memory')
-    assert.equal(memory.rows.find((row) => row.label === 'Active').value, '2')
+    assert.equal(memory.rows.find((row) => row.label === 'Injected').value, '3')
+    assert.equal(snapshot.project.rows.find((row) => row.label === 'Memories active').value, '2')
     assert.equal(snapshot.view.sections.length, 7)
     assert.deepEqual(snapshot.errors, [])
   } finally {
@@ -937,6 +949,9 @@ test('the list shows from the workspace`s project even when no session is identi
     assert.equal(snapshot.sessions.project, project)
     assert.equal(snapshot.sessions.from, 'workspace')
     assert.deepEqual(snapshot.sessions.rows.map((row) => [row.id, row.current]), [['other-session', false]])
+    // With no session identified, project-wide Magic Context data is still answered for the panel.
+    assert.equal(snapshot.project.projectPath, project)
+    assert.ok(snapshot.project.rows.some((row) => row.label === 'Memories active'))
   } finally {
     await deactivate()
     cleanup()
@@ -1127,6 +1142,125 @@ test('Orca`s own session id is reported for the session an event named, and only
     assert.equal(duringPick.session.shortId, SESSION.slice(0, 8))
     assert.equal(duringPick.orcaSessionId, null, 'a live event cannot lend its Orca id to a picked session')
     assert.match(orca.logs.join('\n'), /orca=- from=picked/)
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+
+test('session rows are named by Orca tabs or history, and mc.session reads one without switching', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: SESSION, project, harness: 'pi', at: Date.now() - 1000 })
+  addSession(dbPath, { sessionId: 'old-session', project, harness: 'opencode', at: Date.now() - 2 * 3600_000 })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [workspace],
+    agents: [{ ...defaultAgent, title: 'Fix login bug' }],
+    historySessions: [{ sessionId: 'old-session', title: 'Old investigation' }]
+  })
+  try {
+    await activate(orca)
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.deepEqual(
+      snapshot.sessions.rows.map((row) => [row.id, row.title, row.titleSource, row.current]),
+      [
+        [SESSION, 'Fix login bug', 'open', true],
+        ['old-session', 'Old investigation', 'history', false]
+      ]
+    )
+    assert.ok(
+      orca.calls.some(
+        (call) => call.method === 'agent.listSessions' && call.params?.limit === 200
+      ),
+      'history supplies names for sessions with no open tab'
+    )
+    assert.match(orca.logs.join('\n'), /session titles open=1 history=1 missing=0/)
+
+    const pushedBefore = orca.pushed.length
+    const detail = await orca.handlers.get('mc.session')({ sessionId: 'old-session' }, panelContext)
+    assert.equal(detail.ok, true)
+    assert.equal(detail.sessionId, 'old-session')
+    assert.equal(detail.view.title, '⚡ Magic Context Status')
+    assert.equal(
+      detail.view.sections.some((section) => section.title === 'Project shared'),
+      false
+    )
+    assert.equal(orca.pushed.length, pushedBefore, 'a detail read does not replace the panel snapshot')
+    const stillCurrent = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(stillCurrent.session.shortId, SESSION.slice(0, 8))
+    assert.equal(stillCurrent.sessionSource, 'context')
+  } finally {
+    await deactivate()
+    cleanup()
+  }
+})
+
+
+test('when agent.listSessions is refused, open tab titles stay and unknown rows are Untitled', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: SESSION, project, harness: 'pi', at: Date.now() - 1000 })
+  addSession(dbPath, { sessionId: 'old-session', project, harness: 'opencode', at: Date.now() - 2 * 3600_000 })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const failing = {
+    methods: ['agent.listSessions'],
+    message: 'history:read was not granted',
+    now: true
+  }
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [workspace],
+    agents: [{ ...defaultAgent, title: 'Fix login bug' }],
+    historySessions: [{ sessionId: 'old-session', title: 'Old investigation' }],
+    failing
+  })
+  try {
+    await activate(orca)
+    const failedLines = () =>
+      orca.logs.filter((line) => line.includes('agent.listSessions failed'))
+    const first = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.deepEqual(
+      first.sessions.rows.map((row) => [row.id, row.title, row.titleSource]),
+      [
+        [SESSION, 'Fix login bug', 'open'],
+        ['old-session', null, 'none']
+      ]
+    )
+    assert.equal(failedLines().length, 1)
+    await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.equal(failedLines().length, 1, 'the same refusal is one log line, not one per read')
+
+    // The grant is approved later: the list fills in without a reload.
+    failing.now = false
+    const recovered = await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    assert.deepEqual(
+      recovered.sessions.rows.map((row) => [row.id, row.title, row.titleSource]),
+      [
+        [SESSION, 'Fix login bug', 'open'],
+        ['old-session', 'Old investigation', 'history']
+      ]
+    )
+    assert.match(orca.logs.join('\n'), /agent\.listSessions answers again/)
   } finally {
     await deactivate()
     cleanup()

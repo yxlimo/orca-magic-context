@@ -11,7 +11,9 @@ mc: 120.5K (16%) · idle
 `idle` / `historian` / `⚠ historian failed` 是 historian 的状态。点开右栏面板能看到 MC 侧栏那一整套板块：
 
 面板正文就是 MC 自己 `/ctx-status` 的那一屏：同样的标题、同样的行、同样的顺序和数字格式，所以两边
-不会对不上。
+不会对不上。面板按会话折叠：每个会话一项，标题用 Orca 的 tab 名（历史会话用 Orca 的历史记录补，取不到写
+`Untitled session`，不拿 id 当标题），当前会话默认展开；底部 `Project shared (all sessions)` 是项目共享信息，
+始终只画一次，没有识别出会话时也照样显示。
 
 | 位置 | 里面有什么 |
 | --- | --- |
@@ -24,11 +26,13 @@ mc: 120.5K (16%) · idle
 | Pending Queue | 待执行操作数、compaction marker 是否健康 |
 | Context Details | 受保护 tag 数、是否子代理、分母、窗口来源 |
 | Cache TTL | 配置的 TTL、上次响应时间、剩余时间、自动执行的阈值 |
-| History Compression | history 块大小、预算与占用比、dreamer 最近运行、失败/跳过的任务 |
+| History Compression | history 块大小、预算与占用比 |
 | Config | 配置代次与采用时间（MC 运行时才有，没写盘时不显示这一节） |
-| Memory | active 记忆数、注入到记忆块里的条数 |
+| Memory | 注入到记忆块里的条数（`Injected`） |
 
-图里那种「A background maintenance task keeps failing on its schedule」的告警也会照原样出现在面板底部。
+以上都是**单个会话**自己的状态，画在对应会话的折叠项里。下面这些是**项目共享**的信息，画在面板底部 `Project shared (all sessions) · Magic Context` 一块，只出现一次，没有识别出会话时也照常显示：`Project`、`Memories active`、`Smart notes ready`、`Dreamer last run` 和失败/跳过的任务。
+
+图里那种「A background maintenance task keeps failing on its schedule」的告警也会照原样出现在底部的项目共享块里。
 
 
 读不到的项显示 `—`（比如 MC 还没记过 context 窗口大小），不会用 0 冒充；是哪一项读不到，去
@@ -126,12 +130,14 @@ worker（读数据库的那部分）跑在**装插件的 orca 主机**上，也�
 | `pollSeconds` | `5` | 刷新间隔。 |
 | `dbPath` | 空 | 留空用 `~/.local/share/cortexkit/magic-context/context.db`。 |
 
-权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`。
+权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`、`history:read`。
 
 - `workspace:read` 用来接收「工作区变了」事件（切换项目、开新终端），并查 `workspace.list` 拿到工作区目录：
   会话列表按这个目录在 Magic Context 里的项目列（见下面「会话列表」）。
 - `agent:read` 用来问 orca 某个工作区里有哪些 agent，只决定没有列表选择时的自动答案（事件 > 本工作区 >
   聚焦工作区）。每次读问两次（本工作区 + 聚焦工作区），都是本地调用，不读库。
+- `history:read` 用来调 `agent.listSessions` 给项目里的历史会话补标题（Host API 1.9，需 orca 1.4.259 起）；
+  被拒绝时列表仍然显示，只是没标题的会话写成 `Untitled session`。
 - `storage:own` 只存一样东西：每个工作区你选中的会话（见下面「会话列表」）。没有这个授权时选择只在本次运行
   内有效，日志会说明。
 
@@ -172,16 +178,18 @@ orca 给的那条 id 与库里的键不总是同一个形态：pi 报的是会�
 面板不是静态的：agent 每走一步都会重读一次库（400 ms 内合并，不会一个 token 一次请求）；切项目、开新终端也会
 立刻重读。默认再叠一层 5 秒轮询兜底。
 
-### 会话列表：这个工作区的项目，最近 7 天
+### 会话列表：每个会话一个可折叠项
 
-orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/orca#55425）。面板不猜：它按**面板所在工作区的目录**算出 Magic Context 的项目（有 git 用根提交 `git:<sha>`，否则目录哈希 `dir:<…>`），把该项目**最近 7 天、非子代理**的会话列成可折叠的一节 `Sessions in this workspace · last 7 days`。每行是 8 位短 id · harness · 相对时间（如 `01a25f8c · pi · just now`），正在显示的那行带 `[current]`；`and N more in this window` 表示还有多少行没画。别的 harness 写进同一个项目的会话（如 opencode）也在列表里；同仓库的 worktree / clone 共享根提交，所以也共享列表。
+orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/orca#55425）。面板不猜：它按**面板所在工作区的目录**算出 Magic Context 的项目（有 git 用根提交 `git:<sha>`，否则目录哈希 `dir:<…>`），把该项目**最近 7 天、非子代理**的会话列在 `Sessions in this workspace · last 7 days` 下面。每个会话是一个独立的可折叠项，标题是 Orca 的 tab 名：打开的 tab 取 `agents.list` 的 `title`，已经关掉的旧会话用 `agent.listSessions` 的历史标题补；两处都拿不到就写 `Untitled session`（描述里带 `tab name unavailable`），**不会拿短 id 当标题**。每项下面一行写 `current · pi · just now`，当前显示的会话带 `current`，该折叠项默认展开；`and N more in this window` 表示还有多少行没画。别的 harness 写进同一个项目的会话（如 opencode）也在列表里；同仓库的 worktree / clone 共享根提交，所以也共享列表。
 
-点一行就把面板切到那个会话，并按**工作区**记住（重启 orca 后还在）：选中压过自动规则，也压过别的 agent 的事件。点列表里的 `Live conversation` 回到自动答案；选中的会话离开项目的近 7 天列表（或换了项目）时也会自动回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
+点开**另一个**会话的折叠项就是切换：它展开并选中那个会话（`mc.select`），同时懒读一份该会话自己的状态（`mc.session`，只画该会话的板块，不重复项目共享信息）。折叠当前会话只是收起，不改变选择。折叠状态按会话各自记，重启后不保留。选中压过自动规则，也压过别的 agent 的事件；选中的会话离开项目的近 7 天列表（或换了项目）时自动回到自动答案。选中状态按**工作区**记住（重启 orca 后还在），点列表上方的 `Follow live conversation` 回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
+
+**项目共享的 MC 信息**（项目、Memories active、Smart notes ready、Dreamer 最近运行与失败告警）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
 
 代价说在前头：超过 7 天没响应的会话不在列表里，点不进。
 ## 支持的版本
 
-manifest 声明 `engines.orca: ">=1.4.248"`。这个下限来自 orca 文档的版本列：
+manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与源码的版本列：
 
 | 用到的东西 | 文档要求 |
 | --- | --- |
@@ -190,9 +198,11 @@ manifest 声明 `engines.orca: ">=1.4.248"`。这个下限来自 orca 文档的�
 | `contributes.statusBarItems` + `statusBar.update` | 1.4.248 |
 | `workspace.changed` / `workspace.readContext` | 1.0 |
 | `agents.list({ workspaceId })`（按面板所在工作区选会话） | host API 1.10；更早的宿主退回「聚焦工作区」 |
+| `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-上验证过**，1.4.248–1.4.294 没有跑过。
+跑过本轮测试与真实库渲染；1.4.308（Windows）只验过之前的提交，本轮会话折叠/标题改动未在 Windows 复核；
+1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

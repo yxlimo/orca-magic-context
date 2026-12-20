@@ -62,6 +62,13 @@ export type View = {
   sections: Section[]
   warnings: Warning[]
 }
+/** Project-wide Magic Context information, shared by every session in the project. */
+export type ProjectView = {
+  projectPath: string | null
+  rows: StatusRow[]
+  warnings: Warning[]
+}
+
 
 export type Snapshot = {
   /** False when the database could not be read; the panel then shows `error`. */
@@ -95,6 +102,8 @@ export type Snapshot = {
   notice: { code: string; message: string } | null
   /** The status view the panel draws; null when there is no session to describe. */
   view: View | null
+  /** Project-wide Magic Context rows drawn once at the bottom, outside every session fold. */
+  project: ProjectView | null
   /**
    * The sessions Magic Context holds for this workspace's project (from the database's
    * `session_projects` binding to the workspace's directory), with the one on screen marked. Null
@@ -125,6 +134,10 @@ export type SessionRow = {
   harness: string | null
   /** How long ago the session's last response was: `just now`, `3m ago`, `2d ago`. */
   age: string
+  /** The Orca tab name / session history title. Null when Orca could not name it. */
+  title: string | null
+  /** Where the title came from: an open Orca tab, Agent Session History, or nowhere. */
+  titleSource: 'open' | 'history' | 'none'
   /** Whether the numbers on screen describe this session. */
   current: boolean
 }
@@ -165,6 +178,20 @@ export type SelectRequest = {
   workspaceId?: string
   sessionId: string | null
 }
+/** Asks for one listed session's own Magic Context status (lazy, when its fold opens). */
+export type SessionRequest = {
+  sessionId: string
+}
+
+/** One session's status for its fold; project-wide rows are not repeated here. */
+export type SessionDetail = {
+  ok: boolean
+  sessionId: string | null
+  harness?: string
+  contextPercent: number | null
+  view: View | null
+  error: string | null
+}
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginRequests {
@@ -177,6 +204,8 @@ declare module 'orca' {
      * the automatic rule and incoming events, and is remembered per workspace.
      */
     'mc.select': { input: SelectRequest; output: Snapshot }
+    /** Reads one listed session's own status for its unfolded panel item. */
+    'mc.session': { input: SessionRequest; output: SessionDetail }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginPanelEvents {

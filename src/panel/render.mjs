@@ -165,14 +165,17 @@ function renderNode(node, depth, out) {
     case 'Spinner':
       out.push(`${'  '.repeat(depth)}[spinner] ${props.label ?? ''}`)
       return
-    case 'Collapsible':
-      out.push(`${'  '.repeat(depth)}[fold] ${props.title ?? ''}`)
-      if (props.open !== false && props.defaultOpen !== false) {
+    case 'Collapsible': {
+      const open = collapsibleOpen(props)
+      const detail = typeof props.description === 'string' && props.description !== '' ? ` — ${props.description}` : ''
+      out.push(`${'  '.repeat(depth)}${open ? '[fold]' : '[fold:closed]'} ${props.title ?? ''}${detail}`)
+      if (open) {
         for (const child of children) {
           renderNode(child, depth + 1, out)
         }
       }
       return
+    }
     case 'EmptyState':
       out.push(`${'  '.repeat(depth)}[empty] ${props.title}: ${props.description ?? ''}`)
       return
@@ -251,6 +254,43 @@ function findItem(tree, title) {
   }
   return findItem(tree.children ?? [], title)
 }
+/** A Collapsible's state, the way Orca's own control resolves `open` and `defaultOpen`. */
+function collapsibleOpen(props) {
+  if (typeof props?.open === 'boolean') return props.open
+  return props?.defaultOpen === true
+}
+
+/** Text content of a node's descendants, flattened. */
+function textOf(node) {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (node === null || node === undefined || typeof node !== 'object') return ''
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return textOf(node.children ?? [])
+}
+
+/** First node matching `pick` that a person could actually see; closed Collapsible children are skipped. */
+function findVisible(node, pick) {
+  if (node === null || node === undefined || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findVisible(child, pick)
+      if (found !== null) return found
+    }
+    return null
+  }
+  if (pick(node)) return node
+  if (node.type === 'Collapsible' && !collapsibleOpen(node.props)) return null
+  return findVisible(node.children ?? [], pick)
+}
+
+function findCollapsible(tree, title) {
+  return findVisible(tree, (node) => node.type === 'Collapsible' && node.props?.title === title)
+}
+
+function findButton(tree, label) {
+  return findVisible(tree, (node) => node.type === 'Button' && textOf(node.children).trim() === label)
+}
+
 
 /** Turns whatever the panel's component returned into the lines a person would read. */
 export function renderToText(tree) {
@@ -306,6 +346,28 @@ export async function mountPanel({ initial = {}, requestHandler = null, setup = 
       }
       return found.props.onPress()
     },
+    /**
+     * Toggles the Collapsible with this title the way a click does: calls its `onChange` with the
+     * opposite of its current `open`. A missing fold throws so a test cannot silently pass.
+     */
+    pressFold: (title) => {
+      const found = findCollapsible(panel.default(), title)
+      if (found === null) {
+        throw new Error(`no Collapsible titled ${JSON.stringify(title)} in the panel`)
+      }
+      if (typeof found.props.onChange !== 'function') {
+        throw new Error(`Collapsible ${JSON.stringify(title)} has no onChange handler`)
+      }
+      return found.props.onChange(!collapsibleOpen(found.props))
+    },
+    /** Presses a visible Button by its label (skips buttons inside closed folds). */
+    pressButton: (label) => {
+      const found = findButton(panel.default(), label)
+      if (found === null) {
+        throw new Error(`no visible Button labelled ${JSON.stringify(label)} in the panel`)
+      }
+      return found.props.onPress()
+    },
     emit: shim.emit,
     requests: shim.requests,
     subscriptions,
@@ -317,7 +379,7 @@ export async function mountPanel({ initial = {}, requestHandler = null, setup = 
 }
 
 /**
- * Transpiles and runs the shipping panel, primed with `initial` atom values, and returns its text.
+ * Runs the shipping panel, primed with `initial` atom values, and returns its text.
  * A one-shot convenience over `mountPanel`: no events are fired and no timers are waited for.
  */
 export async function renderPanel({ initial = {}, requestHandler = null } = {}) {

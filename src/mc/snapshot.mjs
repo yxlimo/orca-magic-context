@@ -6,7 +6,7 @@
 // process is absent here and prints as a dash; nothing is approximated into a number.
 
 import { historianState, statusLine, statusTooltip, toneFor } from './text.mjs'
-import { buildStatusView } from './view.mjs'
+import { buildProjectView, buildStatusView } from './view.mjs'
 
 /** `just now`, `3m ago`, `2h ago`, `4d ago` — coarse on purpose: the panel refreshes every few seconds. */
 export function ageLabel(timestamp, now) {
@@ -82,6 +82,10 @@ export function buildSessions({
       id: row.sessionId,
       shortId: row.sessionId.slice(0, 8),
       harness: row.harness ?? null,
+      /** The tab name Orca reports for this session; null when neither open tabs nor history name it. */
+      title: typeof row.title === 'string' && row.title.trim() !== '' ? row.title.trim() : null,
+      /** Where the title came from: an open Orca tab, the session history list, or nowhere. */
+      titleSource: row.titleSource ?? 'none',
       age: ageLabel(row.lastResponseTime, now),
       current: seen !== null && row.sessionId.toLowerCase() === seen
     })),
@@ -118,6 +122,8 @@ export function buildSnapshot(
     tooltip: statusTooltip(status),
     session: null,
     view: null,
+    /** Project-wide Magic Context information, shared by every session in the project. */
+    project: status.ok ? buildProjectView(status.project, { now }) : null,
     /** The project's sessions, with the one on screen marked; null when the project is unknown. */
     sessions,
     /**
@@ -154,6 +160,33 @@ export function buildSnapshot(
       lastTransformError: session.lastTransformError
     },
     view
+  })
+}
+
+/**
+ * One session's own status, read lazily for a session row the person unfolds. It deliberately
+ * carries no project-wide rows: those are drawn once at the panel's bottom, not repeated here.
+ */
+export function buildSessionDetail(status, now = Date.now(), { version = '' } = {}) {
+  if (!status.ok) {
+    return { ok: false, sessionId: null, contextPercent: null, view: null, error: status.error ?? 'database read failed' }
+  }
+  if (!status.session) {
+    return {
+      ok: false,
+      sessionId: null,
+      contextPercent: null,
+      view: null,
+      error: status.reason?.message ?? 'Magic Context has no row for this session'
+    }
+  }
+  return withoutUndefined({
+    ok: true,
+    sessionId: status.session.sessionId,
+    harness: status.session.harness,
+    contextPercent: status.session.usagePercentage,
+    view: status.source ? buildStatusView(status.source, { now, version }) : null,
+    error: null
   })
 }
 

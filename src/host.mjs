@@ -47,6 +47,7 @@ export async function focusedAgent(call, { workspaceId = null, terminalIds = nul
     return {
       agent: null,
       own: [],
+      all: [],
       answered: false,
       diagnostics: { rows: 0, withSession: 0, matched: 0, error: 'agents.list did not answer' }
     }
@@ -64,7 +65,7 @@ export async function focusedAgent(call, { workspaceId = null, terminalIds = nul
     matched: own.length
   }
   if (own.length === 0) {
-    return { agent: null, own, answered: true, diagnostics }
+    return { agent: null, own, all: usable.map(shape), answered: true, diagnostics }
   }
   const live = own.filter((agent) => LIVE_STATES.has(agent.state))
   const pool = live.length > 0 ? live : own
@@ -77,6 +78,9 @@ export async function focusedAgent(call, { workspaceId = null, terminalIds = nul
     // did not pick. The heuristic is only a default; which of them the person is looking at is not
     // something this Orca can say (agents.list carries no focus).
     own: own.map(shape),
+    // Every session-carrying row of this workspace, regardless of terminal: open tabs name their
+    // titles even when the pane is not one this panel's terminal filter kept.
+    all: usable.map(shape),
     answered: true,
     diagnostics
   }

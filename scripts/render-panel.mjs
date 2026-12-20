@@ -42,13 +42,10 @@ if (useFixture) {
 
 const started = performance.now()
 const now = Date.now()
-const status = readStatus(dbPath, { sessionId })
+const workspaceProject = workspaceDir !== null ? projectIdentityForDirectory(workspaceDir) : null
+const status = readStatus(dbPath, { sessionId, projectPath: workspaceProject })
 const project =
-  workspaceDir !== null
-    ? projectIdentityForDirectory(workspaceDir)
-    : status.ok
-      ? (status.session?.projectPath ?? null)
-      : null
+  workspaceProject ?? (status.ok ? (status.session?.projectPath ?? null) : null)
 const projectFrom = project === null ? null : workspaceDir !== null ? 'workspace' : 'session'
 const projectRead = project === null ? null : readProject(dbPath, project, { now })
 const projectFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)

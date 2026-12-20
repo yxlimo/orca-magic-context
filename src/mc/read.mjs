@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { buildSource, readMagicContextConfig } from './source.mjs'
+import { buildSource, dreamerFailuresFor, readMagicContextConfig } from './source.mjs'
 
 /** Where Magic Context keeps its database, relative to the home directory. */
 export const DB_RELATIVE_PATH = '.local/share/cortexkit/magic-context/context.db'
@@ -387,6 +387,37 @@ function readCounts(db, sessionId, projectPath, errors) {
 }
 
 /**
+ * The project-wide facts Magic Context keeps for every session of one project. Read this way when
+ * there is no session row (the workspace still names the project): project shared numbers do not
+ * depend on picking a conversation.
+ */
+function readProjectShared(db, projectPath, errors) {
+  if (typeof projectPath !== 'string' || projectPath === '') {
+    return null
+  }
+  return {
+    projectPath,
+    memoryCount: attempt(errors, 'memories', null, () => {
+      const row = db
+        .prepare("select count(*) as count from memories where project_path = ? and status = 'active'")
+        .get(projectPath)
+      return row?.count ?? 0
+    }),
+    readySmartNoteCount: attempt(errors, 'smartNotes', null, () => {
+      const row = db
+        .prepare("select count(*) as count from notes where project_path = ? and type = 'smart' and status = 'ready'")
+        .get(projectPath)
+      return row?.count ?? 0
+    }),
+    lastDreamerRunAt: attempt(errors, 'lastDreamerRunAt', null, () => {
+      const row = db.prepare('select max(finished_at) as at from dream_runs where project_path = ?').get(projectPath)
+      return row?.at ?? null
+    }),
+    dreamerFailures: attempt(errors, 'dreamerFailures', null, () => dreamerFailuresFor(db, projectPath))
+  }
+}
+
+/**
  * One read of the database as plain data: no formatting, no settings. A missing or unreadable
  * database returns `{ ok: false }` rather than throwing, because the panel shows the failure.
  * `options.sessionId` is the session the host identified, and `options.aliases` the other forms of
@@ -428,6 +459,7 @@ export function readStatus(path, options = {}) {
         session: null,
         reason,
         footprint: readFootprint(db, named, errors),
+        project: readProjectShared(db, options.projectPath, errors),
         errors
       }
     }
@@ -493,6 +525,19 @@ export function readStatus(path, options = {}) {
       config: options.config ?? readMagicContextConfig(),
       now: options.now ?? Date.now()
     })
+    // Project-wide data is shared by every session of this project; it is not a session's own row.
+    // Kept beside the status so the panel can draw it once at the bottom instead of repeating it
+    // inside each session's fold.
+    result.project =
+      projectPath === null
+        ? null
+        : {
+            projectPath,
+            memoryCount: result.session.counts.memories,
+            readySmartNoteCount: result.session.counts.smartNotes,
+            lastDreamerRunAt: result.session.counts.lastDreamerRunAt,
+            dreamerFailures: result.source.dreamerFailures
+          }
     return result
   } catch (error) {
     return {

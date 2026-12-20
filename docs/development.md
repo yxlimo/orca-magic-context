@@ -7,14 +7,14 @@
 ```
 worker/main.mjs      唯一接触数据库的地方：轮询 → snapshot → 推面板 + 更新状态栏
 src/mc/              ── 数据层：照抄 Magic Context 的读库代码，与 orca 无关 ──
-  read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）；readProject 出项目会话列表
+  read.mjs           只读连接 + 照抄 MC 的查询（一次读开一次关）；readProject 出项目会话列表，readProjectShared 出项目共享行
   identity.mjs       项目身份：照抄 project-identity.ts（git 根提交 → `git:<sha>`，否则 `dir:` + md5）
   source.mjs         读取结果 → MC 视图要的输入（StatusViewSource）：窗口、阈值、cache、dreamer…
   view.mjs           MC 的视图模型（照抄 status-view.ts）：标题、标题行、token 条、各板块的行
   m0.mjs             cached_m0/m1 里各块的分块 token 归属
   config.mjs         读 MC 自己的 magic-context.jsonc（阈值、history budget、cache TTL）
   text.mjs           状态栏文案、token 格式、tone（MC 的 fmt/trim1 与阈值）
-  snapshot.mjs       把上面两层接起来，出面板要的 JSON；`buildSessions` 出项目会话列表
+  snapshot.mjs       把上面两层接起来，出面板要的 JSON；`buildSessions` 出项目会话列表，`buildSessionDetail` 出单个会话的懒读
   test-fixture.mjs   造一个同形状的临时库
 src/panel/           ── 渲染层：orca 侧 ──
   panel.mjs          面板 UI（orca components + `h()`），只画 view，不认识 SQLite
@@ -22,6 +22,7 @@ src/panel/           ── 渲染层：orca 侧 ──
 src/host.mjs         问 orca 这个工作区有哪些 agent（agents.list），并给 workspace.list（工作区目录）
 src/event-scope.mjs  判一个 agent 事件是不是本工作区的（workspaceListId 比对，三值）
 src/host-session.mjs 把宿主给的 session id 归一化成库里那个键（pi 报的是转录文件路径）
+src/session-titles.mjs 会话标题：打开的 tab 取 `agents.list.title`，历史取 `agent.listSessions`，都没有则 null
 src/protocol.ts      面板 ↔ worker 的消息类型（含 MC 视图的 View 形状）
 scripts/render-panel.mjs  拿真实库把面板画一遍（验收用）
 ```
@@ -46,6 +47,8 @@ SQLite 库，并且**逐字段照抄 MC 自己的算法**：
 | 数据行 | `session_meta`、`compartments`、`memories`、`notes`、`tags`、`pending_ops`、`historian_runs`、`tool_definition_measurements`、`dream_runs` |
 | 项目身份（`git:<根提交 sha>` / `dir:<md5>`） | `packages/plugin/src/shared/project-identity.ts` |
 | 一个项目的会话列表（近 7 天、非子代理） | `session_projects` × `session_meta`（`is_subagent = 0`、`last_response_time` 窗口；与 MC 自己侧栏同一判据） |
+| 会话标题 | Orca `agents.list.title`（开放 tab）+ `agent.listSessions`（历史，`history:read`，Host API 1.9 / orca ≥1.4.259）；数据库不存标题 |
+| 项目共享行（项目 / 活跃记忆 / Smart notes / Dreamer 运行与失败） | `session_projects` 绑定 / `memories`（active）/ `notes`（smart, ready）/ `dream_runs` |
 
 分母（`Denominator` 和标题行右边那半）按 MC 的顺序取：模型目录算出的 usable 窗口 →
 `session_meta.last_usage_context_limit`（provider 上次报的窗口）→ `detected_context_limit`；三个都没有就是
@@ -129,7 +132,7 @@ mc: db footprint — sessions=1301 memories=3123 compartments=3260 notes=48 proj
 
 宿主怎么给这个 id，按可用性依次：
 
-1. **你点的那一个**：面板按工作区所在目录算出 MC 的项目，列出该项目近 7 天的会话；点一行就选中它，按工作区的 id 记住（见下节「工作区会话列表」）。这是唯一能与「你正看着哪个」对齐的来源，因为宿主 API 答不出焦点。
+1. **你点的那一个**：面板按工作区所在目录算出 MC 的项目，列出该项目近 7 天的会话；点开另一个会话的折叠项就选中它，按工作区的 id 记住（见下节「工作区会话列表」）。这是唯一能与「你正看着哪个」对齐的来源，因为宿主 API 答不出焦点。
 2. **`agent.status.changed` 事件里的 `sessionId`**（agent 自己的会话 id）。面板把 id 交给 worker，worker 用它
    精确查 `session_meta`。
 3. **`orca.agents.list(...)`**（需 `agent:read`）的自动答复：正在干活的（working / blocked / waiting）优先，
@@ -220,15 +223,20 @@ uuid 形态（版本位强制 `4`、变体位强制 `a`）。解析照上游 `ch
 2. 目录用 MC 自己的算法（`src/mc/identity.mjs`，照抄 `project-identity.ts`）算成 `project_path`：有 `.git` 且 `git rev-list --max-parents=0 HEAD` 列出根提交 → 取最小的那条 `git:<sha>`；否则 `dir:` + md5(`path.resolve(dir)`) 前 12 字节。同仓库的 worktree 与 clone 共享根提交，因此共享同一个项目列表。
 3. 算不出（工作区在别的主机上、`workspace.list` 没这一行）就用当前会话自己的 `session_projects.project_path`（`from: 'session'`）；连当前会话都没有项目绑定就是**没有列表**（`sessions: null`），不是「空项目」。
 4. 一个项目里**最近 7 天、非子代理**有响应的会话，按 `last_response_time` 倒序：`session_projects` join `session_meta`（`session_id` + `harness`），`coalesce(is_subagent, 0) = 0` 且 `last_response_time >= now - 7*86400000`。老库没有 `is_subagent` 列时不加子代理条件。超过 20 行只取前 20 行，`more` 报省下的数量。7 天窗口是硬条件：最大的项目全量有 806 个会话，不设窗口列表没法看。
+5. 标题不来自数据库，来自 Orca（`src/session-titles.mjs`）：打开的 tab 用 `agents.list` 的 `row.title`；旧会话用 `agent.listSessions({ limit: 200 })`（Host API 1.9，需 `history:read` 权限，orca ≥1.4.259）补；两处都拿不到就是 `title: null` / `titleSource: 'none'`。匹配和会话查询用同一套 `sessionIdsFor` 归一化。`agent.listSessions` 被拒或失败时保留开放 tab 标题，其余行只是没标题（`Untitled session`，不拿 id 当标题），日志按 `hostCall` 去重记一次，授权后恢复。
 
-面板画出可折叠的 `Sessions in this workspace · last 7 days`（Orca 有 `Collapsible` 就折起来，旧宿主缺这个组件时画成普通标题块）：每行是 8 位短 id + harness + 相对时间（`just now` / `3m ago` / `3d ago`）。正在显示的那一行带 `[current]`，一行只带一个标记。列表直接来自数据库，所以别的 harness（opencode 等）的会话也在里面；它是项目维度的，不是面板/宿主维度。读列表失败（缺表、坏库）时 `sessions` 为 `null` 且错误进日志，面板不画一个假装空项目的列表。
+面板按会话折叠：每个会话是一个独立的 `Collapsible`，标题用 tab 名，描述写 `current · harness · 相对时间（just now / 3m ago / 3d ago）`，无标题时加 `tab name unavailable`。当前会话默认展开，其余默认关闭；各自展开状态独立，不持久化。点击**另一个**会话的折叠项就是切换：展开并 `mc.select` 选它，同时懒读 `mc.session` 拿它自己的状态视图；折叠当前会话只收起，不发选择。列表直接来自数据库，所以别的 harness（opencode 等）的会话也在里面；它是项目维度的，不是面板/宿主维度。读列表失败（缺表、坏库）时 `sessions` 为 `null` 且错误进日志，面板不画一个假装空项目的列表。
 
-点击一行 = `mc.select`，把该会话记成这个工作区的选择。**选择压过自动规则，也压过事件**：选中之后别的 agent 动起来不会把面板换走。规则：
+**项目共享的信息**（`Project`、`Memories active`、`Smart notes ready`、`Dreamer last run` / 失败告警，见 `readProjectShared` → `buildProjectView`）在面板底部 `Project shared (all sessions) · Magic Context` 一块，**只画一次，永远不在折叠项里重复**。即使没有识别出会话（`No session identified`），只要工作区项目算得出来，这块照样画；`mc.session` 返回的单会话视图明确不带这块，避免重复。当前会话不在列表里（或列表为空）时，其状态单独画在 `Current session` 折叠项里，不和列表行混在一起。
+
+选择规则（点开会话或 `mc.select` 之后）：
 
 - 记在 `storage:own`，键 `session-choice/<workspaceListId>`，值 `{ sessionId }`；按列出的工作区 id 记（`folder:…` / `identity:…`），不是带路径的原始 id。重启 worker 后读回；宿主没给工作区 id 时只在内存里（日志写 `not remembered`）。
+- **选择压过自动规则，也压过事件**：选中之后别的 agent 动起来不会把面板换走。
 - 只有一条路会结束它：项目列表**读成功且无错误**，而被选会话不在这个列表里了（会话关闭、超过 7 天窗口、或工作区换成了别的项目）。读失败不清除——失败不构成「它不在了」。日志：`mc: session choice cleared for <workspace> (no longer among this project`s sessions)`。
-- 选中时面板多一行 `Live conversation`（`follow the active agent again`），点它 = `mc.select { sessionId: null }`，回到自动答案（事件 > 本工作区 `agents.list` > 聚焦工作区 `agents.list`）。
+- 选中时面板上方多一行 `Follow live conversation`，点它 = `mc.select { sessionId: null }`，回到自动答案（事件 > 本工作区 `agents.list` > 聚焦工作区 `agents.list`）。
 - `mc.select` 同时会重置事件 hint 并立即重读；日志在 workspace 行尾部带 `picked=<短 id>`，快照 `sessionSource: 'picked'`。
+- `mc.session` 是只读显示请求，不改变选择、不替换面板快照；它返回的 `view` 来自同一套 `buildStatusView`，但不含项目共享行。
 
 7 天窗口的代价要明说：一个超过 7 天没响应的会话不出现在列表里，因此也没法从面板点进去看它的数字。
 ### 事件属于哪个工作区（`src/event-scope.mjs`）
@@ -304,7 +312,7 @@ worker 通过 `orca.log` 记录的（都带 `mc:` 前缀）：启动（平台 / 
 ## 开发
 
 ```bash
-node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 136 例，零依赖，不用先 install
+node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs   # 145 例，零依赖，不用先 install
 npm test                        # 同上（package.json 的 test 脚本）
 node scripts/render-panel.mjs   # 拿真实库把面板真跑一遍，打印它显示的内容
 orca plugin validate .          # manifest 校验
@@ -367,13 +375,13 @@ SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走
 | 24 | 工作区搬走 → 丢掉旧会话；`sessionId: null` → 忘掉手上会话 | ✅ `src/panel/events.test.mjs`「a workspace move forgets the session…」、`src/worker.test.mjs` 两例（面板侧与 worker 侧各一）；分别去掉面板的 `workspaceMoved` 重置、去掉 worker 的 `workspaceMoved`、把 `sessionCleared` 写成 `false`，各变红 1 例 |
 | 25 | 插件树里没有裸包 import（`orca` / `node:` / 相对路径之外），所以 `orca plugin test` 在安装副本上也能跑 | ✅ `src/source.test.mjs`「every module imports only orca, node builtins and relative files」；把 `import { build } from 'esbuild'` 加回 `panel/render.mjs` 立刻变红 |
 | 26 | 同一个宿主方法连续失败只记一行，恢复时再记一行 | ✅ `src/worker.test.mjs`「a host method that keeps failing is logged once…」（4 次轮询 1 行、换错误 1 行、恢复 1 行）；把 `logHostTrouble` 的去重判断删掉立刻变红 |
-| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 136/136；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
+| 27 | 面板能按 Orca 的加载规则跑起来（无打包器、只有 `orca`/相对路径）：整套用例在一个模拟该规则的 loader 下仍然全绿 | ✅ 全树 `node --import <orca 等价 loader> --test` → 145/145；loader 生效本身用「拒绝 `node:module`」验证（子进程确实继承） |
 | 28 | 数据库默认路径的用例在 Windows 上也成立（期望值不再写死 `/`） | ✅ `src/mc/read.test.mjs`：期望值改用 `join()`，并加一条 `home` 带尾分隔符不得出现 `//` 的断言；把实现改成手写 `${home}/${rel}` → 在 Linux 上也立刻变红（`/home/x//.local/…`）。另用 win32 版 `join` 跑 probe 复核：实现与期望都得到 `C:\Users\shay\.local\share\…`，而旧写法得到 `C:\Users\shay/.local/share/…`，正是 Windows 上那条失败 |
 | 29 | 会话列表按工作区目录算出的 MC 项目从库里读出：`workspace.list` → `project-identity` → `session_projects`/`session_meta` 近 7 天非子代理，按 `last_response_time` 倒序 | ✅ `src/worker.test.mjs`「the workspace`s project decides the session list, read from the database」；真实库 `/home/shay/extensions` → `dir:19a35d74c224`：42 个全会话里近 7 天 6 个、窗口内子代理 0 个，与独立 SQL 逐项一致，行 id 与 `render-panel` 输出一致 |
 | 30 | 选中的会话压过自动答复，也压过事件 | ✅ `src/worker.test.mjs`「a pick outranks events, is stored under the workspace id, and ends when its session leaves the list」：选 `SESSION` 后自动挑中的是 `other-session`（working），事件再报 `other-session` 面板仍显示 `SESSION` 且 `sessionSource: 'picked'` |
 | 31 | 选择只在项目列表读成功且无错误、且该会话不在列表里时结束；读失败不清除；每个工作区各记各的 | ✅ `src/worker.test.mjs` 三例（「…ends when its session leaves the list」「a project read that fails keeps the pick, shows no list, and logs the failure once」「picks belong to the workspace they were made in」）；删掉 `projectRead.errors.length === 0` 闸门 → 读失败那例红 |
 | 32 | 重启后选择还在（`session-choice/<workspaceListId>`）；没有工作区 id 时只在内存里 | ✅ `src/worker.test.mjs`「a remembered choice is read back when the worker starts again」「a pick made without a workspace stays in memory and is not remembered」 |
-| 33 | 列表渲染：`Sessions in this workspace · last 7 days` 可折叠；行是 8 位 id + harness + 相对时间；`[current]` 只有一处；`Live conversation` 清选择；截断写 `and N more in this window` | ✅ `src/panel/sessions.test.mjs` 五例 + `src/panel/render.test.mjs`；把 `current: row.current` 写成恒 `true` → 3 例红；真实库 `render-panel --workspace /home/shay/extensions` 列出 6 行且无当前行 |
+| 33 | 列表渲染（会话折叠版）：`Sessions in this workspace · last 7 days` 下每个会话独立折叠，标题是 tab 名（无标题写 `Untitled session`，不写 id），描述含 `current · harness · 相对时间`；当前会话默认展开；`Follow live conversation` 清选择；截断写 `and N more in this window` | ✅ `src/panel/sessions.test.mjs` 九例 + `src/panel/render.test.mjs`；把 `sessionTitle` 的 `Untitled session` 换成 `row.shortId` → 用例红；把 `expandedSessions` 的合并写入改成覆盖 → 独立折叠用例红；真实库 `render-panel --workspace /home/shay/extensions --session 01a25f8c…` 当前折叠项展开、8 行列表、底部项目共享块 |
 | 34 | 近 7 天窗口与 `is_subagent = 0` 两个过滤都生效 | ✅ `src/mc/read.test.mjs` 3 例（含边界、超窗、子代理）；变异：`coalesce(sm.is_subagent, 0) = 0` 改成 `>= 0` → 2 例红；`sm.last_response_time >= ?` 改成 `>= 0` → 3 例红 |
 | 35 | 项目身份照抄 MC：git 根提交取最小 `git:<sha>`（与列出顺序无关），无 `.git` 用 `dir:` + md5 路径前 12 字节 | ✅ `src/mc/identity.test.mjs` 5 例；删掉 `.sort()` → 两清单顺序那条红 |
 | 36 | 算不出工作区目录时用当前会话自己的 `session_projects` 绑定；两者都没有或读失败 → `sessions: null`（不是空项目），不画列表 | ✅ `src/worker.test.mjs`「without a usable workspace directory the session`s own project binding supplies the list」「the list shows from the workspace`s project even when no session is identified」「a project read that fails keeps the pick, shows no list…」；`src/mc/snapshot.test.mjs`「an unknown project is no list at all, not an empty project」；变异：`project === null` 改成 `=== undefined` → 单元红；删掉 `projectRead.errors.length === 0` → worker 红 |
@@ -385,11 +393,17 @@ SHA-256；`src/source.test.mjs` 从 `panel/panel.mjs` 沿相对 import 递归走
 | 42 | `paneKey` 解析：真 key 解析出 Orca 会话 id、假 key 解析出 null | ✅ `src/panel/orca-ids.test.mjs` 三例，其中真 key 取自真机（`…:1257a0f8-a9f6-440a-a731-db3e9f84ddd5`），leaf 重算必须吻合；被改过的 leaf、普通终端 `tab:leaf`、只有前缀没有尾段、非字符串 → 全 `null`。变异：去掉 leaf 重算校验 → 被改过 leaf 的那条红 |
 | 43 | Orca 会话 id 随事件下传、且只属于事件指认的那个会话 | ✅ `src/panel/events.test.mjs`：chat `paneKey` → 请求带 `orcaSessionId`（完整 uuid）；另一工作区的 chat 事件 → 不刷新（更不会捐出 id）；非 chat `paneKey` → `orcaSessionId: null`。`src/worker.test.mjs`：事件带 id → 快照与日志 `orca=2d3f7393 from=event`；同一会话再报一次不带 id → 变回 `null` 与 `orca=-`（快照缓存不会留住旧 id）；`mc.select` 选中后 → `picked` + `null`。变异：面板不转发（`load` 白名单去掉 `orcaSessionId`）→ events 四条红；面板把 Orca id 从头部去掉 → 渲染用例红 |
 | 44 | 面板头部两套 id 都带标签，取不到就写破折号 | ✅ `src/panel/render.test.mjs`「the panel says which session it is showing, in both id vocabularies」：`MC 01a25f8c · pi · Orca —`、带 id 时 `Orca 2d3f7393`、`focused` 时追加来源注记。真实库跑 `scripts/render-panel.mjs --session <真 id>` 得到 `MC 01a25f8c · pi · Orca —` |
-| 45 | `render-panel.mjs` 用真实库按工作区目录走会话列表 | ✅ `node scripts/render-panel.mjs --workspace /home/shay/extensions` 输出 `sessions: 6 of 6 in 7d — dir:19a35d74c224 (workspace) [...]`，面板正文含 `Sessions in this workspace · last 7 days` |
-| 46 | 全树测试与 manifest 校验在新结构下通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 136/136；`orca plugin validate .` exit 0；`src/source.test.mjs` 的 import / 只读扫描已含 `mc/identity.mjs`、`mc/identity.test.mjs`、`panel/sessions.test.mjs` |
+| 45 | `render-panel.mjs` 用真实库按工作区目录走会话列表，并把项目身份传给 `readStatus`（无识别会话时也能出项目共享块） | ✅ `node scripts/render-panel.mjs --workspace /home/shay/extensions` 输出 `sessions: 8 of 8 in 7d — dir:19a35d74c224 (workspace)`，面板正文含 8 个会话折叠项、`No session identified` 和底部 `Project shared (all sessions)`（`Memories active 622` 等）；加 `--session 01a25f8c…` 时当前折叠项展开并显示 26.0% / 30% |
+| 46 | 全树测试与 manifest 校验在新结构下通过 | ✅ `node --test src/mc/*.test.mjs src/*.test.mjs src/panel/*.test.mjs` → 145/145；`orca plugin validate .` 与 `orca plugin inspect .` exit 0；`src/source.test.mjs` 的 import / 只读扫描覆盖新模块（`session-titles.mjs` 等） |
 | 47 | 面板 frame 可达的模块不 import 任何 `node:` 内置（CSP `script-src 'self'` 会拦） | ✅ `src/source.test.mjs`「modules the panel frame loads import no node builtins」沿 `panel/panel.mjs` 的 import 图递归检查 `panel/orca-ids.mjs`、`event-scope.mjs`；把 `import { createHash } from 'node:crypto'` 加回 `orca-ids.mjs` → 该例红（其余 6 例仍绿）。`src/panel/orca-ids.test.mjs` 纯 JS SHA-256 与 Node 的 `createHash` 在 `abc`、55/56/64 字节边界、UTF-8 多块、1000 字节输入上逐一对齐（含固定 `sha256("abc")` 向量）；把 padding 的 `+9` 改成 `+8` → 该例红 |
 | 48 | Windows Orca 1.4.308 真机面板加载失败（`Failed to fetch dynamically imported module …/src/panel/panel.mjs`，日志 `blocked script-src-elem node::`） | ✅ Windows Orca 1.4.308 该机复核：换成纯 JS SHA-256 后面板正常加载、会话列表 7 条、`[current]` 标记正确、点击切换 `picked` 生效（该机同时报出第 49 条）。修复前 `orca plugin check` 与 Node 测试全绿是因为它们都在 Node 进程里，见上面「为什么面板是 `.mjs`」 |
 | 49 | 选中（`picked`）期间 live agent 事件到达：不得把事件的 `orcaSessionId` 输出到选中的会话上 | ✅ `src/worker.test.mjs`「Orca`s own session id is reported for the session an event named, and only then」：先 `mc.select` 选中 `SESSION`，再发带另一会话 `sessionId` + `orcaSessionId: ORCA_SESSION` 的 `mc.refresh`，断言仍 `sessionSource === 'picked'`、`session.shortId` 为选中会话、`orcaSessionId === null`、日志 `orca=- from=picked`；变异：把输出守卫退回「直接用 `hint.orcaSessionId`」→ 该用例红。Windows Orca 1.4.308 复核（a20805d）：选 `01a278b0` 后收到 live 事件，`snapshot.orcaSessionId` 保持 `null`、日志 `orca=- from=picked`；`workspaceId=identity:…` 时 `project` 来自 `workspace`、`context=1/1/1` |
+| 50 | 会话标题来自 Orca：开放 tab 标题优先，历史用 `agent.listSessions` 补，拿不到写 `Untitled session`，绝不退回短 id | ✅ `src/session-titles.test.mjs` 三例（开放/历史/缺失、路径形态 id 匹配、空白标题）；`src/worker.test.mjs`「session rows are named by Orca tabs or history, and mc.session reads one without switching」断言 `title/titleSource`、`agent.listSessions({ limit: 200 })`、日志 `session titles open=1 history=1 missing=0`；`src/panel/sessions.test.mjs`「a session Orca cannot name is Untitled session, never a short id」。变异：去掉 history 兜底 → 3 例红；history 压过 open → 单元红；面板标题退回 `row.shortId` → 面板红 |
+| 51 | 每个会话独立折叠；打开另一个折叠项 = 切换（`mc.select`）并懒读自己的状态（`mc.session`）；折叠当前项不选中；展开状态互不覆盖 | ✅ `src/panel/sessions.test.mjs`「a historical fold reads and switches to its session, and its fold state is independent」「opening another session fold switches to it; folding the current one selects nothing」。变异：移除 `mc.select`、`if (open && !row.current)` 改成 `if (open)`、移除 `mc.session` 调用、展开状态合并改成覆盖 → 各 1–2 例红 |
+| 52 | 项目共享的 MC 信息只在底部画一次，且没有会话时仍显示（有项目身份即可） | ✅ `src/panel/sessions.test.mjs`「project-shared Magic Context rows are drawn once at the bottom, outside every fold」「with no session identified the list still draws and project-wide information stays visible」；`src/worker.test.mjs` 无会话用例断言 `snapshot.project.projectPath === project` 且行含 `Memories active`。变异：`read.mjs` 无会话分支 `project` 改 `null` → 用例红；把共享块塞进会话视图 → 重复计数用例红 |
+| 53 | `mc.session` 只读显示：不改变选择、不替换面板快照，返回的视图不含项目共享行 | ✅ `src/worker.test.mjs`「session rows are named by Orca tabs or history, and mc.session reads one without switching」：读 `old-session` 后 `detail.view.sections` 无 `Project shared`，随即 `mc.refresh` 仍是 `SESSION` / `sessionSource: 'context'`。变异：在 `mc.session` handler 里偷偷 `choose(hint.workspaceId, asked)` → 该用例红 |
+| 54 | `agent.listSessions` 被拒时降级不崩：保留开放 tab 标题、其余 Untitled，同一错误只记一次，授权后无需重载恢复 | ✅ `src/worker.test.mjs`「when agent.listSessions is refused, open tab titles stay and unknown rows are Untitled」：两次 refresh 只 1 行 `agent.listSessions failed`，`failing.now=false` 后行标题变为 `Old investigation` 并出现 `answers again` |
+| 55 | 本次会话折叠/标题改动实机验证与边界 | ✅ 本机 `render-panel --workspace /home/shay/extensions`（真实库，无会话）画出 8 个折叠项 + 底部项目共享块；`--session 01a25f8c…` 当前项展开显示状态、其余关闭；`orca plugin validate .` / `inspect .` 通过；Windows 真机待用户更新后复核（1.4.308 上次验的是前一版） |
 
 第 2 条在本机跑不了：`orca plugin dev load` 报 `Plugin service is not available on this runtime`（orca 应用在跑，
 但这个 server runtime 没开插件服务）；`orca plugin check .` 另缺
@@ -524,10 +538,10 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   而不是 1400，写用例时别按净字数断言。
 - `project_state` 里用户档案只有一行 `project_path = '__global__'`（存档是全局的，不是按工程的）。
   按工程路径去查会查不到、误报版本 0。
-- **「当前」这种标记，一行只能有一个**：`current` 由**正在显示的会话**（`status.session.sessionId`）算，不由选中的 id 或自动答案算。选中一个库里还没有行的会话时 `status.session` 是 null，列表里没有任何行带 `[current]`——正确，因为上面的数字不属于任何一行。早期版本给 `Automatic` 行也按 `selected === null` 加标记，渲染测试抓到两行都带 `[current]`；现在列表里没有 `Automatic` 行，规则仍是：标记指向**正在显示**的那一行。
+- **「当前」这种标记，一行只能有一个**：`current` 由**正在显示的会话**（`status.session.sessionId`）算，不由选中的 id 或自动答案算。选中一个库里还没有行的会话时 `status.session` 是 null，列表里没有任何行带 `current`——正确，因为上面的数字不属于任何一行。折叠版里当前行的 `description` 写 `current`，且默认展开；一个列表只允许一行带这个标记。
 - **会话列表两个过滤缺一不可**：`coalesce(sm.is_subagent, 0) = 0`（子代理会话是 MC 自己写的内部对话）与
   `last_response_time >= now - 7 天`（最大的项目全量 806 个会话）。漏窗口 → 列表爆掉；漏子代理 → 一次压缩的十几个
-  子代理会话全冒出来。真实库 `dir:19a35d74c224`：全量 42 个，窗口内 6 个。老库没有 `is_subagent` 列时只能不加那一条。
+  子代理会话全冒出来。真实库 `dir:19a35d74c224`：全量 42 个，窗口内 8 个（2026-12-12 实测；同一目录早先为 6 个）。老库没有 `is_subagent` 列时只能不加那一条。
 - **项目身份是仓库/目录，不是工作区**：`project-identity.ts` 用 git 根提交（多条取最小 sha）→ 同仓库的 worktree、clone
   全落到 `git:<sha>`；没有可提交的根才用 `dir:` + md5(目录)。所以列表标题写的是 workspace，口径是 MC 的「项目」——
   同仓库别的 worktree 的会话出现在列表里是正常的，不是串项目。`workspace.list` 里 `hostId` 不是本机（`ssh:` /
@@ -537,6 +551,10 @@ session 01a25f8c (pi) · read-only  [button:refresh] Refresh
   `errors.length === 0` 闸门会当场误清（用例「a project read that fails keeps the pick…」）。
 - **没有项目不等于空项目**：算不出项目（`projectPath === null`）或列表读失败时返回 `sessions: null`，面板不画列表；
   返回 `{ rows: [] }` 会让面板写「No sessions recorded for this project in that window」，把「不知道」说成「没有」。
+- **会话项绝不拿 short id 当标题**：标题只能来自 Orca（开放 tab 的 `agents.list.title`，否则 `agent.listSessions` 的历史标题），两处都没有就写 `Untitled session`（描述加 `tab name unavailable`）。用 id 当标题会让「同一 tag 名没取到」看起来像正常名字；`session-titles.test.mjs` 和 `sessions.test.mjs` 各钉一遍。`agent.listSessions` 失败只降级成无标题，不拦列表，同一错误由 `hostCall` 去重用一行日志，授权后恢复。`history:read` 是 Host API 1.9（orca 1.4.259），因此 manifest 的 `engines.orca` 下限从 1.4.248 提到 1.4.259，老安装更新后需重新批准权限。
+- **折叠与选择是两回事**：`Collapsible` 的 `onChange` 只负责展开/收起；打开**非当前**会话的折叠项才触发 `mc.select` + `mc.session`（保留原来的「点会话切换」语义），打开/收起当前会话不选择，收起历史会话也不重选或重读。折叠状态存 `expandedSessions` 的按会话 map，写的时候必须展开旧 map（覆盖成 `{ [key]: open }` 会让别的折叠项状态丢失；变异已验证变红）。`mc.session` 是只读显示请求：不调用 `choose`、不替换面板快照，返回视图不带项目共享行；在 `mc.session` 里偷偷选择会让「读过一次之后 refresh」用例变红。
+- **项目共享块必须只画一次且在折叠项之外**：`readStatus` 的无会话分支也要 `project: readProjectShared(db, options.projectPath, errors)`；没有它，识别不出会话时 `Project shared` 整块消失（变异 `project: null` → 无会话面板用例红）。`render-panel --workspace` 也必须把 `projectPath` 传进 `readStatus`，否则命令行验收会假装没有项目共享行。`mc.session` 的 `buildSessionDetail` 不带 `project`/`project.project` 行；如果共享行跑进会话折叠项，会出现两份 `Memories active`，面板用例按出现次数=1 抓住。
+- **项目共享行与单会话行的归属别混**：`Memory` 的 `Injected` 是会话自己的；`Memories active` / `Smart notes ready` / `Dreamer last run` 是项目级的。把项目级数据画到会话折叠项里，或把单会话行画到 7 天列表外，都会破坏「折叠项=单个会话、底部=项目共享」的归属。
 - **测试里别自己拼路径**。`resolveDbPath` 用 `join()`，用例的期望值却写成 `` `${home}/${rel}` ``：Linux 上两边
   都是 `/`，全绿；Windows 上实现给反斜杠、期望给正斜杠，必挂。规则：期望值用**和实现同一个函数**算
   （`join(home, DB_RELATIVE_PATH)`），再补一条「`home` 带尾分隔符时不得出现 `//`」——后者在 POSIX 上也有牙齿，

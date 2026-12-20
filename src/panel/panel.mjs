@@ -1,10 +1,10 @@
 // The panel draws one snapshot the worker sent; it never reads the database itself and never
-// formats a number. Its body is Magic Context's own status view (title, headline, window line, token
-// bar and sections), so what the panel shows is what `/ctx-status` shows; a value Magic Context keeps
-// only in its running process arrives as `null` and prints as a dash.
+// formats a number. Its body is Magic Context's own status view, split by ownership: every session
+// is its own collapsible item with that session's status inside, and project-wide Magic Context
+// information sits once at the bottom.
 //
-// Why plain ESM and not `.tsx`: a plugin loads without a bundler, so nothing it imports may be a bare
-// package name — and that applies to the test suite too, which runs inside the plugin. Written as
+// Why plain ESM and not `.tsx`: a plugin loads without a bundler, so nothing it imports may be a
+// bare package name — and that applies to the test suite too, which runs inside the plugin. Written as
 // `.mjs` this file is what Orca loads and what the tests execute, with no transpiler in between; an
 // `.mjs` panel entry also avoids the manifest rule that a `.tsx` entry needs a newer Orca.
 import {
@@ -18,8 +18,6 @@ import {
   // The classic element factory: this file is plain ESM, so JSX (which Orca compiles to `jsx`/`jsxs`
   // imports from `orca`) is not available — `h` is the same factory, called directly.
   h,
-  List,
-  ListItem,
   on,
   plugin,
   Progress,
@@ -39,6 +37,13 @@ import { orcaSessionIdFromPaneKey } from './orca-ids.mjs'
 const snapshot = atom('snapshot')
 /** Set only when the worker could not be reached at all, which is not the same as a bad read. */
 const requestError = atom('requestError')
+/**
+ * Per-session fold state: `{ [sessionId]: boolean }`. An entry is written only when a person
+ * toggles a fold; otherwise a session is open exactly when it is the current session.
+ */
+const expandedSessions = atom('expandedSessions')
+/** Lazy status answers for unfolded historical sessions: `{ [sessionId]: { loading, view, ... } }`. */
+const sessionDetails = atom('sessionDetails')
 
 /**
  * What this panel knows about itself: its workspace, its terminals, and the session an event named.
@@ -84,6 +89,69 @@ async function load(name, hint = {}) {
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * Reads one historical session's own status for its unfolded item. This is a display read only:
+ * it neither picks the session nor changes the rows on screen.
+ */
+async function loadSessionDetail(sessionId) {
+  const before = read(sessionDetails) ?? {}
+  if (before[sessionId]?.loading === true) {
+    return
+  }
+  set(sessionDetails, {
+    ...before,
+    [sessionId]: { loading: true, view: null, error: null, contextPercent: null }
+  })
+  try {
+    const answer = await plugin.request('mc.session', { sessionId })
+    const current = read(sessionDetails) ?? {}
+    set(sessionDetails, {
+      ...current,
+      [sessionId]: {
+        loading: false,
+        view: answer?.ok ? (answer.view ?? null) : null,
+        error: answer?.ok ? null : (answer?.error ?? 'Magic Context could not read this session'),
+        contextPercent: typeof answer?.contextPercent === 'number' ? answer.contextPercent : null
+      }
+    })
+  } catch (error) {
+    const current = read(sessionDetails) ?? {}
+    set(sessionDetails, {
+      ...current,
+      [sessionId]: {
+        loading: false,
+        view: null,
+        error: error instanceof Error ? error.message : String(error),
+        contextPercent: null
+      }
+    })
+  }
+}
+
+function expandedMap() {
+  const value = read(expandedSessions)
+  return value !== null && typeof value === 'object' ? value : {}
+}
+
+function isSessionOpen(row) {
+  const explicit = expandedMap()[row.id]
+  return typeof explicit === 'boolean' ? explicit : row.current === true
+}
+
+function setSessionOpen(key, open) {
+  set(expandedSessions, { ...expandedMap(), [key]: open })
+}
+
+function toggleSession(row, open) {
+  setSessionOpen(row.id, open)
+  if (open && !row.current) {
+    // Opening another session is the click-to-switch gesture the list has always had: the
+    // fold expands and the panel follows that session. Collapsing changes nothing.
+    void selectSession(row.id)
+    void loadSessionDetail(row.id)
   }
 }
 
@@ -287,9 +355,38 @@ function breakdown(rows) {
   )
 }
 
-/** What a row says under its id: which harness wrote it, and how long ago it last answered. */
-function sessionDescription(row) {
-  return `${row.harness ?? 'unknown harness'} · ${row.age}`
+/** The session's own status body: headline, window, token bar, hygiene and its sections. */
+function viewBody(view, contextPercent) {
+  return h(Stack, { gap: 'md' }, [
+    h(Stack, { gap: 'xs' }, [
+      h(Row, { justify: 'between', align: 'center' }, [
+        h(Text, { size: 'sm', tone: panelTone(view.headline.left.tone), weight: 'medium' }, [
+          view.headline.left.text
+        ]),
+        h(Text, { size: 'sm', tone: panelTone(view.headline.right.tone) }, [view.headline.right.text])
+      ]),
+      view.windowLine === null ? null : h(Text, { muted: true, size: 'xs' }, [view.windowLine]),
+      ui.has('Progress')
+        ? h(Progress, {
+            label: 'Context used',
+            labelHidden: true,
+            value: Math.max(0, Math.min(100, Math.round(contextPercent ?? 0)))
+          })
+        : null
+    ]),
+    view.bar.length === 0
+      ? null
+      : h(Stack, { gap: 'xs' }, [tokenBar(view), breakdown(view.breakdown)]),
+    view.hygiene === null
+      ? null
+      : h(Row, { justify: 'between', align: 'center' }, [
+          h(Text, { muted: true, size: 'xs' }, [view.hygiene.label]),
+          h(Text, { size: 'xs', tone: panelTone(view.hygiene.tone) }, [view.hygiene.value])
+        ]),
+    ...view.sections.map((section) =>
+      h(Stack, { key: section.title, gap: 'md' }, [h(Separator, null), block(section)])
+    )
+  ])
 }
 
 /**
@@ -323,54 +420,134 @@ function sessionLine(data) {
   ])
 }
 
+/** A listed session's tab name; no id ever stands in for a name the host did not provide. */
+function sessionTitle(row) {
+  return typeof row.title === 'string' && row.title !== '' ? row.title : 'Untitled session'
+}
+
+/** Under the tab name: whether it is current, harness, age, and why a name is missing. */
+function sessionDescription(row) {
+  const parts = []
+  if (row.current) parts.push('current')
+  parts.push(row.harness ?? 'unknown harness')
+  parts.push(row.age)
+  if (row.title === null) parts.push('tab name unavailable')
+  return parts.join(' · ')
+}
+
+/** The status shown inside one session's fold. */
+function sessionBody(row, data) {
+  if (row.current) {
+    return data.view === null ? null : viewBody(data.view, data.session?.contextPercent ?? 0)
+  }
+  const detail = (read(sessionDetails) ?? {})[row.id]
+  if (detail === undefined || detail === null || detail.loading === true) {
+    return h(Spinner, { label: 'Reading this session' })
+  }
+  if (detail.error !== null && detail.error !== undefined) {
+    return h(Text, { tone: 'danger', size: 'xs' }, [detail.error])
+  }
+  if (detail.view === null || detail.view === undefined) {
+    return null
+  }
+  return viewBody(detail.view, detail.contextPercent ?? 0)
+}
+
 /**
- * The sessions Magic Context holds for this workspace's project: the project's own record of the
- * conversations run in this directory (last seven days, subagent sessions excluded), so it is
- * right even when no Orca agent is identified for this pane. The row whose numbers are on screen
- * carries the marker; pressing another row shows that session instead, and while one is pinned
- * "Live conversation" clears it so the panel follows the active agent again.
+ * One session as its own fold. Opening another session expands it and switches the panel to it (the
+ * list's click-to-switch gesture); opening or closing the current session only folds it. Returning to
+ * live events while a session is pinned is the explicit `Follow live conversation` control above.
+ */
+function sessionFold(row, data) {
+  const open = isSessionOpen(row)
+  const body = h(Stack, { gap: 'xs' }, [
+    row.current
+      ? h(Row, { gap: 'xs', align: 'center' }, [
+          h(Badge, { tone: 'accent' }, ['Current session']),
+          h(Text, { muted: true, size: 'xs' }, [
+            data.sessionSource === 'picked'
+              ? 'Pinned session — follow the live conversation above to unpin it'
+              : 'Following the active agent'
+          ])
+        ])
+      : null,
+    sessionBody(row, data)
+  ])
+  return h(
+    'Collapsible',
+    {
+      key: row.id,
+      title: sessionTitle(row),
+      description: sessionDescription(row),
+      open,
+      onChange: (next) => toggleSession(row, next)
+    },
+    [body]
+  )
+}
+
+/**
+ * The workspace's project sessions, each its own fold. The project key is Magic Context's project
+ * identity, so this list survives Orca having no agent for the pane.
  */
 function sessionsBlock(data) {
   const sessions = data.sessions
-  const rows = [
-    ...(data.sessionSource === 'picked'
-      ? [
-          h(ListItem, {
-            key: 'live',
-            title: 'Live conversation',
-            description: 'follow the active agent again',
-            onPress: () => void selectSession(null)
-          })
-        ]
-      : []),
-    ...sessions.rows.map((row) =>
-      h(ListItem, {
-        key: row.id,
-        title: row.shortId,
-        description: sessionDescription(row),
-        current: row.current,
-        onPress: () => void selectSession(row.id)
-      })
-    )
-  ]
-  const title = `Sessions in this workspace · last ${sessions.windowDays} days`
-  const body = [
+  return h(Stack, { gap: 'xs' }, [
+    h(Text, { muted: true, size: 'xs', weight: 'medium' }, [
+      `Sessions in this workspace · last ${sessions.windowDays} days`
+    ]),
+    data.sessionSource === 'picked'
+      ? h(Row, { justify: 'between', align: 'center' }, [
+          h(Text, { muted: true, size: 'xs' }, ['Live events will not switch a pinned session.']),
+          h(Button, { variant: 'ghost', onPress: () => void selectSession(null) }, [
+            'Follow live conversation'
+          ])
+        ])
+      : null,
     sessions.rows.length === 0
       ? h(Text, { muted: true, size: 'xs' }, ['No sessions recorded for this project in that window'])
-      : h(List, { label: 'Sessions' }, rows),
+      : sessions.rows.map((row) => sessionFold(row, data)),
     sessions.more > 0
       ? h(Text, { muted: true, size: 'xs' }, [`and ${sessions.more} more in this window`])
       : null
-  ]
-  // A long list would push the context numbers off screen, so Orca's `Collapsible` folds it. Only the
-  // component Orca's minimum supports is imported (a named import an older Orca lacks is a link error);
-  // a host without `Collapsible` draws the list plain.
-  return ui.has('Collapsible')
-    ? h('Collapsible', { title, defaultOpen: true }, body)
-    : h(Stack, { gap: 'xs' }, [
-        h(Text, { muted: true, size: 'xs', weight: 'medium' }, [title]),
-        ...body
+  ])
+}
+
+/** Shown only when a current session is not one of the listed rows (or there is no list). */
+function standaloneCurrent(data) {
+  const explicit = expandedMap().__current__
+  const open = typeof explicit === 'boolean' ? explicit : true
+  const description = `${data.session?.harness ?? 'unknown harness'} · ${data.session?.lastResponseAge ?? ''}`
+  return h(
+    'Collapsible',
+    {
+      key: '__current__',
+      title: 'Current session',
+      description,
+      open,
+      onChange: (next) => setSessionOpen('__current__', next)
+    },
+    [data.view === null ? null : viewBody(data.view, data.session?.contextPercent ?? 0)]
+  )
+}
+
+/** Project-wide Magic Context information, once at the bottom, outside every session's fold. */
+function projectBlock(data) {
+  if (data.project === null || data.project === undefined) {
+    return null
+  }
+  return h(Stack, { gap: 'xs' }, [
+    h(Separator, null),
+    h(Text, { muted: true, size: 'xs', weight: 'medium' }, [
+      'Project shared (all sessions) · Magic Context'
+    ]),
+    ...data.project.rows.map((row) => rowline(row)),
+    ...data.project.warnings.map((warning) =>
+      h(Text, { key: warning.text, size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [
+        warning.text
       ])
+    )
+  ])
 }
 
 export default function Panel() {
@@ -414,76 +591,31 @@ export default function Panel() {
     ])
   }
 
-  // Nothing to describe. The panel reports the agent Orca named for this pane — never another
-  // session picked by recency — so this state says which of the two causes it is, instead of showing
-  // some other conversation's numbers under this one's title.
-  if (data.view === null) {
-    const notice = data.notice
-    return h(Stack, { gap: 'md' }, [
-      header,
-      // The list belongs here most of all: this is the state where the automatic answer found
-      // nothing, and the workspace may still hold the session the person wants.
-      data.sessions === null ? null : sessionsBlock(data),
-      h(EmptyState, {
-        icon: 'info',
-        title:
-          notice?.code === 'not-written-yet'
-            ? 'Magic Context has no row for this session'
-            : 'No session identified',
-        description: notice?.message ?? 'Orca did not name the agent in this pane.'
-      }),
-      h(Text, { muted: true, size: 'xs', truncate: true }, [data.dbPath])
-    ])
-  }
+  const hasCurrentInList =
+    data.sessions !== null &&
+    data.sessions !== undefined &&
+    data.sessions.rows.some((row) => row.current === true)
+  const standalone = data.view !== null && !hasCurrentInList
+  const notice = data.notice
 
-  const view = data.view
   return h(Stack, { gap: 'md' }, [
     header,
     // Which session these numbers are, said out loud: "nothing here" and "the wrong conversation"
     // look the same unless the id is on screen. The source says when the host did not name it itself.
     sessionLine(data),
-    // When this workspace holds several sessions, which one these numbers describe is the person's
-    // call: the list sits above them so it is obvious the numbers below belong to the marked row.
-    data.sessions === null ? null : sessionsBlock(data),
-    h(Stack, { gap: 'xs' }, [
-      h(Row, { justify: 'between', align: 'center' }, [
-        h(Text, { size: 'sm', tone: panelTone(view.headline.left.tone), weight: 'medium' }, [
-          view.headline.left.text
-        ]),
-        h(Text, { size: 'sm', tone: panelTone(view.headline.right.tone) }, [view.headline.right.text])
-      ]),
-      view.windowLine === null ? null : h(Text, { muted: true, size: 'xs' }, [view.windowLine]),
-      ui.has('Progress')
-        ? h(Progress, {
-            label: 'Context used',
-            labelHidden: true,
-            value: Math.max(0, Math.min(100, Math.round(data.session?.contextPercent ?? 0)))
-          })
-        : null
-    ]),
-    view.bar.length === 0
-      ? null
-      : h(Stack, { gap: 'xs' }, [tokenBar(view), breakdown(view.breakdown)]),
-    view.hygiene === null
-      ? null
-      : h(Row, { justify: 'between', align: 'center' }, [
-          h(Text, { muted: true, size: 'xs' }, [view.hygiene.label]),
-          h(Text, { size: 'xs', tone: panelTone(view.hygiene.tone) }, [view.hygiene.value])
-        ]),
-    view.sections.map((section) =>
-      h(Stack, { key: section.title, gap: 'md' }, [h(Separator, null), block(section)])
-    ),
-    view.warnings.length === 0
-      ? null
-      : h(
-          Stack,
-          { gap: 'xs' },
-          view.warnings.map((warning) =>
-            h(Text, { key: warning.text, size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [
-              warning.text
-            ])
-          )
-        ),
+    data.sessions === null || data.sessions === undefined ? null : sessionsBlock(data),
+    standalone ? standaloneCurrent(data) : null,
+    data.view === null
+      ? h(EmptyState, {
+          icon: 'info',
+          title:
+            notice?.code === 'not-written-yet'
+              ? 'Magic Context has no row for this session'
+              : 'No session identified',
+          description: notice?.message ?? 'Orca did not name the agent in this pane.'
+        })
+      : null,
+    projectBlock(data),
     h(Separator, null),
     h(Row, { justify: 'between', align: 'center' }, [
       h(Text, { muted: true, size: 'xs', truncate: true }, [

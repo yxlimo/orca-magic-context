@@ -8,7 +8,7 @@
   "description": "A right-sidebar panel and a status bar item for this machine's Magic Context database: the same context usage, historian state and counts Magic Context itself shows. Read-only.",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.259"
   },
   "pluginApi": 1,
   "main": "worker/main.mjs",
@@ -69,6 +69,9 @@
     },
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "history:read"
     }
   ]
 }
