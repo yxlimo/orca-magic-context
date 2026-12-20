@@ -30,7 +30,8 @@ function snapshotOf(
   dbPath,
   config = { execute_threshold_percentage: 30 },
   sessionSource = null,
-  orcaSessionId = null
+  orcaSessionId = null,
+  extras = {}
 ) {
   // A host names the session; the panel never picks one itself.
   const status = readStatus(dbPath, { sessionId: SESSION, now: NOW, config })
@@ -42,7 +43,8 @@ function snapshotOf(
     globalStatus,
     projectNotice: project?.ok === false ? { code: 'project-read-failed', message: project.error } : null,
     sessionSource,
-    orcaSessionId
+    orcaSessionId,
+    ...extras
   })
 }
 
@@ -103,7 +105,7 @@ test('the panel draws Magic Context`s status view, section by section', async (t
   assert.match(text, /Execute threshold {2}30%/)
   assert.match(text, /Last reduce anchor {2}175K tok/)
   assert.match(text, /Denominator {2}745904 tokens/)
-  assert.match(text, /Injected {2}3/)
+  assert.match(text, /Memory injected \(this session\) {2}3/)
   assert.match(text, /Memories active {2}2/)
   assert.match(text, /session 01a25f8c \(pi\)/)
 })
@@ -130,7 +132,7 @@ test('a field that cannot be read costs its own row only: the rest of the panel 
   // The section is still there, with a dash where the value is unknown.
   assert.match(text, /Total {2}—/)
   assert.match(text, /Drops {2}—/)
-  assert.match(text, /Memory\n  Injected {2}3/)
+  assert.match(text, /Memory\n  Memory injected \(this session\) {2}3/)
   assert.match(text, /Memories active {2}2/)
   // ... and the panel does not become an error report: the log carries that.
   assert.equal(
@@ -179,6 +181,69 @@ test('before the first answer the panel is a spinner, and a worker that never an
     initial: { snapshot: null, requestError: 'the plugin worker did not answer' }
   })
   assert.match(failed, /\[card\] The plugin's worker did not answer — the plugin worker did not answer/)
+})
+
+test('the panel names the host and workspace it read, locally and remotely', async (t) => {
+  const { dbPath, cleanup } = withFixture()
+  t.after(cleanup)
+
+  const local = await render(
+    snapshotOf(dbPath, { execute_threshold_percentage: 30 }, null, null, {
+      provenance: {
+        host: 'local',
+        label: 'Local host',
+        hostShort: 'local',
+        workspaceName: 'extensions',
+        branch: 'main',
+        path: '/home/shay/extensions/orca-magic-context',
+        project: PROJECT
+      }
+    })
+  )
+  assert.match(local, /Host: Local host · Workspace: extensions · Branch: main · Path: \/home\/shay\/extensions\/orca-magic-context/)
+  assert.match(local, /\[card\] Project shared \(all sessions\) · Magic Context — Host: Local host/)
+
+  const remote = await render(
+    snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'remote', null, {
+      provenance: {
+        host: 'ssh:nas-1',
+        label: 'Remote host nas-1 (SSH)',
+        hostShort: 'nas-1',
+        workspaceName: 'MediaNexus',
+        branch: 'feat/strm',
+        path: '/home/shay/projects/media-nexus',
+        project: PROJECT
+      }
+    })
+  )
+  assert.match(remote, /Host: Remote host nas-1 \(SSH\) · Workspace: MediaNexus · Branch: feat\/strm · Path: \/home\/shay\/projects\/media-nexus/)
+  assert.match(remote, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca — · from the remote agent`))
+  assert.match(remote, /\[card\] Global \/ user · all projects — Host: Remote host nas-1/)
+  assert.match(remote, /\[card\] Project shared \(all sessions\) · Magic Context — Host: Remote host nas-1/)
+})
+
+test('a remote read failure names the remote host and the error instead of drawing local data', async () => {
+  const failed = await renderPanel({
+    initial: {
+      snapshot: {
+        ok: false,
+        error: 'Remote Magic Context data on ssh:nas-1 could not be read: remote terminal is gone',
+        dbPath: '/home/shay/.local/share/cortexkit/magic-context/context.db',
+        provenance: {
+          host: 'ssh:nas-1',
+          label: 'Remote host nas-1 (SSH)',
+          hostShort: 'nas-1',
+          workspaceName: 'MediaNexus',
+          branch: 'feat/strm',
+          path: '/home/shay/projects/media-nexus',
+          project: null
+        }
+      }
+    }
+  })
+  assert.match(failed, /context\.db could not be read — Remote Magic Context data on ssh:nas-1/)
+  assert.match(failed, /Host: Remote host nas-1 \(SSH\) · Workspace: MediaNexus/)
+  assert.doesNotMatch(failed, /Memories active/)
 })
 
 test('the renderer keeps Text inline and gives each machine-readable value its own line', () => {

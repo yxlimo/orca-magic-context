@@ -117,7 +117,9 @@ export function buildSnapshot(
     errors = [],
     project = null,
     projectNotice = null,
-    globalStatus = null
+    globalStatus = null,
+    provenance = null,
+    log = null
   } = {}
 ) {
   const session = status.ok ? status.session : null
@@ -150,6 +152,10 @@ export function buildSnapshot(
     project: projectState ? buildProjectView(projectState, { now }) : null,
     /** Why the project card is absent, when a project path was expected but not available. */
     projectNotice: projectState ? null : noticeForProject,
+    /** Which host and workspace this snapshot describes, so remote and local panels are never ambiguous. */
+    provenance,
+    /** Magic Context's log file for this workspace, with the command that follows it. */
+    log,
     /** The project's sessions, with the one on screen marked; null when the project is unknown. */
     sessions,
     /**

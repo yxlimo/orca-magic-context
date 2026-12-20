@@ -26,12 +26,12 @@ mc: 120.5K (16%) · idle
 | Context Details | 受保护 tag 数、是否子代理、分母、窗口来源 |
 | Cache TTL | 配置的 TTL、上次响应时间、剩余时间、自动执行的阈值 |
 | History Compression | history 块大小、预算与占用比 |
-| Memory | 注入到记忆块里的条数（`Injected`） |
+| Memory | 注入到记忆块里的条数（`Memory injected (this session)`） |
 
-以上都是**单个会话**自己的状态，画在对应会话的折叠项里。下面这些是**项目共享**的信息，画在面板底部 `Project shared (all sessions) · Magic Context` 一块，只出现一次，没有识别出会话时也照常显示：`Project`、`Memories active`、`Smart notes ready`、`Project docs`、`Primers active`、`Dreamer last run` 和失败/跳过的任务、`Dreamer backlog`。
+以上都是**单个会话**自己的状态，画在对应会话的折叠项里。下面这些是**项目共享**的信息，画在面板底部 `Project shared (all sessions) · Magic Context` 一块，只出现一次，没有识别出会话时也照常显示：`Project`、`Memories active`、`Memory categories`、`Memory importance`、`Smart notes ready`、`Smart notes pending`、`Project docs`、`Primers active`、`Primers last observed`、`Dreamer last run` 和失败/跳过/不支持任务、`Dreamer backlog`、`Project state`、`Embedding model`、`Embedding coverage`。
 
 全局/用户信息画在顶部的 `Global / user · all projects` 一块，既不属于某个会话也不属于某个项目：`User Profile active`、`User Profile version`、`Config`（配置能读 / 没配 / 读不了），以及 `Dreamer blocked`（有维护任务 tick 阻塞时）。
-图里那种「A background maintenance task keeps failing on its schedule」的告警也会照原样出现在底部的项目共享块里。
+图里那种「A background maintenance task keeps failing on its schedule」的告警也会照原样出现在底部的项目共享块里，下面附上失败任务与 `last_error` 摘要，并带一个 `Open log` 按钮：点击后在面板当前工作区（本地或远端）开一个后台终端，执行 `tail -n 200 -f "<日志路径>"`（Windows 用 PowerShell `Get-Content -Tail 200 -Wait`）。终端打不开时面板显示可直接复制的命令；日志路径是 `<tmp>/<harness>/magic-context/magic-context.log`（远端用远端 helper 返回的 tmpdir）。
 
 
 读不到的项显示 `—`（比如 MC 还没记过 context 窗口大小），不会用 0 冒充；是哪一项读不到，去
@@ -137,6 +137,9 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
   远端标题查询按 host + 工作区缓存（成功 60 秒、失败 30 秒），失败只记一行日志；远端 Orca 也查不到标题
   （未进索引、CLI/索引不可用）时才写 `Untitled session`；Windows 现场远端索引只覆盖少数命中（`open=20 indexed=4`），其余历史会话因此仍是 `Untitled session`。
 - 面板没有工作区 id 时，远端选择只在本次运行内有效（不写 `storage:own`）。
+- 远端工作区的当前会话在没有本机 `agents.list` 结果时，用远端 Orca CLI 的 `agent list --json` 开放 tab（按 worktree 过滤）选出：优先 `working` / `blocked` / `waiting`，同类取最新 `stateStartedAt`（否则 `updatedAt`）；`picked` 与可信事件仍压过它，只有没有任何远端活跃 agent 才显示 `No session identified`。选中的远端会话在快照里 `sessionSource: 'remote'`，其 `orcaSessionId` 也显示在头部；其他工作区的 agent 不借用。
+- 面板显示数据来源（provenance）：头部一行 `Host: ... · Workspace: ... · Branch: ... · Path: ...`，会话列表卡、项目共享卡、全局卡也各自带同样的说明；每个会话折叠项正文写 `Host: ... · title: ...`。本机写 `Local host`；远端优先用环境名（例如 `nas-1`，来自 workspace 解析行，不用 `runtime:` 的 UUID），本机无法解析的 workspace 写 `Unresolved workspace (not on this host)`。
+- 远端读取失败时面板保留 provenance 并写明远端错误，不画本地数据；项目共享块的告警 `Open log` 按钮在远端用远端工作区 id 开终端（`mc.openLog` 按最近一次读的 host/workspace 选路），失败时同样给出命令。
 - worker 激活只注册 handler、读设置后立即返回（不等首次读取），避免 Orca 10 秒 worker-ready 超时；首次读取（包括远端工作区解析、开终端、上传 helper）在后台启动，完成后再发布状态栏并开始轮询。所有读取串行排队；`deactivate` 后停止发布与调度，远端 `closeAll` 中止进行中的读取并关闭终端。
 
 日志仍在插件 worker 那台：`orca plugin logs local.magic-context`，每轮读会打 `read startup|poll|mc.snapshot|mc.refresh — …`、
@@ -150,7 +153,7 @@ worker（读数据库的那部分）跑在**装插件的 orca 插件宿主**上�
 | `pollSeconds` | `5` | 刷新间隔。 |
 | `dbPath` | 空 | 留空用 `~/.local/share/cortexkit/magic-context/context.db`。 |
 
-权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`、`history:read`。
+权限：`settings:own`、`agent:read`、`workspace:read`、`storage:own`、`history:read`、`terminal:send`（`Open log` 用 `terminal.create`；新增权限后已安装副本需要重新批准）。
 
 - `workspace:read` 用来接收「工作区变了」事件（切换项目、开新终端），查 `workspace.list` 拿到工作区目录，并在每次读时问
   `workspace.readContext` 当前聚焦工作区：这样即使 `workspace.changed` 没到、或原始 workspaceId 被 Orca 从帧里剥掉，
@@ -206,7 +209,7 @@ orca 的插件 API **答不出「你正看着哪个会话」**（issue stablyai/
 
 点开**另一个**会话的折叠项就是切换：它展开并选中那个会话（`mc.select`），同时懒读一份该会话自己的状态（`mc.session`，只画该会话的板块，不重复项目共享信息）。折叠当前会话只是收起，不改变选择。折叠状态按会话各自记，重启后不保留。选中压过自动规则，也压过别的 agent 的事件；选中的会话离开项目的近 7 天列表（或换了项目）时自动回到自动答案。选中状态按**工作区**记住（重启 orca 后还在），点列表上方的 `Follow live conversation` 回到自动答案。工作区目录算不出来（远端工作区）时改用当前会话自己的项目绑定；连这个都没有就不显示列表，而不是假装项目是空的。
 
-**项目共享的 MC 信息**（项目、Memories active、Smart notes ready、Project docs、Primers active、Dreamer 最近运行与失败/跳过任务/backlog）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示；面板还不知道自己的工作区 id 时，worker 会用 `workspace.readContext` 返回的聚焦工作区 id 去 `workspace.list` 找本机目录并算项目，拿不到（无聚焦工作区、无 id、无匹配行或非本机）就保持 `project-unknown`，不会借用列表里别的工作区。项目算不出来（`project-unknown`）或项目读取失败时，这块明确写出原因，不会假装成空项目。全局/用户信息（`User Profile active`、`User Profile version`、`Config`，以及 `Dreamer blocked`）在顶部 `Global / user · all projects` 独立一块，不随会话或项目折叠。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
+**项目共享的 MC 信息**（项目、Memories active、记忆分类与重要度分布、Smart notes ready/pending、Project docs、Primers active/last observed、Dreamer 最近运行与失败/跳过/不支持任务及 backlog、Project state、Embedding model/coverage）在面板底部 `Project shared (all sessions) · Magic Context` 一块，只画一次，不在每个会话项里重复；即使当前没有识别出会话（`No session identified`）或当前会话不在列表里，只要项目算得出来，这块仍然显示；面板还不知道自己的工作区 id 时，worker 会用 `workspace.readContext` 返回的聚焦工作区 id 去 `workspace.list` 找本机目录并算项目，拿不到（无聚焦工作区、无 id、无匹配行或非本机）就保持 `project-unknown`，不会借用列表里别的工作区。项目算不出来（`project-unknown`）或项目读取失败时，这块明确写出原因，不会假装成空项目。全局/用户信息（`User Profile active`、`User Profile version`、`Config`，以及 `Dreamer blocked`）在顶部 `Global / user · all projects` 独立一块，不随会话或项目折叠。当前会话不在列表里（或列表为空）时，它的状态单独画在 `Current session` 折叠项里，不会和列表行混在一起。
 
 代价说在前头：超过 7 天没响应的会话不在列表里，点不进。
 ## 支持的版本
@@ -223,7 +226,7 @@ manifest 声明 `engines.orca: ">=1.4.259"`。这个下限来自 orca 文档与�
 | `history:read` / `agent.listSessions`（历史会话标题） | host API 1.9；`PLUGIN_HOST_API_1_9_SINCE` 声明 1.4.259 |
 
 低版本 orca 会因为 manifest 里这些字段拒绝加载。**实际只在 orca 1.4.295（Linux x64，自带 Node v24.22.3）
-跑过 217/217 测试与真实库渲染；1.4.308（Windows）此前复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 212/212，真实本机 CLI 输出已核对）并复核 `f8bdf23`：Windows 1.4.308 远端 MediaNexus `mc.snapshot` `project=git:f54f39d0…`、rows 20，开放 tab「MN 管理者」`titleSource=history` 映射成功，日志 `remote session titles runtime:94479a73… — open=20 indexed=4`；其余历史会话因远端 Orca 搜索索引仅覆盖少数命中仍为 `Untitled session`（已知边界），无新增问题。本轮修复 worker ready 超时（首次远端读取移到后台、并发读串行、停用中止、同工作区遗留 `mc-reader` 终端清理），本地 212/212，Windows 1.4.308 复核（f7aa833）：worker 自动恢复 `running`（trusted-worker），异步首读日志 `12:22:53 project=git:f54f39d0… sessions=20/102`、`12:22:54 startup read complete`，panel shot `errors=[]`、`pendingRequests=0`，面板与状态栏恢复。本轮过滤 pi-subagents 会话（`is_subagent` 或 `last_observed_model_key` 含 `subagent`）并裁掉远端 `session_meta` 大列/加大 `MC_RESP` 分块：本地 217/217，真实库 MediaNexus 近 7 天 102 行（100 个 `coder-subagent`）过滤后剩 2 个真实会话；真实库 907 KB `trailing_blank_decisions` 的会话经 python/node helper 响应 30,955 字节 / 21 行（不含大列）；Windows 1.4.308 复核（1a0e4b9）：MediaNexus 远端 snapshot 会话 20 条（含 18 条 `coder-subagent`）降到 2 条真实会话，两条 title 均解析成功（01a277dc「MN 管理者」、01a255da「跑通 media-nexus」），missing=0；`mc.session` 对 01a277dc 1.7s 成功返回 7 个 sections，不再超时，响应已瘦身，无新增问题。1.4.259–1.4.294 没有跑过。**
+跑过 228/228 测试与真实库渲染；1.4.308（Windows）此前复核过 `f2e4590`：154/154、面板 shot `errors=[]`、真实库 `render-panel` 无 session 时项目共享块照常显示，代码核对 `workspace.changed` 全量处理、`readContext` 每轮跟随 focus 移动、`workspaceReset` 回传及旧 picked 清理路径均在；`workspace - term=-` 时真实日志出现 `project=git:d79ad64169d7aaefc438(workspace)`，聚焦工作区回退生效。本轮新增远端会话标题（远端 Orca `agent list` + `search` 索引，本地 212/212，真实本机 CLI 输出已核对）并复核 `f8bdf23`：Windows 1.4.308 远端 MediaNexus `mc.snapshot` `project=git:f54f39d0…`、rows 20，开放 tab「MN 管理者」`titleSource=history` 映射成功，日志 `remote session titles runtime:94479a73… — open=20 indexed=4`；其余历史会话因远端 Orca 搜索索引仅覆盖少数命中仍为 `Untitled session`（已知边界），无新增问题。本轮修复 worker ready 超时（首次远端读取移到后台、并发读串行、停用中止、同工作区遗留 `mc-reader` 终端清理），本地 212/212，Windows 1.4.308 复核（f7aa833）：worker 自动恢复 `running`（trusted-worker），异步首读日志 `12:22:53 project=git:f54f39d0… sessions=20/102`、`12:22:54 startup read complete`，panel shot `errors=[]`、`pendingRequests=0`，面板与状态栏恢复。本轮过滤 pi-subagents 会话（`is_subagent` 或 `last_observed_model_key` 含 `subagent`）并裁掉远端 `session_meta` 大列/加大 `MC_RESP` 分块：本地 217/217，真实库 MediaNexus 近 7 天 102 行（100 个 `coder-subagent`）过滤后剩 2 个真实会话；真实库 907 KB `trailing_blank_decisions` 的会话经 python/node helper 响应 30,955 字节 / 21 行（不含大列）；Windows 1.4.308 复核（1a0e4b9）：MediaNexus 远端 snapshot 会话 20 条（含 18 条 `coder-subagent`）降到 2 条真实会话，两条 title 均解析成功（01a277dc「MN 管理者」、01a255da「跑通 media-nexus」），missing=0；`mc.session` 对 01a277dc 1.7s 成功返回 7 个 sections，不再超时，响应已瘦身，无新增问题。本轮 NAS-1 六项反馈（远端 focused session、面板视觉分层、`Memory injected (this session)` 标签、项目共享信息补齐、`Open log`、远端隔离与 provenance）：本地 228/228、`orca plugin validate/inspect` 通过、真实库渲染 0 失败读，Windows 1.4.308 待复核。1.4.259–1.4.294 没有跑过。**
 
 实现细节、数据来源、验收记录见 [docs/development.md](docs/development.md) 与
 [docs/status-source.md](docs/status-source.md)。

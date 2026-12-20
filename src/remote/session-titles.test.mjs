@@ -295,3 +295,35 @@ test('a current event Orca id replaces a stale index link instead of duplicating
   })
   assert.deepEqual(freshAnswer.openAgents, [{ sessionId: CURRENT, title: '当前标签' }])
 })
+
+test('remote focused agent prefers a live state, then newest, and ignores other workspaces', async () => {
+  const agents = [
+    { worktreeId: RAW_ID, orcaSessionId: 'o-done', title: 'done', state: 'done', updatedAt: 100, providerSessionId: 's-done' },
+    { worktreeId: RAW_ID, orcaSessionId: 'o-work', title: 'work', state: 'working', updatedAt: 50, providerSessionId: 's-work' },
+    { worktreeId: RAW_ID, orcaSessionId: 'o-blocked', title: 'blocked', state: 'blocked', updatedAt: 70, providerSessionId: 's-blocked' },
+    { worktreeId: 'other::/home/shay/projects/other', orcaSessionId: 'o-other', title: 'other', state: 'working', updatedAt: 999, providerSessionId: 's-other' }
+  ]
+  const live = await createRemoteSessionTitleLookup({ runCli: fakeCli({ agents }).runCli }).get({
+    hostId: HOST,
+    workspace: WORKSPACE
+  })
+  assert.equal(live.focused.sessionId, 's-blocked')
+  assert.equal(live.focused.state, 'blocked')
+  assert.equal(live.focused.title, 'blocked')
+
+  const doneOnly = await createRemoteSessionTitleLookup({
+    runCli: fakeCli({
+      agents: [
+        { worktreeId: RAW_ID, orcaSessionId: 'o-old', title: 'old', state: 'done', updatedAt: 20, providerSessionId: 's-old' },
+        { worktreeId: RAW_ID, orcaSessionId: 'o-new', title: 'new', state: 'done', updatedAt: 90, providerSessionId: 's-new' }
+      ]
+    }).runCli
+  }).get({ hostId: HOST, workspace: WORKSPACE })
+  assert.equal(doneOnly.focused.sessionId, 's-new')
+
+  const none = await createRemoteSessionTitleLookup({ runCli: fakeCli({ agents: [] }).runCli }).get({
+    hostId: HOST,
+    workspace: WORKSPACE
+  })
+  assert.equal(none.focused, null)
+})

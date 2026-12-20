@@ -117,20 +117,28 @@ test('the sections and their rows are Magic Context`s, in its order', (t) => {
     // 745904 × 30% × 15% = 33565, printed the way Magic Context prints it.
     'Budget: ~34K tok (4% used)',
   ])
-  assert.deepEqual(rows(view, 'Memory'), ['Injected: 3'])
+  assert.deepEqual(rows(view, 'Memory'), ['Memory injected (this session): 3'])
   // Project-wide rows are not repeated inside the session's status: they sit in `project`.
   assert.deepEqual(
     snapshot.project.rows.map((row) => `${row.label}: ${row.value}`),
     [
       `Project: ${PROJECT}`,
       'Memories active: 2',
+      'Memory categories: CONSTRAINTS 1 · PROJECT_RULES 1',
+      'Memory importance: 0-19 0 · 20-39 0 · 40-59 1 · 60-79 0 · 80-100 1 · 1 unclassified',
       'Smart notes ready: 1',
+      'Smart notes pending: 1',
       'Project docs: 2 files · v3',
       'Primers active: 2',
+      'Primers last observed: last 11d ago',
       'Dreamer last run: last 5d ago',
-      'Dreamer failing: curate',
+      'Dreamer failing: curate — provider 429',
       'Dreamer skipped: evaluate-smart-notes: smart notes disabled',
-      'Dreamer backlog: —'
+      'Dreamer backlog: map-memories 1/2 · verify 1/1 · classify-memories 0/2 · evaluate-smart-notes 1/1 · promote-primers 1/1 · refresh-primers 1/2',
+      'Dreamer unsupported: —',
+      'Project state: epoch 42 · updated 11d ago',
+      'Embedding model: test-model (chunk test-chunk)',
+      'Embedding coverage: memories 1/2 · commits 1/2'
     ]
   )
   // The global/user layer is separate from both the session view and the project card.
@@ -185,6 +193,7 @@ test('a failing maintenance task is named, not hidden behind a blank row', (t) =
   assert.deepEqual(snapshot.project.warnings, [
     {
       text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
+      detail: 'curate: provider 429',
       tone: 'warning'
     }
   ])
@@ -279,7 +288,7 @@ test('a count that could not be read shows a dash, never a zero', (t) => {
   assert.deepEqual(rows(view, 'Tags'), ['Active: —', 'Dropped: —', 'Total: —'])
   assert.ok(status.errors.some((error) => error.field === 'tags'))
   // Every other section still draws: one unreadable table costs its own rows only.
-  assert.deepEqual(rows(view, 'Memory'), ['Injected: 3'])
+  assert.deepEqual(rows(view, 'Memory'), ['Memory injected (this session): 3'])
   assert.equal(
     snapshot.project.rows.find((row) => row.label === 'Memories active')?.value,
     '2'
@@ -331,13 +340,21 @@ test('a compacted session swaps to Magic Context`s knowledge view', (t) => {
     [
       `Project: ${PROJECT}`,
       'Memories active: 2',
+      'Memory categories: CONSTRAINTS 1 · PROJECT_RULES 1',
+      'Memory importance: 0-19 0 · 20-39 0 · 40-59 1 · 60-79 0 · 80-100 1 · 1 unclassified',
       'Smart notes ready: 1',
+      'Smart notes pending: 1',
       'Project docs: 2 files · v3',
       'Primers active: 2',
+      'Primers last observed: last 11d ago',
       'Dreamer last run: last 5d ago',
-      'Dreamer failing: curate',
+      'Dreamer failing: curate — provider 429',
       'Dreamer skipped: evaluate-smart-notes: smart notes disabled',
-      'Dreamer backlog: —'
+      'Dreamer backlog: map-memories 1/2 · verify 1/1 · classify-memories 0/2 · evaluate-smart-notes 1/1 · promote-primers 1/1 · refresh-primers 1/2',
+      'Dreamer unsupported: —',
+      'Project state: epoch 42 · updated 11d ago',
+      'Embedding model: test-model (chunk test-chunk)',
+      'Embedding coverage: memories 1/2 · commits 1/2'
     ]
   )
 })

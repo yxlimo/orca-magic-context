@@ -43,7 +43,7 @@ function projectSessions({ current = SESSION, from = 'workspace', more = 0, rows
   })
 }
 
-function snapshotWith(sessions, sessionSource = null, sessionId = SESSION, projectPath = PROJECT) {
+function snapshotWith(sessions, sessionSource = null, sessionId = SESSION, projectPath = PROJECT, extras = {}) {
   const temp = tempDir()
   fixtureDb(temp.dbPath)
   const config = { execute_threshold_percentage: 30 }
@@ -61,7 +61,7 @@ function snapshotWith(sessions, sessionSource = null, sessionId = SESSION, proje
   const snapshot = buildSnapshot(
     readStatus(temp.dbPath, { sessionId, now: NOW, config }),
     NOW,
-    { version: '0.49.132', sessions, sessionSource, project, globalStatus, projectNotice }
+    { version: '0.49.132', sessions, sessionSource, project, globalStatus, projectNotice, ...extras }
   )
   return { snapshot, cleanup: temp.cleanup }
 }
@@ -296,4 +296,77 @@ test('with no session identified the list still draws and project/global informa
   assert.match(text, /Global \/ user · all projects/)
   assert.match(text, /User Profile active {2}2/)
   assert.match(text, /User Profile version {2}19/)
+})
+
+test('the maintenance warning offers Open log, shows the failing task and calls the worker', async (t) => {
+  const listed = snapshotWith(projectSessions(), null, SESSION, PROJECT, {
+    provenance: {
+      host: 'ssh:nas-1',
+      label: 'Remote host nas-1',
+      hostShort: 'nas-1',
+      workspaceName: 'MediaNexus',
+      branch: 'feat/strm',
+      path: '/home/shay/projects/media-nexus',
+      project: PROJECT
+    },
+    log: {
+      path: '/tmp/pi/magic-context/magic-context.log',
+      command: 'tail -n 200 -f "/tmp/pi/magic-context/magic-context.log"',
+      host: 'ssh:nas-1',
+      workspaceId: 'folder:media'
+    }
+  })
+  t.after(listed.cleanup)
+  const requests = []
+  const panel = await mountPanel({
+    initial: { snapshot: listed.snapshot },
+    requestHandler: (name, input) => {
+      requests.push({ name, input })
+      if (name === 'mc.openLog') {
+        return { ok: true, terminalId: 't-log', error: null, path: '/tmp/pi/magic-context/magic-context.log', command: 'tail -n 200 -f "/tmp/pi/magic-context/magic-context.log"' }
+      }
+      if (name === 'mc.session') return historicalDetail(listed.snapshot.view)
+      return listed.snapshot
+    }
+  })
+  const text = renderToText(panel.tree())
+  assert.match(text, /Host: Remote host nas-1/)
+  assert.match(text, /\[card\] Sessions in this workspace · last 7 days — Host: Remote host nas-1/)
+  assert.match(text, /\[card\] Project shared \(all sessions\) · Magic Context — Host: Remote host nas-1/)
+  assert.match(text, /Workspace: MediaNexus/)
+  assert.match(text, /Branch: feat\/strm/)
+  assert.match(text, /Path: \/home\/shay\/projects\/media-nexus/)
+  assert.match(text, /A background maintenance task keeps failing on its schedule\./)
+  assert.match(text, /curate: provider 429/)
+  assert.match(text, /\[button:\] Open log/)
+  assert.match(text, /tail -n 200 -f/)
+
+  await panel.pressButton('Open log')
+  await panel.settle()
+  assert.deepEqual(requests.find((request) => request.name === 'mc.openLog')?.input, {})
+  assert.doesNotMatch(renderToText(panel.tree()), /Could not open the log/)
+})
+
+test('a failed Open log request reports the failure on the warning instead of doing nothing', async (t) => {
+  const listed = snapshotWith(projectSessions(), null, SESSION, PROJECT, {
+    log: {
+      path: '/tmp/pi/magic-context/magic-context.log',
+      command: 'tail -n 200 -f "/tmp/pi/magic-context/magic-context.log"',
+      host: 'local',
+      workspaceId: 'folder:w1'
+    }
+  })
+  t.after(listed.cleanup)
+  const panel = await mountPanel({
+    initial: { snapshot: listed.snapshot },
+    requestHandler: (name) => {
+      if (name === 'mc.openLog') {
+        return { ok: false, terminalId: null, error: 'Could not open a terminal; run this command: tail -n 200 -f', path: '/tmp/pi/magic-context/magic-context.log', command: 'tail -n 200 -f' }
+      }
+      return listed.snapshot
+    }
+  })
+  await panel.pressButton('Open log')
+  await panel.settle()
+  assert.match(renderToText(panel.tree()), /Could not open a terminal; run this command/)
 })

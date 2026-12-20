@@ -316,7 +316,11 @@ export function statusSections(source, now) {
       title: 'Memory',
       labelWidth: 9,
       rows: [
-        { label: 'Injected', value: String(source.memoryBlockCount), tone: TONES.muted }
+        {
+          label: 'Memory injected (this session)',
+          value: String(source.memoryBlockCount),
+          tone: TONES.muted
+        }
       ]
     }
   ]
@@ -402,6 +406,10 @@ export function buildStatusView(source, { now = Date.now(), version = '' } = {})
 export function buildProjectView(project, { now = Date.now() } = {}) {
   if (project === null || project === undefined) return null
   const countText = (value) => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '—')
+  const clip = (text, max = 120) => {
+    const value = String(text ?? '')
+    return value.length > max ? `${value.slice(0, max - 1)}…` : value
+  }
   const docsValue = (() => {
     const files = project.projectDocsFiles
     const version = project.projectDocsVersion
@@ -410,12 +418,80 @@ export function buildProjectView(project, { now = Date.now() } = {}) {
     const versionText = typeof version === 'number' && Number.isFinite(version) ? `v${version}` : 'v—'
     return `${filesText} · ${versionText}`
   })()
+  const categoriesValue = (() => {
+    const categories = project.memoryCategories
+    if (categories === null || categories === undefined) return '—'
+    if (!Array.isArray(categories) || categories.length === 0) return 'none'
+    return categories
+      .filter((entry) => entry && typeof entry.category === 'string')
+      .map((entry) => `${entry.category} ${entry.count}`)
+      .join(' · ')
+  })()
+  const importanceValue = (() => {
+    const importance = project.memoryImportance
+    if (importance === null || importance === undefined) return '—'
+    const bands = importance.bands ?? {}
+    const parts = ['0-19', '20-39', '40-59', '60-79', '80-100'].map(
+      (band) => `${band} ${countText(bands[band])}`
+    )
+    if (typeof importance.unclassified === 'number') {
+      parts.push(`${importance.unclassified} unclassified`)
+    }
+    return parts.join(' · ')
+  })()
+  const primersLastObservedValue =
+    typeof project.primersLastObservedAt === 'number' && project.primersLastObservedAt > 0
+      ? `last ${formatRelativeTime(project.primersLastObservedAt, now)}`
+      : '—'
+  const backlogValue = (() => {
+    const backlog = project.dreamerBacklog
+    if (backlog === null || backlog === undefined || typeof backlog !== 'object') return '—'
+    const parts = []
+    for (const [task, entry] of Object.entries(backlog)) {
+      if (entry !== null && typeof entry === 'object') {
+        parts.push(`${task} ${countText(entry.pending)}/${countText(entry.total)}`)
+      }
+    }
+    return parts.length > 0 ? parts.join(' · ') : '—'
+  })()
+  const projectStateValue = (() => {
+    const state = project.projectState
+    if (state === null || state === undefined) return '—'
+    const updated =
+      typeof state.updatedAt === 'number' && state.updatedAt > 0
+        ? formatRelativeTime(state.updatedAt, now)
+        : '—'
+    return `epoch ${countText(state.memoryEpoch)} · updated ${updated}`
+  })()
+  const embeddingModelValue = (() => {
+    const embedding = project.embedding
+    if (embedding === null || embedding === undefined) return '—'
+    const model = typeof embedding.modelId === 'string' && embedding.modelId !== '' ? embedding.modelId : '—'
+    const chunk =
+      typeof embedding.chunkModelId === 'string' && embedding.chunkModelId !== ''
+        ? ` (chunk ${embedding.chunkModelId})`
+        : ''
+    return `${model}${chunk}`
+  })()
+  const embeddingCoverageValue = (() => {
+    const embedding = project.embedding
+    if (embedding === null || embedding === undefined) return '—'
+    const coverage = (entry) => {
+      if (entry === null || entry === undefined || typeof entry !== 'object') return '—'
+      return `${countText(entry.embedded)}/${countText(entry.total)}`
+    }
+    return `memories ${coverage(embedding.memories)} · commits ${coverage(embedding.commits)}`
+  })()
   const rows = [
     { label: 'Project', value: typeof project.projectPath === 'string' ? project.projectPath : '—', tone: TONES.muted },
     { label: 'Memories active', value: countText(project.memoriesActive), tone: TONES.accent },
+    { label: 'Memory categories', value: categoriesValue, tone: TONES.muted },
+    { label: 'Memory importance', value: importanceValue, tone: TONES.muted },
     { label: 'Smart notes ready', value: countText(project.smartNotesReady), tone: TONES.muted },
+    { label: 'Smart notes pending', value: countText(project.smartNotesPending), tone: TONES.muted },
     { label: 'Project docs', value: docsValue, tone: TONES.muted },
     { label: 'Primers active', value: countText(project.primersActive), tone: TONES.muted },
+    { label: 'Primers last observed', value: primersLastObservedValue, tone: TONES.muted },
     {
       label: 'Dreamer last run',
       value:
@@ -433,7 +509,11 @@ export function buildProjectView(project, { now = Date.now() } = {}) {
   } else {
     for (const failure of failures) {
       if (failure !== null && typeof failure === 'object' && typeof failure.task === 'string') {
-        rows.push({ label: 'Dreamer failing', value: failure.task, tone: TONES.warning })
+        rows.push({
+          label: 'Dreamer failing',
+          value: `${failure.task} — ${clip(failure.error ?? 'unknown error')}`,
+          tone: TONES.warning
+        })
       }
     }
   }
@@ -449,12 +529,20 @@ export function buildProjectView(project, { now = Date.now() } = {}) {
       }
     }
   }
-  rows.push({ label: 'Dreamer backlog', value: countText(project.dreamerBacklog), tone: TONES.muted })
+  rows.push({ label: 'Dreamer backlog', value: backlogValue, tone: TONES.muted })
+  rows.push({ label: 'Dreamer unsupported', value: '—', tone: TONES.muted })
+  rows.push({ label: 'Project state', value: projectStateValue, tone: TONES.muted })
+  rows.push({ label: 'Embedding model', value: embeddingModelValue, tone: TONES.muted })
+  rows.push({ label: 'Embedding coverage', value: embeddingCoverageValue, tone: TONES.muted })
   const warnings =
     Array.isArray(failures) && failures.length > 0
       ? [
           {
             text: 'A background maintenance task keeps failing on its schedule. Check the Magic Context log.',
+            detail: failures
+              .filter((failure) => failure && typeof failure.task === 'string')
+              .map((failure) => `${failure.task}: ${clip(failure.error ?? 'unknown error')}`)
+              .join(' · '),
             tone: 'warning'
           }
         ]

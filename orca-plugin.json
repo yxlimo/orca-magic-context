@@ -72,6 +72,9 @@
     },
     {
       "kind": "history:read"
+    },
+    {
+      "kind": "terminal:send"
     }
   ]
 }

@@ -42,6 +42,8 @@ export type BreakdownRow = {
 
 export type Warning = {
   text: string
+  /** A one-line summary of what failed, when the warning has a concrete cause to show. */
+  detail?: string
   tone: 'warning' | 'error'
 }
 
@@ -73,6 +75,24 @@ export type GlobalView = {
   title: string
   rows: StatusRow[]
   warnings: Warning[]
+}
+/** Where the data came from: the local host, a remote environment, or an unresolved workspace. */
+export type Provenance = {
+  host: string
+  /** Human-readable host label, e.g. `Local host` or `Remote host nas-1`. */
+  label: string
+  hostShort: string
+  workspaceName: string | null
+  branch: string | null
+  path: string | null
+  project: string | null
+}
+/** How to open Magic Context's own log for the workspace on screen. */
+export type LogEntry = {
+  path: string
+  command: string
+  host: string
+  workspaceId: string | null
 }
 
 
@@ -113,6 +133,10 @@ export type Snapshot = {
   project: ProjectView | null
   /** Why the project card is absent when a project path was expected (unknown project or failed read). */
   projectNotice: { code: string; message: string } | null
+  /** Which host and workspace this snapshot describes. */
+  provenance: Provenance | null
+  /** Magic Context's log file for this workspace, with the command that follows it. */
+  log: LogEntry | null
   /**
    * The sessions Magic Context holds for this workspace's project (from the database's
    * `session_projects` binding to the workspace's directory), with the one on screen marked. Null
@@ -143,7 +167,7 @@ export type Snapshot = {
 }
 
 /** Where a session id came from. `focused` is the one that is not the host naming this panel's agent. */
-export type SessionSource = 'picked' | 'event' | 'context' | 'focused'
+export type SessionSource = 'picked' | 'event' | 'context' | 'focused' | 'remote'
 
 /** One session Magic Context holds in this project. */
 export type SessionRow = {
@@ -227,6 +251,14 @@ export type SessionDetail = {
   view: View | null
   error: string | null
 }
+/** Result of asking the worker to open the log in a background terminal. */
+export type OpenLogResult = {
+  ok: boolean
+  terminalId: string | null
+  error: string | null
+  path: string | null
+  command: string | null
+}
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginRequests {
@@ -241,6 +273,8 @@ declare module 'orca' {
     'mc.select': { input: SelectRequest; output: Snapshot }
     /** Reads one listed session's own status for its unfolded panel item. */
     'mc.session': { input: SessionRequest; output: SessionDetail }
+    /** Opens Magic Context's log for the workspace on screen in a background terminal. */
+    'mc.openLog': { input: Record<string, never>; output: OpenLogResult }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginPanelEvents {

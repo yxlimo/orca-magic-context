@@ -215,23 +215,54 @@ export function createRemoteSessionTitleLookup({
     const currentOrca = clean(currentOrcaSessionId)
     const currentProvider = clean(currentSessionId)
     const openAgents = []
+    const focusedCandidates = []
     for (const row of data.openRows) {
       if (!rowMatchesWorkspace(row, workspace)) continue
       const title = clean(row?.title)
-      if (title === null) continue
       const orcaId = clean(row?.orcaSessionId)
-      if (orcaId === null) continue
-      const providerId = orcaToProvider.get(orcaId.toLowerCase())
       const isCurrent =
-        currentOrca !== null && orcaId.toLowerCase() === currentOrca.toLowerCase()
+        orcaId !== null && currentOrca !== null && orcaId.toLowerCase() === currentOrca.toLowerCase()
+      let providerId = null
       if (isCurrent && currentProvider !== null) {
         // The panel's own event names the live provider session; do not also lend this tab's title
         // to an older provider session the search index may still link to the same Orca chat.
-        openAgents.push({ sessionId: currentProvider, title })
-      } else if (providerId !== undefined) {
+        providerId = currentProvider
+      } else if (orcaId !== null) {
+        providerId = orcaToProvider.get(orcaId.toLowerCase()) ?? null
+      }
+      if (providerId === null) {
+        providerId = clean(row?.providerSessionId)
+      }
+      if (providerId !== null) {
+        const updatedAt = Number(row?.updatedAt)
+        const stateStartedAt = Number(row?.stateStartedAt)
+        focusedCandidates.push({
+          sessionId: providerId,
+          agent: clean(row?.agent),
+          state: clean(row?.state),
+          title,
+          orcaSessionId: orcaId,
+          stateStartedAt: Number.isFinite(stateStartedAt)
+            ? stateStartedAt
+            : Number.isFinite(updatedAt)
+              ? updatedAt
+              : 0
+        })
+      }
+      if (title === null || orcaId === null) continue
+      if (providerId !== null) {
         openAgents.push({ sessionId: providerId, title })
       }
     }
+    const liveStates = new Set(['working', 'blocked', 'waiting'])
+    const liveCandidates = focusedCandidates.filter((candidate) => liveStates.has(candidate.state))
+    const pool = liveCandidates.length > 0 ? liveCandidates : focusedCandidates
+    const focused =
+      pool.length === 0
+        ? null
+        : pool.reduce((best, candidate) =>
+            candidate.stateStartedAt > best.stateStartedAt ? candidate : best
+          )
     const historySessions = []
     for (const hit of data.hits) {
       const sessionId = clean(hit?.sessionId)
@@ -240,7 +271,7 @@ export function createRemoteSessionTitleLookup({
         historySessions.push({ sessionId, title })
       }
     }
-    return { openAgents, historySessions }
+    return { openAgents, historySessions, focused }
   }
 
   return {

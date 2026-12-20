@@ -31,7 +31,7 @@ const RESPONSE_CHUNK_SIZE = 2000
 export function pythonHelperSource(queries = queryBundle(), columns = SESSION_PAYLOAD_COLUMNS) {
   const queryB64 = queryPayload(queries)
   const columnB64 = columnPayload(columns)
-  return `import sys, os, json, base64, math, re, sqlite3, hashlib, subprocess, urllib.parse
+  return `import sys, os, json, base64, math, re, sqlite3, hashlib, subprocess, urllib.parse, tempfile
 
 QUERIES = json.loads(base64.b64decode('${queryB64}').decode('utf-8'))
 SESSION_COLUMNS = json.loads(base64.b64decode('${columnB64}').decode('utf-8'))
@@ -174,7 +174,8 @@ def handle(req):
     )
     files = {
         'config': read_text_file(config_path),
-        'version': read_text_file(version_path)
+        'version': read_text_file(version_path),
+        'tmpdir': tempfile.gettempdir()
     }
     params = dict(req.get('params') or {})
     workspace_path = req.get('workspacePath') or ''
@@ -277,7 +278,7 @@ export function nodeHelperSource(queries = queryBundle(), columns = SESSION_PAYL
   const columnB64 = columnPayload(columns)
   return `import { readFileSync, existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { homedir } from 'node:os'
+import { homedir, tmpdir as osTmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createInterface } from 'node:readline'
@@ -424,7 +425,8 @@ function handle(req) {
   const versionPath = req.versionPath || join(home, '.pi/agent/npm/node_modules/@cortexkit/pi-magic-context/package.json')
   const files = {
     config: readTextFile(configPath),
-    version: readTextFile(versionPath)
+    version: readTextFile(versionPath),
+    tmpdir: osTmpdir()
   }
   const params = { ...(req.params || {}) }
   const workspacePath = req.workspacePath || ''

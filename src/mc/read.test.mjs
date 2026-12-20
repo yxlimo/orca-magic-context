@@ -534,7 +534,20 @@ test('the project read uses only project tables and never touches session tables
     assert.equal(project.lastDreamerRunAt, 1_699_500_000_000)
     assert.deepEqual(project.dreamerFailing, [{ task: 'curate', error: 'provider 429' }])
     assert.deepEqual(project.dreamerSkipped, ['evaluate-smart-notes: smart notes disabled'])
-    assert.equal(project.dreamerBacklog, null)
+    assert.deepEqual(project.dreamerBacklog, {
+      'map-memories': { pending: 1, total: 2 },
+      verify: { pending: 1, total: 1 },
+      'verify-broad': null,
+      curate: null,
+      'compress-cues': null,
+      'classify-memories': { pending: 0, total: 2 },
+      retrospective: null,
+      'maintain-docs': null,
+      'evaluate-smart-notes': { pending: 1, total: 1 },
+      'review-user-memories': null,
+      'promote-primers': { pending: 1, total: 1 },
+      'refresh-primers': { pending: 1, total: 2 }
+    })
   } finally {
     cleanup()
   }

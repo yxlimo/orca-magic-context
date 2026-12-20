@@ -10,6 +10,8 @@
 // Everything it decides is logged through `orca.log` (readable with `orca plugin logs <key>`),
 // because a panel that fails to load shows one sentence and nothing else.
 
+import { tmpdir } from 'node:os'
+import { posix, win32 } from 'node:path'
 import { focusedAgent } from '../src/host.mjs'
 import { sessionIdsFor } from '../src/host-session.mjs'
 import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
@@ -87,6 +89,8 @@ export default async function activate(orca, options = {}) {
   let disposed = false
   /** The remote host the last read used, so opening a session fold reads that host too. */
   let lastRemote = null
+  /** The Magic Context log path and command for the workspace on screen, for `mc.openLog`. */
+  let lastLog = null
   /** Read failures already logged, so a poll every 5 s does not repeat the same line. */
   const loggedFailures = new Set()
 
@@ -495,7 +499,6 @@ export default async function activate(orca, options = {}) {
       hint.workspaceId !== null ||
       (hint.terminalIds !== null && hint.terminalIds.size > 0)
     const eventSession = panelCanVouchEvent ? hint.sessionId : null
-    let selection = await selectionFor(hint.workspaceId)
 
     // The workspace's directory as Magic Context keys a project: `workspace.list` rows carry the
     // same id form as `workspace.changed`. A row that is missing (a stale tab, or a workspace this
@@ -534,12 +537,53 @@ export default async function activate(orca, options = {}) {
       typeof projectRow?.hostId === 'string' && projectRow.hostId !== '' ? projectRow.hostId : null
     const localRow = projectHostId === null || projectHostId === 'local'
     const remoteHostId = localRow ? null : projectHostId
+    // A workspace id the local list does not carry and the remote lookup could not resolve: never
+    // pretend it is a local directory, and never borrow the focused workspace's data.
+    const unresolvedWorkspace = projectWorkspaceId !== null && projectRow === undefined
     let projectPath =
       typeof projectRow?.path === 'string' && projectRow.path !== '' && localRow
         ? projectIdentityForDirectory(projectRow.path)
         : null
     let projectFrom = projectPath === null ? null : 'workspace'
-
+    const remoteWorkspace = {
+      id: projectRow?.id ?? projectWorkspaceId ?? null,
+      rawId: projectRow?.rawId ?? null,
+      path: typeof projectRow?.path === 'string' ? projectRow.path : '',
+      displayName:
+        projectRow?.displayName ??
+        projectRow?.name ??
+        hint.displayName ??
+        focusedDisplayName ??
+        null,
+      branch: projectRow?.branch ?? hint.branch ?? focusedBranch ?? null
+    }
+    // A remote workspace's focused agent is the one Orca lists for that workspace on the remote
+    // host. Ask the remote CLI before choosing a session, so a live remote tab is picked even when
+    // this computer's `agents.list` knows nothing about it. Never borrow another workspace's row.
+    let remoteFocused = null
+    let remoteLookupRows = null
+    if (remoteHostId !== null) {
+      try {
+        const remoteRows = await remoteTitles.get({
+          hostId: remoteHostId,
+          workspace: remoteWorkspace,
+          currentSessionId: null,
+          currentOrcaSessionId: null
+        })
+        remoteLookupRows = remoteRows ?? null
+        remoteFocused = remoteRows?.focused ?? null
+        remoteTitlesTrouble = null
+      } catch (error) {
+        const line = `mc: remote session titles lookup failed — ${
+          error instanceof Error ? error.message : String(error)
+        }`
+        if (remoteTitlesTrouble !== line) {
+          remoteTitlesTrouble = line
+          log(line)
+        }
+      }
+    }
+    let selection = await selectionFor(hint.workspaceId)
     // Which answer is being described, so the panel can say where the session came from rather than
     // presenting a guess as a fact.
     const anyListAnswered = contextList?.answered === true || focusedList?.answered === true
@@ -552,9 +596,11 @@ export default async function activate(orca, options = {}) {
             ? 'context'
             : listed?.agent != null
               ? 'focused'
-              : eventSession !== null
-                ? 'event'
-                : null
+              : remoteFocused !== null
+                ? 'remote'
+                : eventSession !== null
+                  ? 'event'
+                  : null
     // What Orca calls a session id is not always what Magic Context keys on (pi reports the transcript
     // file's path), so the lookup gets every form of the one id the host named.
     const agentFor = (picked) => {
@@ -564,6 +610,9 @@ export default async function activate(orca, options = {}) {
       }
       if (eventSession !== null && source === 'event') {
         return { sessionId: eventSession, source }
+      }
+      if (source === 'remote' && remoteFocused !== null) {
+        return { ...remoteFocused, source }
       }
       return { ...(listed?.agent ?? null), source }
     }
@@ -668,7 +717,11 @@ export default async function activate(orca, options = {}) {
     const orcaShown =
       sessionSource === 'event' && typeof hint.orcaSessionId === 'string' && hint.orcaSessionId !== ''
         ? hint.orcaSessionId
-        : null
+        : sessionSource === 'remote' &&
+            typeof remoteFocused?.orcaSessionId === 'string' &&
+            remoteFocused.orcaSessionId !== ''
+          ? remoteFocused.orcaSessionId
+          : null
     const projectLabel = projectPath === null ? '-' : `${projectPath.slice(0, 24)}(${projectFrom})`
     const sessionCount =
       projectRead === null ? '-' : projectRead.ok ? `${projectRead.sessions.length}/${projectRead.total}` : 'error'
@@ -713,8 +766,9 @@ export default async function activate(orca, options = {}) {
       : projectPath === null
         ? {
             code: 'project-unknown',
-            message:
-              remoteHostId !== null
+            message: unresolvedWorkspace
+              ? 'This workspace is not in this host`s workspace list and no remote environment resolved it; no other workspace`s data is used.'
+              : remoteHostId !== null
                 ? 'No remote workspace directory or session binding named a Magic Context project.'
                 : 'No local workspace directory or session binding named a Magic Context project.'
           }
@@ -731,40 +785,64 @@ export default async function activate(orca, options = {}) {
     const sessionsFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
     const listReadable = projectPath !== null && !sessionsFailed
     const rawSessions = listReadable && projectRead?.ok ? projectRead.sessions : []
+    const logHarness =
+      status.ok && typeof status.session?.harness === 'string' && status.session.harness !== ''
+        ? status.session.harness
+        : (rawSessions.find((row) => typeof row.harness === 'string' && row.harness !== '')?.harness ??
+          'pi')
+    const logTmpdir = remoteHostId !== null ? (remotePanel?.tmpdir ?? '/tmp') : tmpdir()
+    const joinLog =
+      logTmpdir.includes('\\') || /^[A-Za-z]:/.test(logTmpdir) ? win32.join : posix.join
+    const logPath = joinLog(logTmpdir, logHarness, 'magic-context', 'magic-context.log')
+    const windowsLog = logPath.includes('\\') || /^[A-Za-z]:/.test(logPath)
+    const logCommand = windowsLog
+      ? `powershell -NoExit -Command "Get-Content -Tail 200 -Wait -LiteralPath '${logPath.replace(/'/g, "''")}'"`
+      : `tail -n 200 -f "${logPath.replace(/"/g, '\\"')}"`
+    const logInfo = {
+      path: logPath,
+      command: logCommand,
+      host: remoteHostId ?? (unresolvedWorkspace ? 'unresolved' : 'local'),
+      workspaceId: projectRow?.id ?? projectWorkspaceId ?? null
+    }
+    lastLog = logInfo
     // Labels come from Orca. A local workspace uses this host's `agents.list` (open tabs) and
     // `agent.listSessions` (history); a remote workspace must not borrow either — those describe
     // this computer's sessions — so it asks the remote Orca CLI for that workspace's open tabs and
     // indexed history instead.
     let titledSessions
     if (remoteHostId !== null) {
-      let remoteTitleRows = { openAgents: [], historySessions: [] }
+      let remoteTitleRows = remoteLookupRows ?? { openAgents: [], historySessions: [] }
       if (listReadable && rawSessions.length > 0) {
-        try {
-          remoteTitleRows = await remoteTitles.get({
-            hostId: remoteHostId,
-            workspace: {
-              id: projectRow?.id ?? projectWorkspaceId ?? null,
-              rawId: projectRow?.rawId ?? null,
-              path: typeof projectRow?.path === 'string' ? projectRow.path : '',
-              displayName:
-                projectRow?.displayName ??
-                projectRow?.name ??
-                hint.displayName ??
-                focusedDisplayName ??
-                null,
-              branch: projectRow?.branch ?? hint.branch ?? focusedBranch ?? null
-            },
-            currentSessionId: ids[0] ?? (status.ok ? (status.session?.sessionId ?? null) : null),
-            currentOrcaSessionId: sessionSource === 'event' ? hint.orcaSessionId : null
-          })
-          remoteTitlesTrouble = null
-        } catch (error) {
-          const line = `mc: remote session titles lookup failed — ${
-            error instanceof Error ? error.message : String(error)
-          }`
-          if (remoteTitlesTrouble !== line) {
-            remoteTitlesTrouble = line
-            log(line)
+        const currentSessionId =
+          ids[0] ?? (status.ok ? (status.session?.sessionId ?? null) : null)
+        const currentOrcaSessionId =
+          sessionSource === 'event'
+            ? hint.orcaSessionId
+            : sessionSource === 'remote'
+              ? (remoteFocused?.orcaSessionId ?? null)
+              : null
+        const alreadyTitled =
+          remoteLookupRows !== null &&
+          resolveSessionTitles(rawSessions, remoteTitleRows).some(
+            (row) => row.sessionId === currentSessionId && row.title !== null
+          )
+        if (!alreadyTitled) {
+          try {
+            remoteTitleRows = await remoteTitles.get({
+              hostId: remoteHostId,
+              workspace: remoteWorkspace,
+              currentSessionId,
+              currentOrcaSessionId
+            })
+            remoteTitlesTrouble = null
+          } catch (error) {
+            const line = `mc: remote session titles lookup failed — ${
+              error instanceof Error ? error.message : String(error)
+            }`
+            if (remoteTitlesTrouble !== line) {
+              remoteTitlesTrouble = line
+              log(line)
+            }
           }
         }
       }
@@ -802,6 +880,38 @@ export default async function activate(orca, options = {}) {
             now,
             windowDays: PROJECT_WINDOW_DAYS
           })
+    const environmentName = (() => {
+      const fromRow =
+        typeof projectRow?.environmentName === 'string' && projectRow.environmentName !== ''
+          ? projectRow.environmentName
+          : null
+      if (fromRow !== null) return fromRow
+      if (remoteHostId === null) return null
+      const encoded = remoteHostId.startsWith('runtime:')
+        ? remoteHostId.slice('runtime:'.length)
+        : remoteHostId.startsWith('ssh:')
+          ? remoteHostId.slice('ssh:'.length)
+          : remoteHostId
+      try {
+        return decodeURIComponent(encoded)
+      } catch {
+        return encoded
+      }
+    })()
+    const provenance = {
+      host: remoteHostId ?? (unresolvedWorkspace ? 'unresolved' : 'local'),
+      label:
+        remoteHostId === null
+          ? unresolvedWorkspace
+            ? 'Unresolved workspace (not on this host)'
+            : 'Local host'
+          : `Remote host ${environmentName}${remoteHostId.startsWith('ssh:') ? ' (SSH)' : ''}`,
+      hostShort: environmentName ?? (unresolvedWorkspace ? 'unresolved' : 'local'),
+      workspaceName: remoteWorkspace.displayName ?? projectRow?.name ?? null,
+      branch: remoteWorkspace.branch ?? null,
+      path: typeof projectRow?.path === 'string' && projectRow.path !== '' ? projectRow.path : null,
+      project: projectPath
+    }
     snapshot = buildSnapshot(status, now, {
       version: mcVersion,
       sessions,
@@ -817,7 +927,9 @@ export default async function activate(orca, options = {}) {
       errors: projectRead?.errors ?? [],
       project: projectStatus,
       projectNotice,
-      globalStatus
+      globalStatus,
+      provenance,
+      log: logInfo
     })
 
     const shownDbPath =
@@ -1167,6 +1279,41 @@ export default async function activate(orca, options = {}) {
     }
     schedule()
     return detail
+  })
+
+  /** Opens the Magic Context log in a background terminal of the workspace on screen. */
+  orca.panels.handle('mc.openLog', async (input, context) => {
+    subscribe(context)
+    const info = lastLog
+    if (info === null) {
+      return { ok: false, terminalId: null, error: 'no log path is known yet', path: null, command: null }
+    }
+    if (typeof info.workspaceId !== 'string' || info.workspaceId === '') {
+      return {
+        ok: false,
+        terminalId: null,
+        error: `Run this command to read the log: ${info.command}`,
+        path: info.path,
+        command: info.command
+      }
+    }
+    const answer = await hostCall(
+      'terminal.create',
+      { workspaceId: info.workspaceId, title: 'Magic Context log', command: info.command },
+      'log'
+    )
+    const terminalId = typeof answer?.terminalId === 'string' ? answer.terminalId : null
+    if (terminalId !== null) {
+      log(`mc: opened the Magic Context log in terminal ${terminalId}`)
+      return { ok: true, terminalId, error: null, path: info.path, command: info.command }
+    }
+    return {
+      ok: false,
+      terminalId: null,
+      error: `Could not open a terminal; run this command: ${info.command}`,
+      path: info.path,
+      command: info.command
+    }
   })
   // The manifest's status bar item is what starts this worker: read once so the item is right
   // immediately, then let the poll keep it current.

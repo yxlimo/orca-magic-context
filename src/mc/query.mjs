@@ -137,11 +137,44 @@ export const QUERIES = {
   ),
   memories: query(
     `select count(*) as count from memories
-      where project_path = :projectPath and status = 'active'`
+      where project_path = :projectPath and status in ('active', 'permanent')
+        and (expires_at is null or expires_at > :now)`
+  ),
+  memoryCategories: query(
+    `select category, count(*) as count from memories
+      where project_path = :projectPath and status in ('active', 'permanent')
+        and (expires_at is null or expires_at > :now)
+      group by category order by count desc, category asc`
+  ),
+  memoryImportance: query(
+    `select case
+              when coalesce(importance, 50) >= 80 then '80-100'
+              when coalesce(importance, 50) >= 60 then '60-79'
+              when coalesce(importance, 50) >= 40 then '40-59'
+              when coalesce(importance, 50) >= 20 then '20-39'
+              else '0-19' end as band,
+            count(*) as count,
+            sum(case when classified_at is null then 1 else 0 end) as unclassified
+       from memories
+      where project_path = :projectPath and status = 'active'
+      group by band`
+  ),
+  memoryImportanceLegacy: query(
+    `select case
+              when coalesce(importance, 50) >= 80 then '80-100'
+              when coalesce(importance, 50) >= 60 then '60-79'
+              when coalesce(importance, 50) >= 40 then '40-59'
+              when coalesce(importance, 50) >= 20 then '20-39'
+              else '0-19' end as band,
+            count(*) as count
+       from memories
+      where project_path = :projectPath and status = 'active'
+      group by band`
   ),
   smartNotes: query(
-    `select count(*) as count from notes
-      where project_path = :projectPath and type = 'smart' and status = 'ready'`
+    `select status, count(*) as count from notes
+      where project_path = :projectPath and type = 'smart' and status in ('ready', 'pending')
+      group by status`
   ),
   projectDocs: query(
     'select count(*) as count from project_key_files where project_path = :projectPath'
@@ -150,8 +183,72 @@ export const QUERIES = {
     'select version from project_key_files_version where project_path = :projectPath'
   ),
   primers: query(
-    `select count(*) as count from primers
+    `select count(*) as active, max(last_observed_at) as lastObservedAt from primers
       where project_path = :projectPath and status = 'active'`
+  ),
+  primersStale: query(
+    `select count(*) as count from primers
+      where project_path = :projectPath and status = 'active'
+        and (answer is null or trim(answer) = '' or answer_refreshed_at is null
+             or last_observed_at > answer_refreshed_at)`
+  ),
+  projectState: query(
+    `select project_memory_epoch, project_user_profile_version, updated_at
+       from project_state where project_path = :projectPath`
+  ),
+  backlogUnmapped: query(
+    `select count(*) as count from memories m
+      where m.project_path = :projectPath and m.status in ('active', 'permanent')
+        and (m.expires_at is null or m.expires_at > :now)
+        and not exists (select 1 from memory_verifications v where v.memory_id = m.id)`
+  ),
+  backlogMapped: query(
+    `select count(*) as count from memories m
+      where m.project_path = :projectPath and m.status in ('active', 'permanent')
+        and (m.expires_at is null or m.expires_at > :now)
+        and exists (select 1 from memory_verifications v
+                     where v.memory_id = m.id and v.file_path is not null and v.file_path <> '')`
+  ),
+  backlogUnverified: query(
+    `select count(distinct m.id) as count from memories m
+       join memory_verifications v on v.memory_id = m.id
+      where m.project_path = :projectPath and m.status in ('active', 'permanent')
+        and (m.expires_at is null or m.expires_at > :now)
+        and v.file_path is not null and v.file_path <> ''
+        and coalesce(v.verified_at, 0) = 0`
+  ),
+  backlogUnclassified: query(
+    `select count(*) as count from memories
+      where project_path = :projectPath and status in ('active', 'permanent')
+        and (expires_at is null or expires_at > :now)
+        and classified_at is null`
+  ),
+  backlogPrimerCandidates: query(
+    'select count(*) as count from primer_candidates where project_path = :projectPath'
+  ),
+  embeddingRegistration: query(
+    `select provider_identity, model_id, chunk_model_id, generation, updated_at
+       from embedding_registrations where project_path = :projectPath`
+  ),
+  embeddingMemories: query(
+    `select count(*) as total,
+            sum(case when exists (
+              select 1 from memory_embeddings e
+                join embedding_registrations r on r.project_path = :projectPath
+               where e.memory_id = m.id and e.model_id = r.model_id
+            ) then 1 else 0 end) as embedded
+       from memories m
+      where m.project_path = :projectPath and m.status in ('active', 'permanent')`
+  ),
+  embeddingCommits: query(
+    `select count(*) as total,
+            sum(case when exists (
+              select 1 from git_commit_embeddings e
+                join embedding_registrations r on r.project_path = :projectPath
+               where e.sha = gc.sha and e.model_id = r.model_id
+            ) then 1 else 0 end) as embedded
+       from git_commits gc
+      where gc.project_path = :projectPath`
   ),
 
   userProfileActive: query("select count(*) as count from user_memories where status = 'active'"),
@@ -262,6 +359,7 @@ export function queryParams(options = {}) {
     c1: candidates[1],
     c2: candidates[2],
     projectPath: typeof options.projectPath === 'string' ? options.projectPath : '',
+    now,
     since: now - windowMs,
     limit
   }
@@ -707,17 +805,218 @@ export function assembleProjectStatus(raw, options = {}) {
           )
           .map((row) => `${row.task}: ${row.last_error}`)
 
+  const memoriesActive = attemptQuery(raw, 'memories', errors, 'memories', null, (rows) =>
+    rows[0]?.count ?? 0
+  )
+  const memoryCategories = attemptQuery(
+    raw,
+    'memoryCategories',
+    errors,
+    'memoryCategories',
+    null,
+    (rows) =>
+      rows.map((row) => ({
+        category: String(row.category ?? ''),
+        count: Number(row.count ?? 0)
+      }))
+  )
+  let memoryImportance = null
+  const importanceError = queryError(raw, 'memoryImportance')
+  let importanceRows = null
+  if (importanceError === null) {
+    importanceRows = rowsOf(raw, 'memoryImportance')
+  } else if (/no such column:\s*classified_at/i.test(importanceError)) {
+    const legacyError = queryError(raw, 'memoryImportanceLegacy')
+    if (legacyError === null) {
+      importanceRows = rowsOf(raw, 'memoryImportanceLegacy').map((row) => ({
+        ...row,
+        unclassified: null
+      }))
+    } else {
+      errors.push({ field: 'memoryImportance', message: legacyError })
+    }
+  } else {
+    errors.push({ field: 'memoryImportance', message: importanceError })
+  }
+  if (importanceRows !== null) {
+    const bands = { '0-19': 0, '20-39': 0, '40-59': 0, '60-79': 0, '80-100': 0 }
+    let unclassified = 0
+    let knowsUnclassified = true
+    for (const row of importanceRows) {
+      const band = String(row.band ?? '')
+      if (band in bands) {
+        bands[band] += Number(row.count ?? 0)
+      }
+      if (row.unclassified === null || row.unclassified === undefined) {
+        knowsUnclassified = false
+      } else {
+        unclassified += Number(row.unclassified ?? 0)
+      }
+    }
+    memoryImportance = { bands, unclassified: knowsUnclassified ? unclassified : null }
+  }
+
+  const smartNoteCounts = attemptQuery(raw, 'smartNotes', errors, 'smartNotes', null, (rows) => {
+    const counts = { ready: 0, pending: 0 }
+    for (const row of rows) {
+      const status = String(row.status ?? '')
+      if (status in counts) counts[status] = Number(row.count ?? 0)
+    }
+    return counts
+  })
+  const smartNotesReady = smartNoteCounts === null ? null : smartNoteCounts.ready
+  const smartNotesPending = smartNoteCounts === null ? null : smartNoteCounts.pending
+
+  const primerCounts = attemptQuery(raw, 'primers', errors, 'primers', null, (rows) => {
+    const row = rows[0]
+    if (!row) return { active: 0, lastObservedAt: null }
+    const lastObservedAt =
+      row.lastObservedAt === null || row.lastObservedAt === undefined
+        ? null
+        : Number(row.lastObservedAt)
+    return { active: Number(row.active ?? 0), lastObservedAt }
+  })
+  const primersActive = primerCounts === null ? null : primerCounts.active
+  const primersLastObservedAt = primerCounts === null ? null : primerCounts.lastObservedAt
+  const primersStale = attemptQuery(raw, 'primersStale', errors, 'primersStale', null, (rows) =>
+    rows[0] ? Number(rows[0].count ?? 0) : 0
+  )
+
+  const projectState = attemptQuery(raw, 'projectState', errors, 'projectState', null, (rows) => {
+    const row = rows[0]
+    if (!row) return null
+    return {
+      memoryEpoch: Number(row.project_memory_epoch ?? 0),
+      profileVersion: Number(row.project_user_profile_version ?? 0),
+      updatedAt: Number(row.updated_at ?? 0)
+    }
+  })
+
+  const backlogUnmapped = attemptQuery(raw, 'backlogUnmapped', errors, 'backlogUnmapped', null, (rows) =>
+    rows[0] ? Number(rows[0].count ?? 0) : 0
+  )
+  const backlogMapped = attemptQuery(raw, 'backlogMapped', errors, 'backlogMapped', null, (rows) =>
+    rows[0] ? Number(rows[0].count ?? 0) : 0
+  )
+  const backlogUnverified = attemptQuery(
+    raw,
+    'backlogUnverified',
+    errors,
+    'backlogUnverified',
+    null,
+    (rows) => (rows[0] ? Number(rows[0].count ?? 0) : 0)
+  )
+  let backlogUnclassified = null
+  const unclassifiedError = queryError(raw, 'backlogUnclassified')
+  if (unclassifiedError === null) {
+    backlogUnclassified = Number(rowsOf(raw, 'backlogUnclassified')[0]?.count ?? 0)
+  } else if (!/no such column:\s*classified_at/i.test(unclassifiedError)) {
+    errors.push({ field: 'backlogUnclassified', message: unclassifiedError })
+  }
+  const backlogPrimerCandidates = attemptQuery(
+    raw,
+    'backlogPrimerCandidates',
+    errors,
+    'backlogPrimerCandidates',
+    null,
+    (rows) => (rows[0] ? Number(rows[0].count ?? 0) : 0)
+  )
+
+  const embeddingRegistration = attemptQuery(
+    raw,
+    'embeddingRegistration',
+    errors,
+    'embeddingRegistration',
+    null,
+    (rows) => {
+      const row = rows[0]
+      if (!row) return null
+      return {
+        providerIdentity: String(row.provider_identity ?? ''),
+        modelId: String(row.model_id ?? ''),
+        chunkModelId: String(row.chunk_model_id ?? ''),
+        generation: Number(row.generation ?? 0),
+        updatedAt: Number(row.updated_at ?? 0)
+      }
+    }
+  )
+  const embeddingMemories = attemptQuery(
+    raw,
+    'embeddingMemories',
+    errors,
+    'embeddingMemories',
+    null,
+    (rows) => {
+      const row = rows[0]
+      return {
+        embedded: Number(row?.embedded ?? 0),
+        total: Number(row?.total ?? 0)
+      }
+    }
+  )
+  const embeddingCommits = attemptQuery(
+    raw,
+    'embeddingCommits',
+    errors,
+    'embeddingCommits',
+    null,
+    (rows) => {
+      const row = rows[0]
+      return {
+        embedded: Number(row?.embedded ?? 0),
+        total: Number(row?.total ?? 0)
+      }
+    }
+  )
+  const embedding =
+    embeddingRegistration === null
+      ? null
+      : {
+          modelId: embeddingRegistration.modelId,
+          chunkModelId: embeddingRegistration.chunkModelId,
+          providerIdentity: embeddingRegistration.providerIdentity,
+          generation: embeddingRegistration.generation,
+          updatedAt: embeddingRegistration.updatedAt,
+          memories: embeddingMemories,
+          commits: embeddingCommits
+        }
+
+  const backlogFor = (pending, total) =>
+    pending === null || total === null ? null : { pending, total }
+  const dreamerBacklog = {
+    'map-memories': backlogFor(backlogUnmapped, memoriesActive),
+    verify: backlogFor(backlogUnverified, backlogMapped),
+    'verify-broad': null,
+    curate: null,
+    'compress-cues': null,
+    'classify-memories': backlogFor(
+      memoriesActive === null || backlogUnclassified === null
+        ? null
+        : memoriesActive >= 10
+          ? backlogUnclassified
+          : 0,
+      memoriesActive
+    ),
+    retrospective: null,
+    'maintain-docs': null,
+    'evaluate-smart-notes': smartNotesEnabled
+      ? backlogFor(smartNotesPending, smartNotesPending)
+      : null,
+    'review-user-memories': null,
+    'promote-primers': backlogFor(backlogPrimerCandidates, backlogPrimerCandidates),
+    'refresh-primers': backlogFor(primersStale, primersActive)
+  }
+
   return {
     ok: true,
     dbPath: options.path,
     projectPath,
     errors,
-    memoriesActive: attemptQuery(raw, 'memories', errors, 'memories', null, (rows) =>
-      rows[0]?.count ?? 0
-    ),
-    smartNotesReady: attemptQuery(raw, 'smartNotes', errors, 'smartNotes', null, (rows) =>
-      rows[0]?.count ?? 0
-    ),
+    memoriesActive,
+    memoryCategories,
+    memoryImportance,
+    smartNotesReady,
+    smartNotesPending,
     projectDocsFiles: attemptQuery(raw, 'projectDocs', errors, 'projectDocs', null, (rows) =>
       rows[0]?.count ?? 0
     ),
@@ -729,13 +1028,15 @@ export function assembleProjectStatus(raw, options = {}) {
       null,
       (rows) => (rows[0] ? Number(rows[0].version ?? 0) : null)
     ),
-    primersActive: attemptQuery(raw, 'primers', errors, 'primers', null, (rows) =>
-      rows[0]?.count ?? 0
-    ),
+    primersActive,
+    primersLastObservedAt,
+    primersStale,
+    projectState,
     lastDreamerRunAt,
     dreamerFailing,
     dreamerSkipped,
-    dreamerBacklog: null
+    dreamerBacklog,
+    embedding
   }
 }
 
@@ -877,6 +1178,7 @@ export function assembleRemotePanel(raw, options = {}) {
       version: parseJsonFile(raw?.files?.version)?.version ?? '',
       projectPath: raw?.projectPath ?? null,
       projectFrom: raw?.projectFrom ?? null,
+      tmpdir: typeof raw?.files?.tmpdir === 'string' ? raw.files.tmpdir : null,
       status: { ok: false, dbPath, errors: [], error },
       projectStatus: null,
       globalStatus: {
@@ -931,6 +1233,7 @@ export function assembleRemotePanel(raw, options = {}) {
     version: parseJsonFile(raw.files?.version)?.version ?? '',
     projectPath,
     projectFrom,
+    tmpdir: typeof raw.files?.tmpdir === 'string' ? raw.files.tmpdir : null,
     status,
     projectStatus,
     globalStatus,

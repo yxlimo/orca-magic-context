@@ -8,7 +8,8 @@
 // This is the acceptance check the unit tests cannot give: the shipping `panel.mjs` is executed as it
 // ships, fed by the shipping read layer reading an actual database, and the resulting component tree
 // is printed as text.
-
+import { tmpdir } from 'node:os'
+import { basename, posix, win32 } from 'node:path'
 import { projectIdentityForDirectory } from '../src/mc/identity.mjs'
 import {
   PROJECT_WINDOW_DAYS,
@@ -84,13 +85,42 @@ const sessions =
         now,
         windowDays: PROJECT_WINDOW_DAYS
       })
+const provenance = {
+  host: 'local',
+  label: 'Local host',
+  hostShort: 'local',
+  workspaceName: workspaceDir === null ? null : basename(workspaceDir),
+  branch: null,
+  path: workspaceDir,
+  project
+}
+const logHarness =
+  status.ok && typeof status.session?.harness === 'string' && status.session.harness !== ''
+    ? status.session.harness
+    : (projectRead?.sessions?.find((row) => typeof row.harness === 'string' && row.harness !== '')
+        ?.harness ?? 'pi')
+const logTmpdir = tmpdir()
+const joinLog = logTmpdir.includes('\\') || /^[A-Za-z]:/.test(logTmpdir) ? win32.join : posix.join
+const logPath = joinLog(logTmpdir, logHarness, 'magic-context', 'magic-context.log')
+const windowsLog = logPath.includes('\\') || /^[A-Za-z]:/.test(logPath)
+const logCommand = windowsLog
+  ? `powershell -NoExit -Command "Get-Content -Tail 200 -Wait -LiteralPath '${logPath.replace(/'/g, "''")}'"`
+  : `tail -n 200 -f "${logPath.replace(/"/g, '\\"')}"`
+const logInfo = {
+  path: logPath,
+  command: logCommand,
+  host: 'local',
+  workspaceId: null
+}
 const snapshot = buildSnapshot(status, now, {
   version: readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi'),
   sessions,
   errors: projectRead?.errors ?? [],
   project: projectStatus,
   projectNotice,
-  globalStatus
+  globalStatus,
+  provenance,
+  log: logInfo
 })
 const elapsed = performance.now() - started
 

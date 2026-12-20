@@ -37,6 +37,8 @@ import { orcaSessionIdFromPaneKey } from './orca-ids.mjs'
 const snapshot = atom('snapshot')
 /** Set only when the worker could not be reached at all, which is not the same as a bad read. */
 const requestError = atom('requestError')
+/** Set when asking the worker to open Magic Context's log in a terminal failed. */
+const openLogError = atom('openLogError')
 /**
  * Per-session fold state: `{ [sessionId]: boolean }`. An entry is written only when a person
  * toggles a fold; otherwise a session is open exactly when it is the current session.
@@ -207,6 +209,19 @@ async function selectSession(sessionId) {
     set(requestError, null)
   } catch (error) {
     set(requestError, error instanceof Error ? error.message : String(error))
+  }
+}
+
+/** Opens Magic Context's log in a background terminal of the workspace on screen. */
+async function openLog() {
+  set(openLogError, null)
+  try {
+    const answer = await plugin.request('mc.openLog', {})
+    if (!answer?.ok) {
+      set(openLogError, answer?.error ?? 'Could not open the log in a terminal.')
+    }
+  } catch (error) {
+    set(openLogError, error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -452,7 +467,12 @@ function sessionLine(data) {
   const harness = data.session?.harness ? ` · ${data.session.harness}` : ''
   const orca = typeof data.orcaSessionId === 'string' ? data.orcaSessionId.slice(0, 8) : null
   const source = data.sessionSource ?? null
-  const caveat = source === null || QUIET_SOURCES.has(source) ? '' : ' · from the focused agent'
+  const caveat =
+    source === null || QUIET_SOURCES.has(source)
+      ? ''
+      : source === 'remote'
+        ? ' · from the remote agent'
+        : ' · from the focused agent'
   return h(Text, { muted: true, size: 'xs', truncate: true }, [
     `MC ${shortId}${harness} · Orca ${orca ?? '—'}${caveat}`
   ])
@@ -509,6 +529,15 @@ function sessionFold(row, data) {
           ])
         ])
       : null,
+    h(Text, { muted: true, size: 'xs', truncate: true }, [
+      `Host: ${data.provenance?.label ?? 'unknown'} · title: ${
+        row.titleSource === 'open'
+          ? 'open tab'
+          : row.titleSource === 'history'
+            ? 'session history'
+            : 'unavailable'
+      }`
+    ]),
     sessionBody(row, data)
   ])
   return h(
@@ -528,27 +557,64 @@ function sessionFold(row, data) {
  * The workspace's project sessions, each its own fold. The project key is Magic Context's project
  * identity, so this list survives Orca having no agent for the pane.
  */
-function sessionsBlock(data) {
-  const sessions = data.sessions
-  return h(Stack, { gap: 'xs' }, [
-    h(Text, { muted: true, size: 'xs', weight: 'medium' }, [
-      `Sessions in this workspace · last ${sessions.windowDays} days`
-    ]),
-    data.sessionSource === 'picked'
-      ? h(Row, { justify: 'between', align: 'center' }, [
-          h(Text, { muted: true, size: 'xs' }, ['Live events will not switch a pinned session.']),
-          h(Button, { variant: 'ghost', onPress: () => void selectSession(null) }, [
-            'Follow live conversation'
-          ])
+function provenanceText(data) {
+  const provenance = data?.provenance
+  if (provenance === null || provenance === undefined) {
+    return null
+  }
+  const parts = [`Host: ${provenance.label}`]
+  if (provenance.workspaceName) parts.push(`Workspace: ${provenance.workspaceName}`)
+  if (provenance.branch) parts.push(`Branch: ${provenance.branch}`)
+  if (provenance.path) parts.push(`Path: ${provenance.path}`)
+  else if (provenance.project) parts.push(`Project: ${provenance.project}`)
+  return parts.join(' · ')
+}
+
+function warningBlock(warning, data) {
+  const log = data.log
+  const error = read(openLogError)
+  return h(Stack, { key: warning.text, gap: 'xs' }, [
+    h(Text, { size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [warning.text]),
+    warning.detail ? h(Text, { muted: true, size: 'xs' }, [warning.detail]) : null,
+    log
+      ? h(Row, { gap: 'xs', align: 'center' }, [
+          h(Button, { variant: 'ghost', onPress: () => void openLog() }, ['Open log']),
+          h(Text, { muted: true, size: 'xs', truncate: true }, [log.path])
         ])
       : null,
-    sessions.rows.length === 0
-      ? h(Text, { muted: true, size: 'xs' }, ['No sessions recorded for this project in that window'])
-      : sessions.rows.map((row) => sessionFold(row, data)),
-    sessions.more > 0
-      ? h(Text, { muted: true, size: 'xs' }, [`and ${sessions.more} more in this window`])
-      : null
+    log ? h(Text, { muted: true, size: 'xs', truncate: true }, [log.command]) : null,
+    error ? h(Text, { size: 'xs', tone: 'danger' }, [error]) : null
   ])
+}
+
+function sessionsBlock(data) {
+  const sessions = data.sessions
+  const provenance = provenanceText(data)
+  return h(
+    Card,
+    {
+      title: `Sessions in this workspace · last ${sessions.windowDays} days`,
+      ...(provenance === null ? {} : { description: provenance })
+    },
+    [
+      h(Stack, { gap: 'xs' }, [
+        data.sessionSource === 'picked'
+          ? h(Row, { justify: 'between', align: 'center' }, [
+              h(Text, { muted: true, size: 'xs' }, ['Live events will not switch a pinned session.']),
+              h(Button, { variant: 'ghost', onPress: () => void selectSession(null) }, [
+                'Follow live conversation'
+              ])
+            ])
+          : null,
+        sessions.rows.length === 0
+          ? h(Text, { muted: true, size: 'xs' }, ['No sessions recorded for this project in that window'])
+          : sessions.rows.map((row) => sessionFold(row, data)),
+        sessions.more > 0
+          ? h(Text, { muted: true, size: 'xs' }, [`and ${sessions.more} more in this window`])
+          : null
+      ])
+    ]
+  )
 }
 
 /** Shown only when a current session is not one of the listed rows (or there is no list). */
@@ -575,15 +641,20 @@ function globalBlock(data) {
   if (global === null || global === undefined) {
     return null
   }
-  return h(Stack, { gap: 'xs' }, [
-    h(Text, { muted: true, size: 'xs', weight: 'medium' }, [global.title]),
-    ...global.rows.map((row) => rowline(row)),
-    ...(global.warnings ?? []).map((warning) =>
-      h(Text, { key: warning.text, size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [
-        warning.text
+  const provenance = provenanceText(data)
+  return h(
+    Card,
+    {
+      title: global.title,
+      ...(provenance === null ? {} : { description: provenance })
+    },
+    [
+      h(Stack, { gap: 'xs' }, [
+        ...global.rows.map((row) => rowline(row)),
+        ...(global.warnings ?? []).map((warning) => warningBlock(warning, data))
       ])
-    )
-  ])
+    ]
+  )
 }
 
 /** Project-wide Magic Context information, once at the bottom, outside every session's fold. */
@@ -593,19 +664,26 @@ function projectBlock(data) {
   if ((project === null || project === undefined) && notice === null) {
     return null
   }
-  return h(Stack, { gap: 'xs' }, [
+  const provenance = provenanceText(data)
+  return h(Stack, { gap: 'sm' }, [
     h(Separator, null),
-    h(Text, { muted: true, size: 'xs', weight: 'medium' }, [
-      'Project shared (all sessions) · Magic Context'
-    ]),
-    project === null || project === undefined
-      ? h(Text, { size: 'xs', tone: 'warning' }, [notice?.message ?? 'Project-shared information is unknown.'])
-      : null,
-    ...(project?.rows ?? []).map((row) => rowline(row)),
-    ...(project?.warnings ?? []).map((warning) =>
-      h(Text, { key: warning.text, size: 'xs', tone: warning.tone === 'error' ? 'danger' : 'warning' }, [
-        warning.text
-      ])
+    h(
+      Card,
+      {
+        title: 'Project shared (all sessions) · Magic Context',
+        ...(provenance === null ? {} : { description: provenance })
+      },
+      [
+        h(Stack, { gap: 'xs' }, [
+          project === null || project === undefined
+            ? h(Text, { size: 'xs', tone: 'warning' }, [
+                notice?.message ?? 'Project-shared information is unknown.'
+              ])
+            : null,
+          ...(project?.rows ?? []).map((row) => rowline(row)),
+          ...(project?.warnings ?? []).map((warning) => warningBlock(warning, data))
+        ])
+      ]
     )
   ])
 }
@@ -647,6 +725,9 @@ export default function Panel() {
         title: 'context.db could not be read',
         description: data.error ?? 'The database is missing or unreadable.'
       }),
+      provenanceText(data) === null
+        ? null
+        : h(Text, { muted: true, size: 'xs', truncate: true }, [provenanceText(data)]),
       h(Text, { muted: true, size: 'xs', truncate: true }, [data.dbPath])
     ])
   }
@@ -660,6 +741,9 @@ export default function Panel() {
 
   return h(Stack, { gap: 'md' }, [
     header,
+    provenanceText(data) === null
+      ? null
+      : h(Text, { muted: true, size: 'xs', truncate: true }, [provenanceText(data)]),
     globalBlock(data),
     // Which session these numbers are, said out loud: "nothing here" and "the wrong conversation"
     // look the same unless the id is on screen. The source says when the host did not name it itself.

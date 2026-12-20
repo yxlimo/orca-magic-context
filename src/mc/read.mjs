@@ -61,7 +61,8 @@ export function readProjectStatus(path, projectPath, options = {}) {
   return assembleProjectStatus(panel.queries, {
     path,
     projectPath,
-    config: options.config ?? readMagicContextConfig()
+    config: options.config ?? readMagicContextConfig(),
+    now: options.now
   })
 }
 

@@ -21,6 +21,7 @@ const defaultAgent = {
   stateStartedAt: 10,
   sessionId: SESSION
 }
+const OTHER_REMOTE = 'b0b0b0b0-1111-2222-3333-444444444444'
 
 /**
  * The host, with the fixture's own session named as the agent running in it — the state the plugin
@@ -34,7 +35,8 @@ function fakeOrca({
   stored = null,
   workspaces = [],
   workspaceContext = null,
-  historySessions = []
+  historySessions = [],
+  terminalCreate = { terminalId: 't-log' }
 } = {}) {
   const pushed = []
   const handlers = new Map()
@@ -49,7 +51,15 @@ function fakeOrca({
   const calls = []
   const implemented = new Set(
     statusBarMethod === false
-      ? ['agents.list', 'agent.listSessions', 'storage.get', 'storage.set', 'workspace.list', 'workspace.readContext']
+      ? [
+          'agents.list',
+          'agent.listSessions',
+          'storage.get',
+          'storage.set',
+          'workspace.list',
+          'workspace.readContext',
+          'terminal.create'
+        ]
       : [
           'statusBar.update',
           'agents.list',
@@ -57,7 +67,8 @@ function fakeOrca({
           'storage.get',
           'storage.set',
           'workspace.list',
-          'workspace.readContext'
+          'workspace.readContext',
+          'terminal.create'
         ]
   )
   /** The plugin's private store: a real key/value bag, so a choice can be seen to survive a restart. */
@@ -81,7 +92,7 @@ function fakeOrca({
     get storageWrites() {
       return calls.filter((call) => call.method === 'storage.set').map((call) => call.params)
     },
-    grantedCapabilities: ['settings:own', 'agent:read', 'storage:own'],
+    grantedCapabilities: ['settings:own', 'agent:read', 'storage:own', 'terminal:send'],
     settings: { get: async () => ({ dbPath: '', pollSeconds: 2, statusBar: true, ...settings }) },
     host: {
       has: (method) => implemented.has(method),
@@ -122,6 +133,11 @@ function fakeOrca({
         }
         if (method === 'storage.set') {
           store.set(params.key, params.value)
+        }
+        if (method === 'terminal.create') {
+          if (terminalCreate instanceof Error) throw terminalCreate
+          if (terminalCreate === null) throw new Error('terminal.create unavailable')
+          return terminalCreate
         }
         return { ok: true }
       }
@@ -189,7 +205,10 @@ test('activation publishes the status line and answers a panel', async (t) => {
     // The panel is fed the same view its own tests pin.
     assert.equal(snapshot.view.title, '⚡ Magic Context Status')
     const memory = snapshot.view.sections.find((entry) => entry.title === 'Memory')
-    assert.equal(memory.rows.find((row) => row.label === 'Injected').value, '3')
+    assert.equal(
+      memory.rows.find((row) => row.label === 'Memory injected (this session)').value,
+      '3'
+    )
     assert.equal(snapshot.project.rows.find((row) => row.label === 'Memories active').value, '2')
     assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile active').value, '2')
     assert.equal(snapshot.global.rows.find((row) => row.label === 'User Profile version').value, '19')
@@ -382,7 +401,10 @@ test('the worker says what it decided, where the plugin host is, and who it read
     const logs = orca.logs.join('\n')
     // Which machine runs this worker matters: the panel may be on another one.
     assert.match(logs, /worker started on \w+/)
-    assert.match(logs, /capabilities=\["settings:own","agent:read","storage:own"\]/)
+    assert.match(
+      logs,
+      /capabilities=\["settings:own","agent:read","storage:own","terminal:send"\]/
+    )
     assert.match(logs, /settings \{"statusBar":true,"pollSeconds":2,"dbPath":/)
     assert.match(logs, /context\.db readable \(/)
     assert.match(logs, /read startup — session=01a25f8c notice=- agent=01a25f8c errors=0 sections=7/)
@@ -1805,7 +1827,9 @@ test('a remote workspace titles its sessions from the remote lookup, never from 
     assert.equal(titleQueries[0].workspace.path, '/home/shay/projects/media-nexus')
     assert.equal(titleQueries[0].workspace.branch, 'feat/strm')
     assert.equal(titleQueries[0].workspace.displayName, 'MediaNexus')
-    assert.equal(titleQueries[0].currentSessionId, SESSION)
+    // The first remote lookup resolves the workspace's focused agent before selection; it already
+    // carries this session's title, so no second lookup is needed for titles.
+    assert.equal(titleQueries[0].currentSessionId, null)
     assert.equal(titleQueries[0].currentOrcaSessionId, null)
     assert.match(orca.logs.join('\n'), /mc: session titles open=1 history=0 missing=0/)
   } finally {
@@ -2500,5 +2524,263 @@ test('deactivate during a slow startup read closes the remote reader and publish
     await deactivate()
     local.cleanup()
     remoteDb.cleanup()
+  }
+})
+
+test('a remote workspace follows its live remote agent and reports remote provenance', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    const now = Date.now()
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: now - 1000 })
+    addSession(remoteDb.dbPath, { sessionId: OTHER_REMOTE, project: 'git:remote-project', at: now - 2000 })
+    const REMOTE_ORCA = '15629e59-0000-4000-8000-000000000001'
+    const remote = {
+      readRemote: async (options) =>
+        remoteAnswer(remoteDb.dbPath, 'git:remote-project', {
+          sessionId: options.params?.c0 || SESSION
+        }),
+      closeAll: async () => {}
+    }
+    const remoteTitles = {
+      get: async () => ({
+        openAgents: [
+          { sessionId: SESSION, title: 'MN 管理者' },
+          { sessionId: OTHER_REMOTE, title: '跑通 media-nexus' }
+        ],
+        historySessions: [],
+        focused: {
+          sessionId: SESSION,
+          agent: 'pi',
+          state: 'working',
+          title: 'MN 管理者',
+          orcaSessionId: REMOTE_ORCA,
+          stateStartedAt: 10
+        }
+      })
+    }
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath },
+      workspaces: [
+        {
+          ...REMOTE_WORKSPACE,
+          hostId: 'runtime:94479a73-aaaa-bbbb-cccc-000000000001',
+          environmentName: 'nas-1'
+        }
+      ],
+      workspaceContext: {
+        workspaceId: 'folder:research',
+        branch: 'main',
+        displayName: 'research',
+        terminals: [{ id: 't-research' }]
+      },
+      agents: (params) =>
+        params.workspaceId === 'folder:media'
+          ? []
+          : [
+              {
+                terminalId: 't-research',
+                agent: 'pi',
+                state: 'working',
+                stateStartedAt: 99,
+                sessionId: OTHER_REMOTE
+              }
+            ]
+    })
+    await activate(orca, { remote, remoteTitles })
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.sessionSource, 'remote')
+    assert.equal(snapshot.orcaSessionId, REMOTE_ORCA)
+    assert.equal(snapshot.sessions.rows.find((row) => row.id === SESSION)?.title, 'MN 管理者')
+    assert.equal(snapshot.projectNotice, null)
+    assert.equal(snapshot.project.rows.find((row) => row.label === 'Memories active').value, '2')
+    assert.deepEqual(snapshot.provenance, {
+      host: 'runtime:94479a73-aaaa-bbbb-cccc-000000000001',
+      label: 'Remote host nas-1',
+      hostShort: 'nas-1',
+      workspaceName: 'MediaNexus',
+      branch: 'feat/strm',
+      path: '/home/shay/projects/media-nexus',
+      project: 'git:remote-project'
+    })
+    assert.match(orca.logs.join('\n'), /from=remote/)
+
+    const byEvent = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: OTHER_REMOTE, orcaSessionId: '2d3f7393-7385-4ed8-978d-493e18681605' },
+      panelContext
+    )
+    assert.equal(byEvent.session.shortId, OTHER_REMOTE.slice(0, 8))
+    assert.equal(byEvent.sessionSource, 'event')
+
+    const picked = await orca.handlers.get('mc.select')(
+      { workspaceId: 'folder:media', sessionId: OTHER_REMOTE },
+      panelContext
+    )
+    assert.equal(picked.session.shortId, OTHER_REMOTE.slice(0, 8))
+    assert.equal(picked.sessionSource, 'picked')
+    assert.equal(picked.orcaSessionId, null)
+  } finally {
+    await deactivate()
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('a remote workspace with no live remote agent says no session identified and still reads project data', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const remote = {
+      readRemote: async () => remoteAnswer(remoteDb.dbPath, 'git:remote-project'),
+      closeAll: async () => {}
+    }
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath },
+      workspaces: [REMOTE_WORKSPACE],
+      workspaceContext: {
+        workspaceId: 'folder:research',
+        branch: 'main',
+        displayName: 'research',
+        terminals: [{ id: 't-research' }]
+      },
+      agents: []
+    })
+    await activate(orca, { remote, remoteTitles: quietRemoteTitles })
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    assert.equal(snapshot.ok, true)
+    assert.equal(snapshot.session, null)
+    assert.equal(snapshot.sessionSource, null)
+    assert.equal(snapshot.notice.code, 'no-session-signal')
+    assert.equal(snapshot.projectNotice, null)
+    assert.equal(snapshot.project.rows.find((row) => row.label === 'Memories active').value, '2')
+    assert.equal(snapshot.sessions.rows.length, 1)
+    assert.equal(snapshot.provenance.label, 'Remote host nas-1 (SSH)')
+    assert.equal(snapshot.provenance.workspaceName, 'MediaNexus')
+  } finally {
+    await deactivate()
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('mc.openLog opens a background terminal in the workspace on screen', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: SESSION, project, at: Date.now() - 1000 })
+  const orca = fakeOrca({ settings: { dbPath }, workspaces: [workspace], agents: [defaultAgent] })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    const answer = await orca.handlers.get('mc.openLog')({}, panelContext)
+    assert.equal(answer.ok, true)
+    assert.equal(answer.terminalId, 't-log')
+    assert.match(answer.path, /magic-context\.log$/)
+    assert.match(answer.command, /tail -n 200 -f/)
+    const call = orca.calls.find((entry) => entry.method === 'terminal.create')
+    assert.deepEqual(call.params, {
+      workspaceId: workspace.id,
+      title: 'Magic Context log',
+      command: answer.command
+    })
+    assert.match(orca.logs.join('\n'), /mc: opened the Magic Context log in terminal t-log/)
+  } finally {
+    await deactivate()
+  }
+})
+
+test('mc.openLog opens the log terminal on the remote workspace it is showing', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: Date.now() - 1000 })
+    const remote = {
+      readRemote: async () => remoteAnswer(remoteDb.dbPath, 'git:remote-project'),
+      closeAll: async () => {}
+    }
+    const orca = remoteOrca({ dbPath: local.dbPath, remote })
+    await activate(orca, { remote, remoteTitles: quietRemoteTitles })
+    await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    const answer = await orca.handlers.get('mc.openLog')({}, panelContext)
+    assert.equal(answer.ok, true)
+    assert.equal(answer.terminalId, 't-log')
+    assert.match(answer.command, /magic-context\.log/)
+    const call = orca.calls.find((entry) => entry.method === 'terminal.create')
+    assert.equal(call.params.workspaceId, 'folder:media')
+    assert.equal(call.params.title, 'Magic Context log')
+    assert.equal(call.params.command, answer.command)
+  } finally {
+    await deactivate()
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('mc.openLog reports the command when Orca cannot open a terminal', async (t) => {
+  const { dir, dbPath, cleanup } = tempDir()
+  t.after(cleanup)
+  fixtureDb(dbPath)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { workspace, project } = workspaceProject(dir, 'w1')
+  addSession(dbPath, { sessionId: SESSION, project, at: Date.now() - 1000 })
+  const orca = fakeOrca({
+    settings: { dbPath },
+    workspaces: [workspace],
+    agents: [defaultAgent],
+    terminalCreate: null
+  })
+  try {
+    await activate(orca)
+    await orca.handlers.get('mc.refresh')(
+      { workspaceId: workspace.id, terminalIds: ['t1'] },
+      panelContext
+    )
+    const answer = await orca.handlers.get('mc.openLog')({}, panelContext)
+    assert.equal(answer.ok, false)
+    assert.equal(answer.terminalId, null)
+    assert.match(answer.error, /Could not open a terminal; run this command: tail -n 200 -f/)
+    assert.match(answer.command, /tail -n 200 -f/)
+  } finally {
+    await deactivate()
+  }
+})
+
+test('mc.openLog returns the command when the workspace has no id to open a terminal in', async () => {
+  const { dbPath, cleanup } = tempDir()
+  fixtureDb(dbPath)
+  const orca = fakeOrca({ settings: { dbPath }, workspaces: [], agents: [] })
+  try {
+    await activate(orca)
+    const answer = await orca.handlers.get('mc.openLog')({}, panelContext)
+    assert.equal(answer.ok, false)
+    assert.equal(answer.terminalId, null)
+    assert.match(answer.error, /Run this command to read the log: tail -n 200 -f/)
+    assert.equal(orca.calls.filter((entry) => entry.method === 'terminal.create').length, 0)
+  } finally {
+    await deactivate()
+    cleanup()
   }
 })

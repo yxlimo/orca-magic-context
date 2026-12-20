@@ -27,7 +27,14 @@ export const ALL_TABLES = [
   'project_key_files_version',
   'primers',
   'task_schedule_state',
-  'schema_migrations_meta'
+  'schema_migrations_meta',
+  'memory_verifications',
+  'primer_candidates',
+  'embedding_registrations',
+  'embedding_identity_active',
+  'memory_embeddings',
+  'git_commits',
+  'git_commit_embeddings'
 ]
 
 /**
@@ -96,7 +103,7 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     );
     create table session_projects (session_id text, harness text, project_path text, updated_at integer);
     ${has('compartments') ? 'create table compartments (id integer primary key, session_id text, sequence integer, title text, created_at integer);' : ''}
-    ${has('memories') ? 'create table memories (id integer primary key, project_path text, category text, content text, status text);' : ''}
+    ${has('memories') ? 'create table memories (id integer primary key, project_path text, category text, content text, status text, importance integer, classified_at integer, expires_at integer, normalized_hash text, metadata_json text, updated_at integer);' : ''}
     ${has('notes') ? 'create table notes (id integer primary key, type text, status text, content text, session_id text, project_path text);' : ''}
     ${has('pending_ops') ? 'create table pending_ops (id integer primary key, session_id text, operation text);' : ''}
     ${has('tags') ? 'create table tags (id integer primary key, session_id text, type text, status text, token_count integer, byte_size integer);' : ''}
@@ -104,11 +111,18 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ${has('tool_definition_measurements') ? 'create table tool_definition_measurements (provider_id text, model_id text, agent_name text, tool_id text, token_count integer, recorded_at integer);' : ''}
     ${has('dream_runs') ? 'create table dream_runs (id integer primary key, project_path text, started_at integer, finished_at integer, tasks_succeeded integer, tasks_failed integer, smart_notes_surfaced integer, smart_notes_pending integer, tasks_json text);' : ''}
     ${has('session_facts') ? 'create table session_facts (id integer primary key, session_id text, category text, content text);' : ''}
-    ${has('project_state') ? 'create table project_state (project_path text primary key, project_user_profile_version integer);' : ''}
+    ${has('project_state') ? 'create table project_state (project_path text primary key, project_memory_epoch integer, project_user_profile_version integer, updated_at integer);' : ''}
     ${has('user_memories') ? 'create table user_memories (id integer primary key, status text, content text);' : ''}
     ${has('project_key_files') ? 'create table project_key_files (project_path text, path text, content text, content_hash text, local_token_estimate integer, generated_at integer, generated_by_model text, generation_config_hash text, stale_reason text, primary key (project_path, path));' : ''}
     ${has('project_key_files_version') ? 'create table project_key_files_version (project_path text primary key, version integer);' : ''}
     ${has('primers') ? 'create table primers (id integer primary key, project_path text, question text, answer text, status text, last_observed_at integer, answer_refreshed_at integer);' : ''}
+    ${has('memory_verifications') ? 'create table memory_verifications (memory_id integer, file_path text, verified_at integer);' : ''}
+    ${has('primer_candidates') ? 'create table primer_candidates (id integer primary key, project_path text);' : ''}
+    ${has('embedding_registrations') ? 'create table embedding_registrations (project_path text primary key, provider_identity text, model_id text, chunk_model_id text, generation integer, updated_at integer);' : ''}
+    ${has('embedding_identity_active') ? 'create table embedding_identity_active (project_path text, scope text, model_id text, last_active_at integer);' : ''}
+    ${has('memory_embeddings') ? 'create table memory_embeddings (memory_id integer, embedding blob, model_id text);' : ''}
+    ${has('git_commits') ? 'create table git_commits (sha text primary key, project_path text);' : ''}
+    ${has('git_commit_embeddings') ? 'create table git_commit_embeddings (sha text primary key, embedding blob, model_id text, created_at integer);' : ''}
     ${has('task_schedule_state') ? 'create table task_schedule_state (project_path text, task text, last_run_at integer, next_due_at integer, schedule text, last_status text, last_error text, retry_count integer, primary key (project_path, task));' : ''}
     ${has('schema_migrations_meta') ? 'create table schema_migrations_meta (key text primary key, value text);' : ''}
   `)
@@ -176,9 +190,9 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
   insert('insert into session_projects values (?,?,?,?)', [[SESSION, 'pi', project, 1_700_000_000_000]])
   if (has('project_state')) {
     // Global, as Magic Context stores it: the cached m0 version matches, so nothing is stale.
-    insert('insert into project_state values (?,?)', [
-      ['__global__', 19],
-      [project, 42]
+    insert('insert into project_state values (?,?,?,?)', [
+      ['__global__', 0, 19, 1_699_000_000_000],
+      [project, 42, 7, 1_699_000_000_000]
     ])
   }
 
@@ -189,10 +203,10 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     ])
   }
   if (has('memories')) {
-    insert('insert into memories values (?,?,?,?,?)', [
-      [1, project, 'PROJECT_RULES', 'a', 'active'],
-      [2, project, 'CONSTRAINTS', 'b', 'active'],
-      [3, project, 'CONSTRAINTS', 'c', 'archived']
+    insert('insert into memories values (?,?,?,?,?,?,?,?,?,?,?)', [
+      [1, project, 'PROJECT_RULES', 'a', 'active', 80, 1_699_000_000_000, null, 'h1', '{}', 1_699_000_000_000],
+      [2, project, 'CONSTRAINTS', 'b', 'active', null, null, null, 'h2', '{}', 1_699_000_000_000],
+      [3, project, 'CONSTRAINTS', 'c', 'archived', 10, 1_699_000_000_000, null, 'h3', '{}', 1_699_000_000_000]
     ])
   }
   if (has('notes')) {
@@ -217,6 +231,53 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
       [2, SESSION, 'tool', 'active', 700, 3_000],
       [3, SESSION, 'tool', 'dropped', 2_000, 8_000],
       [4, SESSION, 'message', 'compacted', 300, 1_200]
+    ])
+  }
+  if (has('primers')) {
+    insert('insert into primers values (?,?,?,?,?,?,?)', [
+      [1, project, 'q1', 'a1', 'active', 1_699_000_000_000, 1_699_000_000_000],
+      [2, project, 'q2', 'a2', 'active', 1_699_000_000_000, 1_698_000_000_000],
+      [3, project, 'q3', 'a3', 'archived', 1_699_000_000_000, 1_699_000_000_000],
+      [4, '/elsewhere', 'q4', 'a4', 'active', 1_699_000_000_000, 1_699_000_000_000]
+    ])
+  }
+  if (has('memory_verifications')) {
+    insert('insert into memory_verifications values (?,?,?)', [
+      [1, 'src/a.ts', 0]
+    ])
+  }
+  if (has('primer_candidates')) {
+    insert('insert into primer_candidates values (?,?)', [
+      [1, project],
+      [2, '/elsewhere']
+    ])
+  }
+  if (has('embedding_registrations')) {
+    insert('insert into embedding_registrations values (?,?,?,?,?,?)', [
+      [project, 'provider-a', 'test-model', 'test-chunk', 1, 1_699_000_000_000],
+      ['/elsewhere', 'provider-b', 'other-model', 'other-chunk', 1, 1_699_000_000_000]
+    ])
+  }
+  if (has('embedding_identity_active')) {
+    insert('insert into embedding_identity_active values (?,?,?,?)', [
+      [project, 'memory', 'test-model', 1_699_000_000_000]
+    ])
+  }
+  if (has('memory_embeddings')) {
+    insert('insert into memory_embeddings values (?,?,?)', [
+      [1, null, 'test-model']
+    ])
+  }
+  if (has('git_commits')) {
+    insert('insert into git_commits values (?,?)', [
+      ['sha-a', project],
+      ['sha-b', project],
+      ['sha-c', '/elsewhere']
+    ])
+  }
+  if (has('git_commit_embeddings')) {
+    insert('insert into git_commit_embeddings values (?,?,?,?)', [
+      ['sha-a', null, 'test-model', 1_699_000_000_000]
     ])
   }
   if (has('historian_runs')) {
@@ -274,14 +335,6 @@ export function fixtureDb(path, { seed = true, tables = ALL_TABLES, project = PR
     insert('insert into project_key_files_version values (?,?)', [
       [project, 3],
       ['/elsewhere', 99]
-    ])
-  }
-  if (has('primers')) {
-    insert('insert into primers values (?,?,?,?,?,?,?)', [
-      [1, project, 'q1', 'a1', 'active', 1_699_000_000_000, 1_699_000_000_000],
-      [2, project, 'q2', 'a2', 'active', 1_699_000_000_000, 1_699_000_000_000],
-      [3, project, 'q3', 'a3', 'archived', 1_699_000_000_000, 1_699_000_000_000],
-      [4, '/elsewhere', 'q4', 'a4', 'active', 1_699_000_000_000, 1_699_000_000_000]
     ])
   }
   if (has('task_schedule_state')) {
