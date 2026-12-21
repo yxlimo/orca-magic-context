@@ -327,3 +327,177 @@ test('remote focused agent prefers a live state, then newest, and ignores other 
   })
   assert.equal(none.focused, null)
 })
+
+test('a done open chat without structuredSession maps by exact updatedAt inside its workspace', async () => {
+  const ORCA = '15629e59-0000-4000-8000-000000000001'
+  const PROVIDER = '01a277dc-0000-7000-8000-000000000001'
+  const UPDATED = Date.parse('2026-12-21T04:22:25.565Z')
+  const { runCli } = fakeCli({
+    agents: [
+      {
+        worktreeId: RAW_ID,
+        orcaSessionId: ORCA,
+        kind: 'chat',
+        agent: 'pi',
+        state: 'done',
+        title: 'MN 管理者',
+        updatedAt: UPDATED
+      }
+    ],
+    search: {
+      kind: 'results',
+      hits: [
+        // Same title on an older session: only the exact timestamp may pick this one.
+        {
+          agent: 'pi',
+          sessionId: PROVIDER,
+          title: 'MN 管理者',
+          cwd: PATH,
+          updatedAt: '2026-12-21T04:22:25.565Z'
+        },
+        {
+          agent: 'pi',
+          sessionId: 'older-session',
+          title: 'MN 管理者',
+          cwd: PATH,
+          updatedAt: '2026-12-20T04:22:25.565Z'
+        },
+        // Same timestamp and title in another directory must not make the match ambiguous.
+        {
+          agent: 'pi',
+          sessionId: 'other-workspace',
+          title: 'MN 管理者',
+          cwd: '/home/shay/projects/other',
+          updatedAt: '2026-12-21T04:22:25.565Z'
+        }
+      ]
+    }
+  })
+  const answer = await createRemoteSessionTitleLookup({ runCli }).get({
+    hostId: HOST,
+    workspace: WORKSPACE
+  })
+  assert.deepEqual(answer.focused, {
+    sessionId: PROVIDER,
+    agent: 'pi',
+    state: 'done',
+    title: 'MN 管理者',
+    orcaSessionId: ORCA,
+    stateStartedAt: UPDATED
+  })
+  assert.deepEqual(answer.openAgents, [{ sessionId: PROVIDER, title: 'MN 管理者' }])
+})
+
+test('a done chat 86 ms off the search hit maps inside the same second even when the title differs', async () => {
+  const ORCA = '15629e59-0000-4000-8000-000000000004'
+  const PROVIDER = '01a277dc-0000-7000-8000-000000000004'
+  const { runCli } = fakeCli({
+    agents: [
+      {
+        worktreeId: RAW_ID,
+        orcaSessionId: ORCA,
+        kind: 'chat',
+        agent: 'pi',
+        state: 'done',
+        title: '无限幻想/MN 管理者',
+        updatedAt: 1797826945651
+      }
+    ],
+    search: {
+      kind: 'results',
+      hits: [
+        {
+          agent: 'pi',
+          sessionId: PROVIDER,
+          title: 'MN 管理者',
+          cwd: PATH,
+          updatedAt: '2026-12-21T04:22:25.565Z'
+        }
+      ]
+    }
+  })
+  const answer = await createRemoteSessionTitleLookup({ runCli }).get({
+    hostId: HOST,
+    workspace: WORKSPACE
+  })
+  assert.equal(answer.focused?.sessionId, PROVIDER)
+  assert.equal(answer.focused?.orcaSessionId, ORCA)
+  assert.equal(answer.focused?.title, '无限幻想/MN 管理者')
+})
+
+test('a unique exact title is the secondary fallback when updatedAt differs inside the workspace', async () => {
+  const ORCA = '15629e59-0000-4000-8000-000000000002'
+  const PROVIDER = '01a277dc-0000-7000-8000-000000000002'
+  const { runCli } = fakeCli({
+    agents: [
+      {
+        worktreeId: RAW_ID,
+        orcaSessionId: ORCA,
+        agent: 'pi',
+        state: 'done',
+        title: '无限幻想 / MN 管理者',
+        // Days away: not even the same-second fallback applies, so the unique title must answer.
+        updatedAt: Date.parse('2026-12-19T00:00:00.000Z')
+      }
+    ],
+    search: {
+      kind: 'results',
+      hits: [
+        {
+          agent: 'pi',
+          sessionId: PROVIDER,
+          title: '无限幻想 / MN 管理者',
+          cwd: PATH,
+          updatedAt: '2026-12-21T04:22:25.565Z'
+        },
+        {
+          agent: 'pi',
+          sessionId: 'same-title-elsewhere',
+          title: '无限幻想 / MN 管理者',
+          cwd: '/home/shay/projects/other',
+          updatedAt: '2026-12-21T04:22:25.565Z'
+        }
+      ]
+    }
+  })
+  const answer = await createRemoteSessionTitleLookup({ runCli }).get({
+    hostId: HOST,
+    workspace: WORKSPACE
+  })
+  assert.equal(answer.focused?.sessionId, PROVIDER)
+  assert.equal(answer.focused?.orcaSessionId, ORCA)
+  assert.deepEqual(answer.openAgents, [{ sessionId: PROVIDER, title: '无限幻想 / MN 管理者' }])
+})
+
+test('fallback mapping refuses ambiguous, wrong-agent, or other-workspace matches instead of guessing', async () => {
+  const ORCA = '15629e59-0000-4000-8000-000000000003'
+  const UPDATED = Date.parse('2026-12-21T04:22:25.565Z')
+  const row = {
+    worktreeId: RAW_ID,
+    orcaSessionId: ORCA,
+    agent: 'pi',
+    state: 'done',
+    title: 'MN 管理者',
+    updatedAt: UPDATED
+  }
+  const lookupFor = (hits) =>
+    createRemoteSessionTitleLookup({
+      runCli: fakeCli({ agents: [row], search: { kind: 'results', hits } }).runCli
+    }).get({ hostId: HOST, workspace: WORKSPACE })
+
+  const ambiguous = await lookupFor([
+    { agent: 'pi', sessionId: 'a', title: 'MN 管理者', cwd: PATH, updatedAt: '2026-12-21T04:22:25.565Z' },
+    { agent: 'pi', sessionId: 'b', title: 'MN 管理者', cwd: PATH, updatedAt: '2026-12-21T04:22:25.565Z' }
+  ])
+  assert.equal(ambiguous.focused, null)
+
+  const otherWorkspace = await lookupFor([
+    { agent: 'pi', sessionId: 'a', title: 'MN 管理者', cwd: '/home/shay/projects/other', updatedAt: '2026-12-21T04:22:25.565Z' }
+  ])
+  assert.equal(otherWorkspace.focused, null)
+
+  const wrongAgent = await lookupFor([
+    { agent: 'claude', sessionId: 'a', title: 'MN 管理者', cwd: PATH, updatedAt: '2026-12-21T04:22:25.565Z' }
+  ])
+  assert.equal(wrongAgent.focused, null)
+})

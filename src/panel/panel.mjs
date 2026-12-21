@@ -752,11 +752,14 @@ export default function Panel() {
     standalone ? standaloneCurrent(data) : null,
     data.view === null
       ? h(EmptyState, {
-          icon: 'info',
           title:
             notice?.code === 'not-written-yet'
               ? 'Magic Context has no row for this session'
-              : 'No session identified',
+              : data.sessions !== null &&
+                  data.sessions !== undefined &&
+                  data.sessions.rows.length > 0
+                ? 'No active session'
+                : 'No session identified',
           description: notice?.message ?? 'Orca did not name the agent in this pane.'
         })
       : null,

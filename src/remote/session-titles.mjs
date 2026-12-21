@@ -11,11 +11,14 @@
 //    structured chat also names its Orca session id (`structuredSession.sessionId`), which is the
 //    link from an open tab's `orcaSessionId` to the provider session it currently runs.
 //
-// Matching is deliberately strict: only open tabs in the target remote worktree are considered,
-// and an open tab title is attached to a provider session only through the remote index link (or
-// the panel's own current Orca id), never by worktree, recency or a local title. A session neither
-// source can name keeps `null` and the panel says "Untitled session". Results are cached briefly:
-// the panel polls every few seconds and must not spawn two CLI processes on every read.
+// Matching is deliberately strict: only open tabs in the target remote worktree are considered.
+// A provider session id is resolved in this order: the current event's provider id, an explicit
+// `structuredSession.sessionId` link in the remote index (newest first), the agent row's own
+// `providerSessionId`, then — for pi hits that carry no structuredSession — an exact `updatedAt`
+// match (milliseconds) against hits in the same workspace, or a unique exact title in that
+// workspace as the secondary fallback. Ambiguous or cross-workspace matches are never guessed.
+// Results are cached briefly: the panel polls every few seconds and must not spawn two CLI
+// processes on every read.
 
 import { runCli as defaultRunCli, scopeArgs } from './cli.mjs'
 
@@ -54,7 +57,41 @@ export function rowMatchesWorkspace(row, workspace) {
   if (path === null) return false
   return worktreeId === path || worktreeId.endsWith(`::${path}`)
 }
+/** Epoch ms for an agent/search timestamp: ms number, numeric string, or ISO string. */
+function timestampMs(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null
+  const text = clean(value)
+  if (text === null) return null
+  if (/^\d+$/.test(text)) {
+    const numeric = Number(text)
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : null
+  }
+  const parsed = Date.parse(text)
+  return Number.isFinite(parsed) ? parsed : null
+}
 
+/** Normalize a remote directory path for exact workspace comparison. */
+function normalizeRemotePath(value) {
+  const text = clean(value)
+  if (text === null) return null
+  let normalized = text.replace(/\\/g, '/')
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, '')
+  if (normalized === '') return '/'
+  return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+function hitMatchesWorkspace(hit, workspace) {
+  const workspacePath = normalizeRemotePath(workspace?.path)
+  const hitCwd = normalizeRemotePath(hit?.cwd)
+  return workspacePath !== null && hitCwd !== null && hitCwd === workspacePath
+}
+
+function hitMatchesAgent(row, hit) {
+  const rowAgent = clean(row?.agent)
+  const hitAgent = clean(hit?.agent)
+  if (rowAgent === null || hitAgent === null) return true
+  return rowAgent.toLowerCase() === hitAgent.toLowerCase()
+}
 /**
  * One lookup over the remote host's open agents and session index. `runCli` and `now` are seams
  * tests replace; `log` receives one line per failure change, never one per poll.
@@ -212,6 +249,38 @@ export function createRemoteSessionTitleLookup({
         orcaToProvider.set(key, providerId)
       }
     }
+    const scopedHits = data.hits.filter(
+      (hit) => clean(hit?.sessionId) !== null && hitMatchesWorkspace(hit, workspace)
+    )
+    const providerByFallback = (row) => {
+      const rowUpdatedAt = timestampMs(row?.updatedAt)
+      if (rowUpdatedAt !== null) {
+        const byTimestamp = scopedHits.filter(
+          (hit) => timestampMs(hit?.updatedAt) === rowUpdatedAt && hitMatchesAgent(row, hit)
+        )
+        if (byTimestamp.length === 1) return clean(byTimestamp[0]?.sessionId)
+        if (byTimestamp.length === 0) {
+          const rowSecond = Math.floor(rowUpdatedAt / 1000)
+          const sameSecond = scopedHits.filter((hit) => {
+            const hitUpdatedAt = timestampMs(hit?.updatedAt)
+            return (
+              hitUpdatedAt !== null &&
+              Math.floor(hitUpdatedAt / 1000) === rowSecond &&
+              hitMatchesAgent(row, hit)
+            )
+          })
+          if (sameSecond.length === 1) return clean(sameSecond[0]?.sessionId)
+        }
+      }
+      const rowTitle = clean(row?.title)
+      if (rowTitle !== null) {
+        const byTitle = scopedHits.filter(
+          (hit) => clean(hit?.title) === rowTitle && hitMatchesAgent(row, hit)
+        )
+        if (byTitle.length === 1) return clean(byTitle[0]?.sessionId)
+      }
+      return null
+    }
     const currentOrca = clean(currentOrcaSessionId)
     const currentProvider = clean(currentSessionId)
     const openAgents = []
@@ -232,6 +301,9 @@ export function createRemoteSessionTitleLookup({
       }
       if (providerId === null) {
         providerId = clean(row?.providerSessionId)
+      }
+      if (providerId === null) {
+        providerId = providerByFallback(row)
       }
       if (providerId !== null) {
         const updatedAt = Number(row?.updatedAt)

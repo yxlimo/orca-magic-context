@@ -271,7 +271,7 @@ test('an unknown project draws no session list and says why instead of faking pr
   assert.doesNotMatch(text, /Memories active/)
 })
 
-test('with no session identified the list still draws and project/global information stays visible', async (t) => {
+test('sessions in the list with no active session say No active session, never No session identified', async (t) => {
   const temp = tempDir()
   t.after(temp.cleanup)
   fixtureDb(temp.dbPath)
@@ -284,7 +284,7 @@ test('with no session identified the list still draws and project/global informa
   })
   assert.equal(snapshot.session, null, 'the fixture must be the no-session state')
   const text = renderToText((await mount(snapshot)).tree())
-  assert.match(text, /No session identified/)
+  assert.match(text, /No active session/)
   assert.match(text, /\[fold:closed\] Fix login bug — pi · just now/)
   assert.match(text, /\[fold:closed\] Old investigation — opencode · 2h ago/)
   assert.doesNotMatch(text, /\[current\]/)

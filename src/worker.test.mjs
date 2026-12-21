@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import activateWorker, { deactivate } from '../worker/main.mjs'
 import { directoryIdentity } from './mc/identity.mjs'
+import { createRemoteSessionTitleLookup } from './remote/session-titles.mjs'
 import { readPanelData } from './mc/query.mjs'
 import { fixtureDb, PROJECT, SESSION, tempDir } from './mc/test-fixture.mjs'
 
@@ -2626,6 +2627,88 @@ test('a remote workspace follows its live remote agent and reports remote proven
     assert.equal(picked.session.shortId, OTHER_REMOTE.slice(0, 8))
     assert.equal(picked.sessionSource, 'picked')
     assert.equal(picked.orcaSessionId, null)
+  } finally {
+    await deactivate()
+    local.cleanup()
+    remoteDb.cleanup()
+  }
+})
+
+test('a done remote chat maps by updatedAt to its provider session instead of saying no session identified', async () => {
+  const local = tempDir()
+  const remoteDb = tempDir()
+  try {
+    fixtureDb(local.dbPath)
+    fixtureDb(remoteDb.dbPath, { project: 'git:remote-project' })
+    const updatedMs = Date.now() - 1000
+    addSession(remoteDb.dbPath, { sessionId: SESSION, project: 'git:remote-project', at: updatedMs })
+    const ORCA_SESSION = '15629e59-0000-4000-8000-000000000009'
+    const remote = {
+      readRemote: async () =>
+        remoteAnswer(remoteDb.dbPath, 'git:remote-project', { sessionId: SESSION }),
+      closeAll: async () => {}
+    }
+    const remoteTitles = createRemoteSessionTitleLookup({
+      runCli: async (args) => {
+        if (args[0] === 'agent') {
+          return {
+            ok: true,
+            result: {
+              agents: [
+                {
+                  worktreeId: 'folder:media',
+                  orcaSessionId: ORCA_SESSION,
+                  kind: 'chat',
+                  agent: 'pi',
+                  state: 'done',
+                  title: 'MN 管理者',
+                  updatedAt: updatedMs
+                }
+              ]
+            }
+          }
+        }
+        if (args[0] === 'search') {
+          return {
+            ok: true,
+            result: {
+              kind: 'results',
+              hits: [
+                {
+                  agent: 'pi',
+                  sessionId: SESSION,
+                  title: 'MN 管理者',
+                  cwd: '/home/shay/projects/media-nexus',
+                  updatedAt: new Date(updatedMs).toISOString()
+                }
+              ]
+            }
+          }
+        }
+        return { ok: false, error: `unexpected ${args[0]}` }
+      }
+    })
+    const orca = fakeOrca({
+      settings: { dbPath: local.dbPath },
+      workspaces: [REMOTE_WORKSPACE],
+      workspaceContext: {
+        workspaceId: 'folder:research',
+        branch: 'main',
+        displayName: 'research',
+        terminals: [{ id: 't-research' }]
+      },
+      agents: []
+    })
+    await activate(orca, { remote, remoteTitles })
+    const snapshot = await orca.handlers.get('mc.refresh')(
+      { workspaceId: 'folder:media', terminalIds: ['t-remote'], sessionId: null },
+      panelContext
+    )
+    assert.equal(snapshot.session.shortId, SESSION.slice(0, 8))
+    assert.equal(snapshot.sessionSource, 'remote')
+    assert.equal(snapshot.orcaSessionId, ORCA_SESSION)
+    assert.equal(snapshot.notice, undefined)
+    assert.equal(snapshot.sessions.rows.find((row) => row.id === SESSION)?.title, 'MN 管理者')
   } finally {
     await deactivate()
     local.cleanup()
