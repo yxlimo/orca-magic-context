@@ -183,7 +183,7 @@ test('before the first answer the panel is a spinner, and a worker that never an
   assert.match(failed, /\[card\] The plugin's worker did not answer — the plugin worker did not answer/)
 })
 
-test('the panel names the host and workspace it read, locally and remotely', async (t) => {
+test('the panel names the host and workspace it read', async (t) => {
   const { dbPath, cleanup } = withFixture()
   t.after(cleanup)
 
@@ -203,31 +203,20 @@ test('the panel names the host and workspace it read, locally and remotely', asy
   assert.match(local, /Host: Local host · Workspace: extensions · Branch: main · Path: \/home\/shay\/extensions\/orca-magic-context/)
   assert.match(local, /\[card\] Project shared \(all sessions\) · Magic Context — Host: Local host/)
 
-  const remote = await render(
-    snapshotOf(dbPath, { execute_threshold_percentage: 30 }, 'remote', null, {
-      provenance: {
-        host: 'ssh:nas-1',
-        label: 'Remote host nas-1 (SSH)',
-        hostShort: 'nas-1',
-        workspaceName: 'MediaNexus',
-        branch: 'feat/strm',
-        path: '/home/shay/projects/media-nexus',
-        project: PROJECT
-      }
-    })
-  )
-  assert.match(remote, /Host: Remote host nas-1 \(SSH\) · Workspace: MediaNexus · Branch: feat\/strm · Path: \/home\/shay\/projects\/media-nexus/)
-  assert.match(remote, new RegExp(`MC ${SESSION.slice(0, 8)} · pi · Orca — · from the remote agent`))
-  assert.match(remote, /\[card\] Global \/ user · all projects — Host: Remote host nas-1/)
-  assert.match(remote, /\[card\] Project shared \(all sessions\) · Magic Context — Host: Remote host nas-1/)
 })
 
-test('a remote read failure names the remote host and the error instead of drawing local data', async () => {
+test('a remote workspace says Magic Context is unavailable there and names its provenance, never local data', async () => {
   const failed = await renderPanel({
     initial: {
       snapshot: {
         ok: false,
-        error: 'Remote Magic Context data on ssh:nas-1 could not be read: remote terminal is gone',
+        error:
+          'Remote Magic Context data on ssh:nas-1 is unavailable: Orca exposes no hidden or background remote execution API for plugin workers, and this plugin does not open terminals in workspaces. No mc-reader terminal was opened. Read Magic Context on nas-1 directly.',
+        projectNotice: {
+          code: 'remote-unavailable',
+          message:
+            'Remote Magic Context data on ssh:nas-1 is unavailable: Orca exposes no hidden or background remote execution API for plugin workers, and this plugin does not open terminals in workspaces. No mc-reader terminal was opened. Read Magic Context on nas-1 directly.'
+        },
         dbPath: '/home/shay/.local/share/cortexkit/magic-context/context.db',
         provenance: {
           host: 'ssh:nas-1',
@@ -241,7 +230,8 @@ test('a remote read failure names the remote host and the error instead of drawi
       }
     }
   })
-  assert.match(failed, /context\.db could not be read — Remote Magic Context data on ssh:nas-1/)
+  assert.match(failed, /Remote Magic Context is unavailable — Remote Magic Context data on ssh:nas-1 is unavailable/)
+  assert.match(failed, /No mc-reader terminal was opened/)
   assert.match(failed, /Host: Remote host nas-1 \(SSH\) · Workspace: MediaNexus/)
   assert.doesNotMatch(failed, /Memories active/)
 })

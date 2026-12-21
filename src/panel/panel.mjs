@@ -470,9 +470,7 @@ function sessionLine(data) {
   const caveat =
     source === null || QUIET_SOURCES.has(source)
       ? ''
-      : source === 'remote'
-        ? ' · from the remote agent'
-        : ' · from the focused agent'
+      : ' · from the focused agent'
   return h(Text, { muted: true, size: 'xs', truncate: true }, [
     `MC ${shortId}${harness} · Orca ${orca ?? '—'}${caveat}`
   ])
@@ -719,10 +717,11 @@ export default function Panel() {
   }
 
   if (!data.ok) {
+    const unavailable = data.projectNotice?.code === 'remote-unavailable'
     return h(Stack, { gap: 'md' }, [
       h(Heading, null, ['Magic Context Status']),
       h(Card, {
-        title: 'context.db could not be read',
+        title: unavailable ? 'Remote Magic Context is unavailable' : 'context.db could not be read',
         description: data.error ?? 'The database is missing or unreadable.'
       }),
       provenanceText(data) === null
@@ -731,7 +730,6 @@ export default function Panel() {
       h(Text, { muted: true, size: 'xs', truncate: true }, [data.dbPath])
     ])
   }
-
   const hasCurrentInList =
     data.sessions !== null &&
     data.sessions !== undefined &&

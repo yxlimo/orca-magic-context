@@ -18,8 +18,7 @@ const sources = [
   'mc/text.mjs',
   'mc/snapshot.mjs',
   'settings.mjs',
-  'protocol.ts',
-  'remote/helper-scripts.mjs'
+  'protocol.ts'
 ]
 
 test('no module writes to the database', () => {
@@ -51,13 +50,15 @@ test('the connection asks for read-only before anything is queried', () => {
   assert.ok(readOnlyAt >= 0 && readOnlyAt < queryOnlyAt && firstSelectAt === -1, 'order: readOnly → query_only → no query in open')
 })
 
-test('the remote helpers open the database read-only and never create it', () => {
-  const source = read('remote/helper-scripts.mjs')
-  assert.match(source, /'\?mode=ro'/)
-  assert.match(source, /pragma query_only = 1/)
-  assert.match(source, /new DatabaseSync\(dbPath, \{ readOnly: true \}\)/)
+test('the remote CLI modules never create or drive terminals', () => {
+  const remoteFiles = ['remote/cli.mjs', 'remote/workspace-lookup.mjs']
+  for (const name of remoteFiles) {
+    const source = read(name).replace(/^\s*\/\/.*$/gm, '')
+    for (const forbidden of ['terminal.create', 'terminal create', 'terminal.sendText', 'terminal send', 'mc-reader']) {
+      assert.equal(source.includes(forbidden), false, `${name} must not contain "${forbidden}"`)
+    }
+  }
 })
-
 test('the worker never opens the database itself: it goes through the read module', () => {
   const worker = readFileSync(join(here, '..', 'worker', 'main.mjs'), 'utf8')
   assert.equal(worker.includes('DatabaseSync'), false)
@@ -133,10 +134,9 @@ test('every module imports only orca, node builtins and relative files', () => {
     'host-session.test.mjs',
     'event-scope.test.mjs',
     'remote/cli.mjs',
-    'remote/helper-scripts.mjs',
-    'remote/helper-scripts.test.mjs',
-    'remote/session.mjs',
-    'remote/session.test.mjs',
+    'remote/cli.test.mjs',
+    'remote/workspace-lookup.mjs',
+    'remote/workspace-lookup.test.mjs',
     '../worker/main.mjs',
     '../scripts/render-panel.mjs'
   ]

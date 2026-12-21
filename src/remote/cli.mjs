@@ -1,26 +1,11 @@
 // The Orca CLI as a child process. A plugin worker runs on Orca's local plugin host, but a remote
-// workspace's files live on another Orca server; the CLI is the supported way to reach that server
-// from a worker (`orca terminal ... --environment <id>`), since the worker host API's terminal
-// methods only act on the local runtime.
+// workspace lives on another Orca server; the CLI is the supported read-only way to look up that
+// workspace's catalog (environment list / worktree list). It never creates or drives terminals.
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-/** `--environment <id>` for a paired-environment host id, empty for this host and SSH hosts. */
-export function scopeArgs(hostId) {
-  if (typeof hostId !== 'string' || !hostId.startsWith('runtime:')) {
-    return []
-  }
-  const encoded = hostId.slice('runtime:'.length)
-  let environment = encoded
-  try {
-    environment = decodeURIComponent(encoded)
-  } catch {
-    environment = encoded
-  }
-  return ['--environment', environment]
-}
 
 /** Candidate launchers in the order Orca itself installs them. */
 export function cliCandidates(env = process.env, platform = process.platform, home = homedir()) {

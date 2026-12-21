@@ -6,7 +6,7 @@
 // The supported way to ask the paired server is the Orca CLI: `environment list --json` names the
 // saved environments and `worktree list --environment <id> --json` names each one's worktrees.
 // This module turns those answers into the same row shape `workspace.list` uses, with the
-// `runtime:<environment>` host id the remote reader's `--environment` scope needs.
+// `runtime:<environment>` host id the provenance and host label need.
 //
 // Results are cached for a minute: a poll every few seconds must not spawn two CLI processes each
 // time, and a workspace that is not there yet is refreshed at most once per miss window.
@@ -146,8 +146,7 @@ export function createRemoteWorkspaceLookup({
           projectId: nonEmptyString(worktree?.repoId),
           path: nonEmptyString(worktree?.path) ?? '',
           branch: shortBranch(worktree?.branch),
-          // The environment id is the routing identity: this machine's plugin host reaches the
-          // paired server with `--environment <id>`, which the remote reader expects as `runtime:<id>`.
+          // The environment id is the routing identity: `runtime:<id>` names the paired host.
           hostId: `runtime:${environmentId}`,
           environmentId,
           environmentName

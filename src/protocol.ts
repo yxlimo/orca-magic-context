@@ -167,7 +167,7 @@ export type Snapshot = {
 }
 
 /** Where a session id came from. `focused` is the one that is not the host naming this panel's agent. */
-export type SessionSource = 'picked' | 'event' | 'context' | 'focused' | 'remote'
+export type SessionSource = 'picked' | 'event' | 'context' | 'focused'
 
 /** One session Magic Context holds in this project. */
 export type SessionRow = {

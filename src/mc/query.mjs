@@ -1,9 +1,9 @@
 // The query plan and the assemblers behind every Magic Context read.
 //
-// The same plan runs in two places: against the local database through `node:sqlite`, and on a
-// remote Orca environment through a small helper script that speaks this plan and sends the rows
-// back as JSON (`src/remote/`). Keeping the SQL and the assembly here, rather than writing a second
-// reader for remote hosts, is what keeps both paths showing the same numbers.
+// The plan and the assemblers behind every local Magic Context read. The query list and the assembly
+// are kept in one place so every call site reads the same columns and reports the same numbers.
+// Remote workspaces are not read here: Orca has no hidden remote execution API, and the plugin does
+// not open terminals in workspaces.
 //
 // Nothing here writes, every query names its columns, and every optional read records why it failed
 // instead of reporting a zero: a zero the database really holds and a table this database does not
@@ -13,7 +13,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { dirname } from 'node:path'
 
 import { m0BlockTokens } from './m0.mjs'
-import { parseJsonc } from './config.mjs'
 import {
   buildSource,
   readMagicContextConfig,
@@ -1132,113 +1131,5 @@ export function assembleProject(raw, options = {}) {
   }
 }
 
-function parseConfigFile(file) {
-  if (!file || file.exists !== true || typeof file.text !== 'string') {
-    return { ok: false, exists: file?.exists === true, config: null, error: file?.error ?? null }
-  }
-  try {
-    const parsed = parseJsonc(file.text)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, exists: true, config: null, error: 'config is not a JSON object' }
-    }
-    return { ok: true, exists: true, config: parsed, error: null }
-  } catch (error) {
-    return {
-      ok: false,
-      exists: true,
-      config: null,
-      error: error instanceof Error ? error.message : String(error)
-    }
-  }
-}
-
-function parseJsonFile(file) {
-  if (!file || file.exists !== true || typeof file.text !== 'string') return null
-  try {
-    const parsed = JSON.parse(file.text)
-    return parsed !== null && typeof parsed === 'object' ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * Turns a remote helper's answer into the same panel pieces the local reader produces. The helper
- * already ran this exact query plan; this only assembles what came back.
- */
-export function assembleRemotePanel(raw, options = {}) {
-  if (!raw || raw.ok !== true) {
-    const error = raw?.error ?? 'the remote reader did not answer'
-    const dbPath = raw?.dbPath ?? options.path ?? ''
-    const configState = parseConfigFile(raw?.files?.config)
-    return {
-      ok: false,
-      dbPath,
-      error,
-      version: parseJsonFile(raw?.files?.version)?.version ?? '',
-      projectPath: raw?.projectPath ?? null,
-      projectFrom: raw?.projectFrom ?? null,
-      tmpdir: typeof raw?.files?.tmpdir === 'string' ? raw.files.tmpdir : null,
-      status: { ok: false, dbPath, errors: [], error },
-      projectStatus: null,
-      globalStatus: {
-        ok: false,
-        dbPath,
-        errors: [{ field: 'globalStatus', message: error }],
-        error,
-        config: configState.ok
-          ? { status: 'loaded', error: null }
-          : configState.exists
-            ? { status: 'error', error: configState.error ?? 'config could not be read' }
-            : { status: 'missing', error: null },
-        userProfile: { activeCount: null, version: null },
-        tickFailure: null
-      },
-      projectRead: null
-    }
-  }
-
-  const configState = parseConfigFile(raw.files?.config)
-  const config = configState.ok ? configState.config : null
-  const catalog = parseJsonFile(raw.files?.catalog)
-  const projectPath = raw.projectPath ?? null
-  const projectFrom = raw.projectFrom ?? null
-  const status = assembleStatus(raw.queries, {
-    path: raw.dbPath,
-    sessionId: options.sessionId,
-    aliases: options.aliases,
-    config,
-    catalog,
-    now: options.now
-  })
-  const projectStatus = projectPath
-    ? assembleProjectStatus(raw.queries, { path: raw.dbPath, projectPath, config })
-    : null
-  const globalStatus = assembleGlobalStatus(raw.queries, {
-    path: raw.dbPath,
-    configState
-  })
-  const projectRead = projectPath
-    ? assembleProject(raw.queries, {
-        path: raw.dbPath,
-        projectPath,
-        now: options.now,
-        windowMs: options.windowMs,
-        limit: options.limit
-      })
-    : null
-  return {
-    ok: true,
-    dbPath: raw.dbPath,
-    version: parseJsonFile(raw.files?.version)?.version ?? '',
-    projectPath,
-    projectFrom,
-    tmpdir: typeof raw.files?.tmpdir === 'string' ? raw.files.tmpdir : null,
-    status,
-    projectStatus,
-    globalStatus,
-    projectRead
-  }
-}
 
 export { GLOBAL_PROFILE_PROJECT_PATH, GLOBAL_TICK_FAILURE_KEY, parseTickFailure, openReadOnly }

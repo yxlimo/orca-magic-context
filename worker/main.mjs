@@ -5,7 +5,9 @@
 // This process runs on whichever machine runs Orca's plugin host — the Orca *server*, not the client
 // window that draws the panel. So `dbPath`, the agent list it asks about and the database it reads
 // are all that host's. With a remote environment (`orca --environment`), the panel is remote and
-// this worker is not: nothing here should assume it shares a filesystem with the panel.
+// this worker is not. A remote workspace's Magic Context data is not read here: Orca exposes no
+// hidden remote execution API and this plugin never opens a terminal in a workspace. A local
+// workspace is read from this host's database; a remote one reports an explicit unavailable state.
 //
 // Everything it decides is logged through `orca.log` (readable with `orca plugin logs <key>`),
 // because a panel that fails to load shows one sentence and nothing else.
@@ -25,9 +27,6 @@ import {
   readStatus,
   resolveDbPath
 } from '../src/mc/read.mjs'
-import { assembleRemotePanel, queryParams } from '../src/mc/query.mjs'
-import { createRemoteReader } from '../src/remote/session.mjs'
-import { createRemoteSessionTitleLookup } from '../src/remote/session-titles.mjs'
 import { createRemoteWorkspaceLookup } from '../src/remote/workspace-lookup.mjs'
 import { readSettings, SETTING_DEFAULTS } from '../src/settings.mjs'
 import { buildSessionDetail, buildSessions, buildSnapshot } from '../src/mc/snapshot.mjs'
@@ -87,8 +86,8 @@ export default async function activate(orca, options = {}) {
   /** `undefined` until the first read, so the startup read reports whether the database is there. */
   let lastErrorLine = undefined
   let disposed = false
-  /** The remote host the last read used, so opening a session fold reads that host too. */
-  let lastRemote = null
+  /** The error reported when the last read was for a remote workspace, so its folds never touch it. */
+  let lastRemoteUnavailable = null
   /** The Magic Context log path and command for the workspace on screen, for `mc.openLog`. */
   let lastLog = null
   /** Read failures already logged, so a poll every 5 s does not repeat the same line. */
@@ -102,14 +101,9 @@ export default async function activate(orca, options = {}) {
     }
   }
 
-  /** The remote reader: one terminal per remote host, speaking the read plan in `mc/query.mjs`. */
-  const remote = options.remote ?? createRemoteReader({ log })
   /** Resolves a workspace the plugin host's local `workspace.list` does not carry (a paired environment). */
   const workspaceLookup = options.workspaceLookup ?? createRemoteWorkspaceLookup({ log })
-  /** Titles for a remote workspace's sessions come from the remote Orca CLI, never this computer's history. */
-  const remoteTitles = options.remoteTitles ?? createRemoteSessionTitleLookup({ log })
   let lookupTrouble = null
-  let remoteTitlesTrouble = null
   /**
    * One host method call. The worker's `orca` has no `statusBar` or `agents` member — the whole host
    * surface is reached through `orca.host.call(name, params)`, and `has` says whether this Orca
@@ -514,7 +508,7 @@ export default async function activate(orca, options = {}) {
     // This plugin host's `workspace.list` only carries its own local catalog, so a workspace on a
     // paired environment is missing from it even when `workspace.readContext` names it. The Orca CLI
     // asks each saved environment for its worktree list; those rows carry the `runtime:<environment>`
-    // host id and remote directory the remote reader needs. A local row always wins when present.
+    // host id and directory the resolving fallback needs. A local row always wins when present.
     if (projectRow === undefined && projectWorkspaceId !== null) {
       try {
         const remoteRow = await workspaceLookup.find({
@@ -557,32 +551,24 @@ export default async function activate(orca, options = {}) {
         null,
       branch: projectRow?.branch ?? hint.branch ?? focusedBranch ?? null
     }
-    // A remote workspace's focused agent is the one Orca lists for that workspace on the remote
-    // host. Ask the remote CLI before choosing a session, so a live remote tab is picked even when
-    // this computer's `agents.list` knows nothing about it. Never borrow another workspace's row.
-    let remoteFocused = null
-    let remoteLookupRows = null
-    if (remoteHostId !== null) {
+    const environmentName = (() => {
+      const fromRow =
+        typeof projectRow?.environmentName === 'string' && projectRow.environmentName !== ''
+          ? projectRow.environmentName
+          : null
+      if (fromRow !== null) return fromRow
+      if (remoteHostId === null) return null
+      const encoded = remoteHostId.startsWith('runtime:')
+        ? remoteHostId.slice('runtime:'.length)
+        : remoteHostId.startsWith('ssh:')
+          ? remoteHostId.slice('ssh:'.length)
+          : remoteHostId
       try {
-        const remoteRows = await remoteTitles.get({
-          hostId: remoteHostId,
-          workspace: remoteWorkspace,
-          currentSessionId: null,
-          currentOrcaSessionId: null
-        })
-        remoteLookupRows = remoteRows ?? null
-        remoteFocused = remoteRows?.focused ?? null
-        remoteTitlesTrouble = null
-      } catch (error) {
-        const line = `mc: remote session titles lookup failed — ${
-          error instanceof Error ? error.message : String(error)
-        }`
-        if (remoteTitlesTrouble !== line) {
-          remoteTitlesTrouble = line
-          log(line)
-        }
+        return decodeURIComponent(encoded)
+      } catch {
+        return encoded
       }
-    }
+    })()
     let selection = await selectionFor(hint.workspaceId)
     // Which answer is being described, so the panel can say where the session came from rather than
     // presenting a guess as a fact.
@@ -596,8 +582,6 @@ export default async function activate(orca, options = {}) {
             ? 'context'
             : listed?.agent != null
               ? 'focused'
-              : remoteFocused !== null
-                ? 'remote'
                 : eventSession !== null
                   ? 'event'
                   : null
@@ -611,55 +595,30 @@ export default async function activate(orca, options = {}) {
       if (eventSession !== null && source === 'event') {
         return { sessionId: eventSession, source }
       }
-      if (source === 'remote' && remoteFocused !== null) {
-        return { ...remoteFocused, source }
-      }
       return { ...(listed?.agent ?? null), source }
     }
     let agent = agentFor(selection)
     let ids = sessionIdsFor(agent?.sessionId)
     // Without a workspace directory — before `workspace.changed` arrives, or a workspace this Orca
     // does not list — the session's own project binding answers the same question.
-    // A remote workspace keeps its Magic Context database on its own host: the same query plan runs
-    // there through a helper in a terminal, and this worker assembles the returned rows exactly as
-    // it does the local ones.
-    const remoteParams = (agentIds) =>
-      queryParams({
-        sessionId: agentIds[0] ?? null,
-        aliases: agentIds.slice(1),
-        now,
-        windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
-        limit: PROJECT_SESSION_LIMIT
-      })
-    const readRemotePanel = async (agentIds) => {
-      const raw = await remote.readRemote({
-        hostId: remoteHostId,
-        workspaceId: projectWorkspaceId ?? projectRow?.id ?? null,
-        workspacePath: typeof projectRow?.path === 'string' ? projectRow.path : '',
-        params: remoteParams(agentIds)
-      })
-      return assembleRemotePanel(raw, {
-        sessionId: agentIds[0] ?? null,
-        aliases: agentIds.slice(1),
-        now,
-        windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
-        limit: PROJECT_SESSION_LIMIT
-      })
-    }
-    let remotePanel = null
     let projectRead
     if (remoteHostId !== null) {
-      lastRemote = {
-        hostId: remoteHostId,
-        workspaceId: projectWorkspaceId ?? projectRow?.id ?? null,
-        workspacePath: typeof projectRow?.path === 'string' ? projectRow.path : ''
+      const error =
+        `Remote Magic Context data on ${remoteHostId} is unavailable: Orca exposes no hidden or` +
+        ` background remote execution API for plugin workers, and this plugin does not open` +
+        ` terminals in workspaces. No mc-reader terminal was opened. Read Magic Context on` +
+        ` ${environmentName ?? remoteHostId} directly.`
+      lastRemoteUnavailable = {
+        ok: false,
+        dbPath: `${remoteHostId}:context.db`,
+        errors: [],
+        error
       }
-      remotePanel = await readRemotePanel(ids)
-      projectPath = remotePanel.projectPath ?? null
-      projectFrom = remotePanel.projectFrom ?? (projectPath === null ? null : 'workspace')
-      projectRead = remotePanel.projectRead
+      projectPath = null
+      projectFrom = null
+      projectRead = null
     } else {
-      lastRemote = null
+      lastRemoteUnavailable = null
       // Without a workspace directory — before `workspace.changed` arrives, or a workspace this Orca
       // does not list — the session's own project binding answers the same question.
       if (projectPath === null && ids.length > 0) {
@@ -683,12 +642,7 @@ export default async function activate(orca, options = {}) {
       selection = await choose(hint.workspaceId, null, 'no longer among this project`s sessions')
       agent = agentFor(selection)
       ids = sessionIdsFor(agent?.sessionId)
-      if (remoteHostId !== null) {
-        remotePanel = await readRemotePanel(ids)
-        projectPath = remotePanel.projectPath ?? null
-        projectFrom = remotePanel.projectFrom ?? (projectPath === null ? null : 'workspace')
-        projectRead = remotePanel.projectRead
-      } else if (projectFrom === 'session') {
+      if (projectFrom === 'session') {
         projectPath = projectPathForSession(dbPath, ids)
         projectFrom = projectPath === null ? null : 'session'
         projectRead = projectPath === null ? null : readProject(dbPath, projectPath, { now })
@@ -717,11 +671,7 @@ export default async function activate(orca, options = {}) {
     const orcaShown =
       sessionSource === 'event' && typeof hint.orcaSessionId === 'string' && hint.orcaSessionId !== ''
         ? hint.orcaSessionId
-        : sessionSource === 'remote' &&
-            typeof remoteFocused?.orcaSessionId === 'string' &&
-            remoteFocused.orcaSessionId !== ''
-          ? remoteFocused.orcaSessionId
-          : null
+        : null
     const projectLabel = projectPath === null ? '-' : `${projectPath.slice(0, 24)}(${projectFrom})`
     const sessionCount =
       projectRead === null ? '-' : projectRead.ok ? `${projectRead.sessions.length}/${projectRead.total}` : 'error'
@@ -741,112 +691,68 @@ export default async function activate(orca, options = {}) {
     const asked = ids[0] ?? null
     const status =
       remoteHostId !== null
-        ? remotePanel.status
+        ? lastRemoteUnavailable
         : readStatus(dbPath, { sessionId: asked, aliases: ids.slice(1) })
     // Project and global/user data are separate reads: neither depends on the session row above.
     const projectStatus =
-      remoteHostId !== null
-        ? remotePanel.projectStatus
-        : projectPath === null
-          ? null
-          : readProjectStatus(dbPath, projectPath)
-    const globalStatus = remoteHostId !== null ? remotePanel.globalStatus : readGlobalStatus(dbPath)
+      projectPath === null ? null : readProjectStatus(dbPath, projectPath)
+    const globalStatus = remoteHostId !== null ? null : readGlobalStatus(dbPath)
     const mcVersion =
       remoteHostId !== null
-        ? (remotePanel.version ?? '')
+        ? ''
         : readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
-    const remoteFailed = remoteHostId !== null && remotePanel !== null && remotePanel.ok !== true
-    const projectNotice = remoteFailed
-      ? {
-          code: 'project-read-failed',
-          message:
-            `Remote Magic Context data on ${remoteHostId} could not be read: ` +
-            `${remotePanel.error ?? 'unknown error'}.`
-        }
-      : projectPath === null
-        ? {
-            code: 'project-unknown',
-            message: unresolvedWorkspace
-              ? 'This workspace is not in this host`s workspace list and no remote environment resolved it; no other workspace`s data is used.'
-              : remoteHostId !== null
-                ? 'No remote workspace directory or session binding named a Magic Context project.'
-                : 'No local workspace directory or session binding named a Magic Context project.'
-          }
-        : projectStatus === null || !projectStatus.ok
+    const projectNotice =
+      remoteHostId !== null
+        ? { code: 'remote-unavailable', message: lastRemoteUnavailable.error }
+        : projectPath === null
           ? {
-              code: 'project-read-failed',
-              message:
-                `Project-shared Magic Context data for ${projectPath} could not be read` +
-                (projectStatus?.error ? `: ${projectStatus.error}.` : '.')
+              code: 'project-unknown',
+              message: unresolvedWorkspace
+                ? 'This workspace is not in this host`s workspace list and no remote environment resolved it; no other workspace`s data is used.'
+                : 'No local workspace directory or session binding named a Magic Context project.'
             }
-          : null
+          : projectStatus === null || !projectStatus.ok
+            ? {
+                code: 'project-read-failed',
+                message:
+                  `Project-shared Magic Context data for ${projectPath} could not be read` +
+                  (projectStatus?.error ? `: ${projectStatus.error}.` : '.')
+              }
+            : null
     // A project read that failed proves nothing about its sessions, so the panel gets no list rather
     // than an empty one it would read as "no sessions recorded" — the failure goes to the log.
     const sessionsFailed = projectRead !== null && (!projectRead.ok || projectRead.errors.length > 0)
     const listReadable = projectPath !== null && !sessionsFailed
     const rawSessions = listReadable && projectRead?.ok ? projectRead.sessions : []
-    const logHarness =
-      status.ok && typeof status.session?.harness === 'string' && status.session.harness !== ''
-        ? status.session.harness
-        : (rawSessions.find((row) => typeof row.harness === 'string' && row.harness !== '')?.harness ??
-          'pi')
-    const logTmpdir = remoteHostId !== null ? (remotePanel?.tmpdir ?? '/tmp') : tmpdir()
-    const joinLog =
-      logTmpdir.includes('\\') || /^[A-Za-z]:/.test(logTmpdir) ? win32.join : posix.join
-    const logPath = joinLog(logTmpdir, logHarness, 'magic-context', 'magic-context.log')
-    const windowsLog = logPath.includes('\\') || /^[A-Za-z]:/.test(logPath)
-    const logCommand = windowsLog
-      ? `powershell -NoExit -Command "Get-Content -Tail 200 -Wait -LiteralPath '${logPath.replace(/'/g, "''")}'"`
-      : `tail -n 200 -f "${logPath.replace(/"/g, '\\"')}"`
-    const logInfo = {
-      path: logPath,
-      command: logCommand,
-      host: remoteHostId ?? (unresolvedWorkspace ? 'unresolved' : 'local'),
-      workspaceId: projectRow?.id ?? projectWorkspaceId ?? null
+    let logInfo = null
+    if (remoteHostId === null) {
+      const logHarness =
+        status.ok && typeof status.session?.harness === 'string' && status.session.harness !== ''
+          ? status.session.harness
+          : (rawSessions.find((row) => typeof row.harness === 'string' && row.harness !== '')?.harness ??
+            'pi')
+      const logTmpdir = tmpdir()
+      const joinLog =
+        logTmpdir.includes('\\') || /^[A-Za-z]:/.test(logTmpdir) ? win32.join : posix.join
+      const logPath = joinLog(logTmpdir, logHarness, 'magic-context', 'magic-context.log')
+      const windowsLog = logPath.includes('\\') || /^[A-Za-z]:/.test(logPath)
+      const logCommand = windowsLog
+        ? `powershell -NoExit -Command "Get-Content -Tail 200 -Wait -LiteralPath '${logPath.replace(/'/g, "''")}'"`
+        : `tail -n 200 -f "${logPath.replace(/"/g, '\\"')}"`
+      logInfo = {
+        path: logPath,
+        command: logCommand,
+        host: unresolvedWorkspace ? 'unresolved' : 'local',
+        workspaceId: projectRow?.id ?? projectWorkspaceId ?? null
+      }
     }
     lastLog = logInfo
     // Labels come from Orca. A local workspace uses this host's `agents.list` (open tabs) and
-    // `agent.listSessions` (history); a remote workspace must not borrow either — those describe
-    // this computer's sessions — so it asks the remote Orca CLI for that workspace's open tabs and
-    // indexed history instead.
+    // `agent.listSessions` (history). A remote workspace's data is unavailable, so no remote title
+    // lookup runs either.
     let titledSessions
     if (remoteHostId !== null) {
-      let remoteTitleRows = remoteLookupRows ?? { openAgents: [], historySessions: [] }
-      if (listReadable && rawSessions.length > 0) {
-        const currentSessionId =
-          ids[0] ?? (status.ok ? (status.session?.sessionId ?? null) : null)
-        const currentOrcaSessionId =
-          sessionSource === 'event'
-            ? hint.orcaSessionId
-            : sessionSource === 'remote'
-              ? (remoteFocused?.orcaSessionId ?? null)
-              : null
-        const alreadyTitled =
-          remoteLookupRows !== null &&
-          resolveSessionTitles(rawSessions, remoteTitleRows).some(
-            (row) => row.sessionId === currentSessionId && row.title !== null
-          )
-        if (!alreadyTitled) {
-          try {
-            remoteTitleRows = await remoteTitles.get({
-              hostId: remoteHostId,
-              workspace: remoteWorkspace,
-              currentSessionId,
-              currentOrcaSessionId
-            })
-            remoteTitlesTrouble = null
-          } catch (error) {
-            const line = `mc: remote session titles lookup failed — ${
-              error instanceof Error ? error.message : String(error)
-            }`
-            if (remoteTitlesTrouble !== line) {
-              remoteTitlesTrouble = line
-              log(line)
-            }
-          }
-        }
-      }
-      titledSessions = resolveSessionTitles(rawSessions, remoteTitleRows)
+      titledSessions = rawSessions
     } else {
       const openTitleRows = [...(contextList?.all ?? []), ...(focusedList?.all ?? [])]
       titledSessions = resolveSessionTitles(rawSessions, { openAgents: openTitleRows })
@@ -880,24 +786,6 @@ export default async function activate(orca, options = {}) {
             now,
             windowDays: PROJECT_WINDOW_DAYS
           })
-    const environmentName = (() => {
-      const fromRow =
-        typeof projectRow?.environmentName === 'string' && projectRow.environmentName !== ''
-          ? projectRow.environmentName
-          : null
-      if (fromRow !== null) return fromRow
-      if (remoteHostId === null) return null
-      const encoded = remoteHostId.startsWith('runtime:')
-        ? remoteHostId.slice('runtime:'.length)
-        : remoteHostId.startsWith('ssh:')
-          ? remoteHostId.slice('ssh:'.length)
-          : remoteHostId
-      try {
-        return decodeURIComponent(encoded)
-      } catch {
-        return encoded
-      }
-    })()
     const provenance = {
       host: remoteHostId ?? (unresolvedWorkspace ? 'unresolved' : 'local'),
       label:
@@ -933,7 +821,7 @@ export default async function activate(orca, options = {}) {
     })
 
     const shownDbPath =
-      remoteHostId !== null ? remotePanel?.dbPath || `${remoteHostId}:context.db` : dbPath
+      remoteHostId !== null ? lastRemoteUnavailable.dbPath : dbPath
     const line = snapshot.ok ? null : snapshot.error
     if (line !== lastErrorLine) {
       log(
@@ -1240,37 +1128,22 @@ export default async function activate(orca, options = {}) {
     if (asked === '') {
       return { ok: false, sessionId: null, contextPercent: null, view: null, error: 'no session id' }
     }
-    const ids = sessionIdsFor(asked)
-    let status
-    let version = ''
-    if (lastRemote !== null) {
-      const now = Date.now()
-      const raw = await remote.readRemote({
-        hostId: lastRemote.hostId,
-        workspaceId: lastRemote.workspaceId,
-        workspacePath: lastRemote.workspacePath,
-        params: queryParams({
-          sessionId: ids[0] ?? asked,
-          aliases: ids.slice(1),
-          now,
-          windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
-          limit: PROJECT_SESSION_LIMIT
-        })
-      })
-      const panel = assembleRemotePanel(raw, {
-        sessionId: ids[0] ?? asked,
-        aliases: ids.slice(1),
-        now,
-        windowMs: PROJECT_WINDOW_DAYS * 86_400_000,
-        limit: PROJECT_SESSION_LIMIT
-      })
-      status = panel.status
-      version = panel.version ?? ''
-    } else {
-      const dbPath = resolveDbPath(settings.dbPath)
-      status = readStatus(dbPath, { sessionId: ids[0] ?? asked, aliases: ids.slice(1) })
-      version = readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
+    if (lastRemoteUnavailable !== null) {
+      const detail = {
+        ok: false,
+        sessionId: null,
+        contextPercent: null,
+        view: null,
+        error: lastRemoteUnavailable.error
+      }
+      log(`mc: mc.session unavailable session=${asked.slice(0, 8)} — remote data is unavailable`)
+      schedule()
+      return detail
     }
+    const ids = sessionIdsFor(asked)
+    const dbPath = resolveDbPath(settings.dbPath)
+    const status = readStatus(dbPath, { sessionId: ids[0] ?? asked, aliases: ids.slice(1) })
+    const version = readMcVersion(status.ok ? (status.session?.harness ?? 'pi') : 'pi')
     const detail = buildSessionDetail(status, Date.now(), { version })
     if (detail.ok) {
       log(`mc: mc.session answered session=${detail.sessionId.slice(0, 8)}`)
@@ -1284,6 +1157,15 @@ export default async function activate(orca, options = {}) {
   /** Opens the Magic Context log in a background terminal of the workspace on screen. */
   orca.panels.handle('mc.openLog', async (input, context) => {
     subscribe(context)
+    if (lastRemoteUnavailable !== null) {
+      return {
+        ok: false,
+        terminalId: null,
+        error: lastRemoteUnavailable.error,
+        path: null,
+        command: null
+      }
+    }
     const info = lastLog
     if (info === null) {
       return { ok: false, terminalId: null, error: 'no log path is known yet', path: null, command: null }
@@ -1323,7 +1205,6 @@ export default async function activate(orca, options = {}) {
       clearTimeout(timer)
       timer = null
     }
-    await remote.closeAll()
   }
 
   // Where this worker lives is the first thing to know when a panel shows nothing: the plugin host
@@ -1334,10 +1215,9 @@ export default async function activate(orca, options = {}) {
   )
 
   await refreshSettings()
-  // The first read can be remote: resolving a paired workspace, opening a terminal and uploading
-  // the helper can take well over Orca's 10 s worker-ready limit. Handlers are already registered,
-  // so start the first read in the background and let Orca mark the worker ready now; the status
-  // bar and the poll start when that read finishes (or never fire if the worker is deactivated).
+  // The first read starts in the background so handlers are already registered and Orca can mark
+  // the worker ready now; the status bar and poll start when that read finishes (or never fire if
+  // the worker is deactivated).
   void (async () => {
     try {
       await read('startup')
